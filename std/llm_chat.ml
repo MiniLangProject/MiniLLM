@@ -37,6 +37,8 @@ struct Message
   role
   content
   mediaPaths
+  displayContent
+  filePaths
 end struct
 
 struct Parameter
@@ -419,7 +421,7 @@ struct Chat
       end for
     end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls before the next user message") end if
-    this.messages.add(Message("user", text, paths))
+    this.messages.add(Message("user", text, paths, text, []))
     answer = try(this.continueChat())
     if typeof(answer) == "error" then this.messages.pop() end if
     return answer
@@ -441,7 +443,7 @@ struct Chat
     end while
     calls = try(parseToolCalls(raw))
     if typeof(calls) == "error" then return calls end if
-    this.messages.add(Message("assistant", this.assistantHistory(raw), []))
+    this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
     this.pendingCalls = calls
     this.pendingIndex = 0
     return Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
@@ -479,7 +481,7 @@ struct Chat
     return this.beginMediaStream(text, [])
   end function
 
-  function beginMediaStream(text, paths)
+  function beginMediaStream(text, paths, displayContent = void, filePaths = [])
     if this.closed or this.streaming then return _bad("chat is closed or already streaming") end if
     if not _safeContent(text) then return _bad("invalid user message") end if
     if typeof(paths) == "string" then paths = [paths] end if
@@ -491,8 +493,15 @@ struct Chat
         if typeof(paths[i]) != "string" or len(paths[i]) == 0 then return _bad("invalid media path") end if
       end for
     end if
+    if displayContent is void then displayContent = text end if
+    if typeof(displayContent) != "string" or typeof(filePaths) != "array" or len(filePaths) > 8 then return _bad("invalid display content or file paths") end if
+    if len(filePaths) > 0 then
+      for i = 0 to len(filePaths) - 1
+        if typeof(filePaths[i]) != "string" or len(filePaths[i]) == 0 then return _bad("invalid file path") end if
+      end for
+    end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls first") end if
-    this.messages.add(Message("user", text, paths))
+    this.messages.add(Message("user", text, paths, displayContent, filePaths))
     this.streamAnswer = void
     started = try(this.beginContinueStream())
     if typeof(started) == "error" then this.messages.pop() end if
@@ -530,7 +539,7 @@ struct Chat
     raw = this.session.resultText()
     calls = try(parseToolCalls(raw))
     if typeof(calls) == "error" then this.messages.pop() return calls end if
-    this.messages.add(Message("assistant", this.assistantHistory(raw), []))
+    this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
     this.pendingCalls = calls
     this.pendingIndex = 0
     this.streamAnswer = Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
@@ -558,7 +567,7 @@ struct Chat
     if len(result) > this.settings.maxToolResultChars then return _bad("tool result exceeds maxToolResultChars") end if
     if this.pendingIndex >= len(this.pendingCalls) then return _bad("no pending tool call") end if
     if this.pendingCalls[this.pendingIndex].name != call.name then return _bad("tool result is out of order") end if
-    this.messages.add(Message("tool", result, []))
+    this.messages.add(Message("tool", result, [], result, []))
     this.pendingIndex = this.pendingIndex + 1
     return true
   end function
@@ -668,7 +677,17 @@ struct Chat
             output = output + json.quote(message.mediaPaths[j])
           end for
         end if
-        output = output + "]}"
+        output = output + "]"
+        if message.role == "user" and message.displayContent != message.content then output = output + ",\"displayContent\":" + json.quote(message.displayContent) end if
+        if len(message.filePaths) > 0 then
+          output = output + ",\"filePaths\":["
+          for j = 0 to len(message.filePaths) - 1
+            if j > 0 then output = output + "," end if
+            output = output + json.quote(message.filePaths[j])
+          end for
+          output = output + "]"
+        end if
+        output = output + "}"
       end for
     end if
     output = output + "]}"
@@ -713,7 +732,24 @@ struct Chat
             mediaPaths = mediaPaths + [media.arrayItems[j].stringValue]
           end for
         end if
-        restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths)]
+        display = json.get(item, "displayContent")
+        visible = content.stringValue
+        if display is not void then
+          if display.kind != "string" then return _bad("invalid saved display content") end if
+          visible = display.stringValue
+        end if
+        fileItems = json.get(item, "filePaths")
+        filePaths = []
+        if fileItems is not void then
+          if fileItems.kind != "array" or len(fileItems.arrayItems) > 8 then return _bad("invalid saved file paths") end if
+          if len(fileItems.arrayItems) > 0 then
+            for j = 0 to len(fileItems.arrayItems) - 1
+              if fileItems.arrayItems[j].kind != "string" then return _bad("invalid saved file path") end if
+              filePaths = filePaths + [fileItems.arrayItems[j].stringValue]
+            end for
+          end if
+        end if
+        restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)]
       end for
     end if
     cleared = try(this.reset())
@@ -761,7 +797,24 @@ struct Chat
             paths = paths + [media.arrayItems[j].stringValue]
           end for
         end if
-        conversation.messages.add(Message(role.stringValue, content.stringValue, paths))
+        display = json.get(item, "displayContent")
+        visible = content.stringValue
+        if display is not void then
+          if display.kind != "string" then conversation.close() return _bad("invalid saved display content") end if
+          visible = display.stringValue
+        end if
+        fileItems = json.get(item, "filePaths")
+        filePaths = []
+        if fileItems is not void then
+          if fileItems.kind != "array" or len(fileItems.arrayItems) > 8 then conversation.close() return _bad("invalid saved file paths") end if
+          if len(fileItems.arrayItems) > 0 then
+            for j = 0 to len(fileItems.arrayItems) - 1
+              if fileItems.arrayItems[j].kind != "string" then conversation.close() return _bad("invalid saved file path") end if
+              filePaths = filePaths + [fileItems.arrayItems[j].stringValue]
+            end for
+          end if
+        end if
+        conversation.messages.add(Message(role.stringValue, content.stringValue, paths, visible, filePaths))
       end for
     end if
     return conversation
@@ -866,10 +919,10 @@ struct Agent
     return this.beginMediaStream(text, [])
   end function
 
-  function beginMediaStream(text, paths)
+  function beginMediaStream(text, paths, displayContent = void, filePaths = [])
     if this.streamPhase != "idle" then return _bad("agent stream is active") end if
     this.streamStartCount = this.chat.messages.len()
-    started = try(this.chat.beginMediaStream(text, paths))
+    started = try(this.chat.beginMediaStream(text, paths, displayContent, filePaths))
     if typeof(started) == "error" then return started end if
     this.streamUsed = 0
     this.streamRaw = ""

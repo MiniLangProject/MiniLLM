@@ -27,7 +27,7 @@ Modellserver.
 
 Unter Windows x64 startet eine native MiniLang-Oberfläche mit GGUF-Dateidialog,
 GPU/CPU-Wahl, Kontext-/Token-/Temperaturwerten, optionalem Projektor,
-Bild-/Audioanhang, Chatverlauf, Speichern/Laden und Stop-Knopf. Die
+Bild-/Audio-/Dateianhang, Chatverlauf, Speichern/Laden und Stop-Knopf. Die
 Generierung läuft in einem MiniLang-Worker und liefert Text und Tool-Ereignisse
 laufend ins Fenster. `Settings` können als JSON oder XML geladen werden.
 Die Oberfläche nutzt die Fensterbreite für den Chat. Links stehen Projekte und
@@ -67,6 +67,17 @@ Top-P, Seed, Repeat-Penalty, Timeout, Stop-Sequenzen (`|` als Trenner),
 Kontextüberlauf, Tool-Limit und Zusammenfassungslänge. Sie werden beim
 Laden des Modells angewendet. Bild und Audio benötigen einen passenden
 Projektor; die GUI prüft die Modellfähigkeit vor der Dateiauswahl.
+Mit „+ Bild“, „+ Audio“ und „+ Datei“ werden Anhänge für die nächste Nachricht
+ausgewählt. Eine Vorschau und der Dateiname erscheinen bereits vor dem Senden
+über dem Eingabefeld.
+Gesendete Bilder erscheinen als eingebettete Vorschau im Chatverlauf; Audio
+und andere Dateien als Dateikarte. Ein Bild, das über „+ Datei“ ausgewählt
+wird, erhält ebenfalls eine Vorschau. Die GUI rekonstruiert diese Ansicht
+beim Öffnen gespeicherter Chats aus den Dateipfaden. Die Quelldateien müssen
+dazu weiterhin vorhanden sein. Für normale Dateien erhält das Modell die
+ersten 10 KB lesbaren UTF-8-Texts; bei Binärdateien nur den Dateinamen und
+einen Hinweis, dass der Inhalt nicht lesbar ist. Neue Nachrichten und
+Antwortstücke scrollen den Verlauf automatisch bis ans Ende.
 
 ```powershell
 .\scripts\windows\MiniLLMGui.ps1

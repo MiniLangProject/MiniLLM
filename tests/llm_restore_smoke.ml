@@ -12,6 +12,8 @@ function main(args)
   if typeof(response) == "error" then conversation.close() return response end if
   count = conversation.messages.len()
   if count < 2 then conversation.close() return error(1785, "chat response missing") end if
+  conversation.messages.add(chat.Message("user", "Read this file: Project file", [], "Read the attached file.", ["notes.txt"]))
+  count = conversation.messages.len()
   saved = try(conversation.save(args[1]))
   if typeof(saved) == "error" then conversation.close() return saved end if
   conversation.reset()
@@ -22,6 +24,7 @@ function main(args)
     conversation.close()
     return error(1785, "restore changed messages")
   end if
+  if conversation.messages.get(count - 1).displayContent != "Read the attached file." or conversation.messages.get(count - 1).filePaths[0] != "notes.txt" then conversation.close() return error(1785, "attachment metadata not restored") end if
   conversation.close()
   print "restore ok"
   return 0

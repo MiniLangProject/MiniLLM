@@ -10,6 +10,7 @@ import std.llm_hub as hub
 import std.io.file as files
 import std.path as paths
 import std.llm_projects as projects
+import std.math as math
 
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
@@ -67,6 +68,19 @@ extern function IsWindowVisible(hwnd as ptr) from "user32.dll" returns bool
 extern function SHBrowseForFolderW(info as bytes) from "shell32.dll" returns ptr
 extern function SHGetPathFromIDListW(pidl as ptr, path as bytes) from "shell32.dll" returns bool
 extern function CoTaskMemFree(pointer as ptr) from "ole32.dll" returns void
+extern function LoadLibraryW(name as wstr) from "kernel32.dll" returns ptr
+extern function GetTempPathW(capacity as u32, buffer as bytes) from "kernel32.dll" returns u32
+extern function GetCurrentProcessId() from "kernel32.dll" returns u32
+extern function DeleteFileW(path as wstr) from "kernel32.dll" returns bool
+extern function GetScrollInfo(hwnd as ptr, bar as i32, info as bytes) from "user32.dll" returns bool
+extern function GdiplusStartup(token as bytes, input as bytes, output as ptr) from "gdiplus.dll" returns i32
+extern function GdiplusShutdown(token as ptr) from "gdiplus.dll" returns void
+extern function GdipLoadImageFromFile(path as wstr, image as bytes) from "gdiplus.dll" returns i32
+extern function GdipGetImageWidth(image as ptr, width as bytes) from "gdiplus.dll" returns i32
+extern function GdipGetImageHeight(image as ptr, height as bytes) from "gdiplus.dll" returns i32
+extern function GdipGetImageThumbnail(image as ptr, width as u32, height as u32, thumbnail as bytes, callback as ptr, data as ptr) from "gdiplus.dll" returns i32
+extern function GdipSaveImageToFile(image as ptr, path as wstr, encoder as bytes, parameters as ptr) from "gdiplus.dll" returns i32
+extern function GdipDisposeImage(image as ptr) from "gdiplus.dll" returns i32
 
 const WS_CHILD = 0x40000000
 const WS_VISIBLE = 0x10000000
@@ -94,9 +108,19 @@ const WM_CTLCOLORLISTBOX = 0x134
 const WM_CTLCOLORBTN = 0x135
 const WM_CTLCOLORSTATIC = 0x138
 const WM_KEYDOWN = 0x100
+const WM_VSCROLL = 0x115
 const EM_SETSEL = 0xB1
+const EM_REPLACESEL = 0xC2
+const EM_SETREADONLY = 0xCF
 const EM_SCROLLCARET = 0xB7
 const EM_SETMARGINS = 0xD3
+const EM_SETTEXTEX = 0x461
+const EM_EXLIMITTEXT = 0x435
+const EM_SETBKGNDCOLOR = 0x443
+const EM_SETCHARFORMAT = 0x444
+const EM_SETSCROLLPOS = 0x4DE
+const SB_BOTTOM = 7
+const SB_VERT = 1
 const BM_GETCHECK = 0xF0
 const BM_SETCHECK = 0xF1
 const ID_BROWSE_MODEL = 101
@@ -129,6 +153,7 @@ const ID_SAVE_MEMORY = 127
 const ID_THEME = 128
 const ID_PROMPT_TAB = 129
 const ID_APPLY_PROMPT = 130
+const ID_FILE = 131
 const LBS_NOTIFY = 1
 const LBS_OWNERDRAWFIXED = 0x10
 const LBS_HASSTRINGS = 0x40
@@ -285,6 +310,7 @@ struct GuiState
   clearButton
   imageButton
   audioButton
+  fileButton
   demoCheck
   transcriptEdit
   inputEdit
@@ -301,6 +327,7 @@ struct GuiState
   busy
   closing
   mediaPath
+  filePath
   smokeOutput
   smokeMode
   smokeChatPath
@@ -310,7 +337,9 @@ end struct
 struct RunRequest
   agent
   text
+  displayText
   mediaPath
+  filePath
   events
 end struct
 
@@ -409,12 +438,15 @@ function _createSkin()
 end function
 
 function _setTheme(theme)
-  global gApp, gPalette, gWorkspace, gLayout
+  global gApp, gPalette, gWorkspace, gLayout, gPendingPreview
   gPalette = _palette(theme)
   _replaceBrushes()
   dark = bytes(4, 0)
   if theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
   DwmSetWindowAttribute(gApp.hwnd, 20, dark, 4)
+  _formatTranscript()
+  _formatTranscript(gPendingPreview)
+  _scrollTranscript()
   gWorkspace.theme = theme
   saved = try(gWorkspace.save())
   RedrawWindow(gApp.hwnd, 0, 0, 0x0085)
@@ -533,7 +565,7 @@ function _drawButton(pointer)
   right = rawbytes.readU32LE(item, 48)
   bottom = rawbytes.readU32LE(item, 52)
   backgroundBrush = gSkin.sidebarBrush
-  if id == ID_IMAGE or id == ID_AUDIO or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
+  if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
   if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_PROMPT_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
   if id == ID_DRAWER then backgroundBrush = gSkin.canvasBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
@@ -610,19 +642,20 @@ function _measureCombo(pointer)
 end function
 
 function _controlColor(hdc, child, message)
-  global gApp, gSkin, gLayout, gPalette, gNav, gSpeedLabel
+  global gApp, gSkin, gLayout, gPalette, gNav, gSpeedLabel, gPendingLabel, gPendingPreview
   brush = gSkin.sidebarBrush
   background = gPalette.sidebar
   textColor = gPalette.muted
   if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
+  if child == gPendingPreview then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
   if child == gApp.inputEdit then brush = gSkin.inputBrush background = gPalette.input textColor = gPalette.text end if
-  if child == gApp.statusLabel or child == gSpeedLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
+  if child == gApp.statusLabel or child == gSpeedLabel or child == gPendingLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
   if len(gLayout.drawerItems) > 0 then
     for i = 0 to len(gLayout.drawerItems) - 1
       if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = gPalette.panel textColor = gPalette.text break end if
     end for
   end if
-  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit and child != gNav.projectList and child != gNav.chatList then
+  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit and child != gPendingPreview and child != gNav.projectList and child != gNav.chatList then
     brush = gSkin.inputBrush
     background = gPalette.input
   end if
@@ -636,6 +669,29 @@ function _status(value)
   if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
 end function
 
+function _formatTranscript(target = void)
+  global gApp, gPalette
+  if target is void then target = gApp.transcriptEdit end if
+  if target == 0 then return end if
+  SendMessageW(target, EM_SETBKGNDCOLOR, 0, gPalette.canvas)
+  format = bytes(92, 0)
+  rawbytes.writeU32LE(format, 0, 92)
+  rawbytes.writeU32LE(format, 4, 0x40000000)
+  rawbytes.writeU32LE(format, 20, gPalette.text)
+  SendMessageBufferW(target, EM_SETCHARFORMAT, 4, format)
+end function
+
+function _scrollTranscript()
+  global gApp
+  if gApp.transcriptEdit == 0 then return end if
+  SendMessageW(gApp.transcriptEdit, EM_SETSEL, -1, -1)
+  SendMessageW(gApp.transcriptEdit, EM_SCROLLCARET, 0, 0)
+  SendMessageW(gApp.transcriptEdit, WM_VSCROLL, SB_BOTTOM, 0)
+  bottom = bytes(8, 0)
+  rawbytes.writeU32LE(bottom, 4, 0x7FFFFFFF)
+  SendMessageBufferW(gApp.transcriptEdit, EM_SETSCROLLPOS, 0, bottom)
+end function
+
 function _error(value)
   global gApp
   _status(value)
@@ -644,13 +700,135 @@ end function
 
 function _append(value)
   global gApp
+  wasEmpty = gApp.transcript == ""
   gApp.transcript = gApp.transcript + value
   if len(gApp.transcript) > 60000 then gApp.transcript = strings.substr(gApp.transcript, len(gApp.transcript) - 50000, 50000) end if
-  SetWindowTextW(gApp.transcriptEdit, gApp.transcript)
-  ShowWindow(gApp.transcriptEdit, 5)
-  InvalidateRect(gApp.hwnd, 0, false)
   SendMessageW(gApp.transcriptEdit, EM_SETSEL, -1, -1)
-  SendMessageW(gApp.transcriptEdit, EM_SCROLLCARET, 0, 0)
+  SendMessageTextW(gApp.transcriptEdit, EM_REPLACESEL, 0, value)
+  ShowWindow(gApp.transcriptEdit, 5)
+  if wasEmpty then InvalidateRect(gApp.hwnd, 0, false) end if
+  _scrollTranscript()
+end function
+
+function _insertRtf(rtf, target = void)
+  global gApp
+  if target is void then target = gApp.transcriptEdit end if
+  data = bytes(rtf)
+  terminated = bytes(len(data) + 1, 0)
+  CopyNativeBytes(nativeBytesPtr(terminated), data, len(data))
+  options = bytes(8, 0)
+  rawbytes.writeU32LE(options, 0, 2)
+  rawbytes.writeU32LE(options, 4, 65001)
+  SendMessageW(target, EM_SETSEL, -1, -1)
+  before = GetWindowTextLengthW(target)
+  SendMessageW(target, EM_SETREADONLY, 0, 0)
+  inserted = SendMessageBufferW(target, EM_SETTEXTEX, nativeBytesPtr(options), terminated)
+  SendMessageW(target, EM_SETREADONLY, 1, 0)
+  after = GetWindowTextLengthW(target)
+  _formatTranscript(target)
+  if target == gApp.transcriptEdit then _scrollTranscript() end if
+  return inserted > 0 and after > before
+end function
+
+function _imageRtf(path, maxWidth = 420, maxHeight = 260)
+  global gGdiToken, gPreviewCounter
+  if gGdiToken == 0 then return error(1785, "Bildvorschau nicht verfügbar") end if
+  imageSlot = bytes(8, 0)
+  if GdipLoadImageFromFile(path, imageSlot) != 0 then return error(1785, "Bild kann nicht dekodiert werden") end if
+  image = _readPointer(imageSlot, 0)
+  widthSlot = bytes(4, 0)
+  heightSlot = bytes(4, 0)
+  widthOk = GdipGetImageWidth(image, widthSlot)
+  heightOk = GdipGetImageHeight(image, heightSlot)
+  width = rawbytes.readU32LE(widthSlot, 0)
+  height = rawbytes.readU32LE(heightSlot, 0)
+  if widthOk != 0 or heightOk != 0 or width == 0 or height == 0 or width > 20000 or height > 20000 then GdipDisposeImage(image) return error(1785, "Ungültige Bildgröße") end if
+  previewWidth = width
+  previewHeight = height
+  if width > maxWidth or height > maxHeight then
+    if width * maxHeight > height * maxWidth then
+      previewWidth = maxWidth
+      previewHeight = math.floorInt(height * maxWidth * 1.0 / width)
+    else
+      previewHeight = maxHeight
+      previewWidth = math.floorInt(width * maxHeight * 1.0 / height)
+    end if
+  end if
+  if previewWidth < 1 then previewWidth = 1 end if
+  if previewHeight < 1 then previewHeight = 1 end if
+  thumbnailSlot = bytes(8, 0)
+  created = GdipGetImageThumbnail(image, previewWidth, previewHeight, thumbnailSlot, 0, 0)
+  GdipDisposeImage(image)
+  if created != 0 then return error(1785, "Bildvorschau konnte nicht erzeugt werden") end if
+  thumbnail = _readPointer(thumbnailSlot, 0)
+  tempBuffer = bytes(520, 0)
+  pathLength = GetTempPathW(260, tempBuffer)
+  if pathLength == 0 or pathLength >= 260 then GdipDisposeImage(thumbnail) return error(1785, "Temporärer Ordner nicht verfügbar") end if
+  tempRoot = decode16Z(tempBuffer)
+  gPreviewCounter = gPreviewCounter + 1
+  tempFile = tempRoot + "MiniLLM-preview-" + str(GetCurrentProcessId()) + "-" + str(gPreviewCounter) + ".png"
+  encoder = bytes(16, 0)
+  pngClsid = [6, 244, 124, 85, 4, 26, 211, 17, 154, 115, 0, 0, 248, 30, 243, 46]
+  for i = 0 to 15
+    encoder[i] = pngClsid[i]
+  end for
+  saved = GdipSaveImageToFile(thumbnail, tempFile, encoder, 0)
+  GdipDisposeImage(thumbnail)
+  if saved != 0 then DeleteFileW(tempFile) return error(1785, "Bildvorschau konnte nicht gespeichert werden") end if
+  picture = try(files.readAllBytes(tempFile, 2000000))
+  DeleteFileW(tempFile)
+  if typeof(picture) == "error" then return picture end if
+  return "{\\rtf1\\ansi{\\pict\\pngblip\\picw" + str(previewWidth) + "\\pich" + str(previewHeight) + "\\picwgoal" + str(previewWidth * 15) + "\\pichgoal" + str(previewHeight * 15) + " " + rawbytes.toHex(picture) + "}}"
+end function
+
+function _isImageFile(path)
+  lower = strings.toLowerAscii(path)
+  return strings.endsWith(lower, ".png") or strings.endsWith(lower, ".jpg") or strings.endsWith(lower, ".jpeg") or strings.endsWith(lower, ".gif") or strings.endsWith(lower, ".bmp") or strings.endsWith(lower, ".tif") or strings.endsWith(lower, ".tiff")
+end function
+
+function _appendAttachment(path, kind)
+  if kind == "file" and _isImageFile(path) then kind = "image" end if
+  name = paths.fileName(path)
+  if name == "" then name = path end if
+  if kind == "image" then
+    _append("🖼  " + name + "\r\n")
+    if fs.isFile(path) then
+      rtf = try(_imageRtf(path))
+      if typeof(rtf) == "string" and _insertRtf(rtf) then _append("\r\n") return true end if
+    end if
+    _append("[Bildvorschau nicht verfügbar]\r\n")
+    return false
+  end if
+  if kind == "audio" then _append("♫  Audio: " + name + "\r\n") return true end if
+  _append("▣  Datei: " + name + "\r\n")
+  return true
+end function
+
+function _updatePendingLabel()
+  global gApp, gPendingLabel, gPendingPreview
+  if gPendingLabel == 0 then return end if
+  label = ""
+  if gApp.mediaPath != "" then label = "Angehängt: " + paths.fileName(gApp.mediaPath) end if
+  if gApp.filePath != "" then label = "Datei: " + paths.fileName(gApp.filePath) end if
+  SetWindowTextW(gPendingLabel, label)
+  if gPendingPreview != 0 then
+    path = gApp.mediaPath
+    if gApp.filePath != "" then path = gApp.filePath end if
+    SetWindowTextW(gPendingPreview, "")
+    if path != "" then
+      shown = false
+      if _isImageFile(path) and fs.isFile(path) then
+        preview = try(_imageRtf(path, 280, 62))
+        if typeof(preview) == "string" then shown = _insertRtf(preview, gPendingPreview) end if
+      end if
+      if not shown then
+        caption = "▣ Datei: " + paths.fileName(path)
+        if gApp.mediaPath != "" then caption = "♫ Audio: " + paths.fileName(path) end if
+        SetWindowTextW(gPendingPreview, caption)
+      end if
+    end if
+    _layout()
+  end if
 end function
 
 function _fileDialog(saveFile, title)
@@ -757,6 +935,8 @@ function _newChat()
   if typeof(persisted) == "error" then return persisted end if
   if gApp.conversation is not void then gApp.conversation.reset() end if
   gApp.mediaPath = ""
+  gApp.filePath = ""
+  _updatePendingLabel()
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
@@ -795,6 +975,9 @@ function _selectChat()
   if typeof(location) == "error" then return location end if
   restored = try(gApp.conversation.restore(location))
   if typeof(restored) == "error" then _refreshSidebar() return restored end if
+  gApp.mediaPath = ""
+  gApp.filePath = ""
+  _updatePendingLabel()
   gWorkspace.activeChatId = id
   persisted = try(gWorkspace.save())
   if typeof(persisted) == "error" then return persisted end if
@@ -854,7 +1037,7 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub, gNav, gPrompt, gSpeedLabel
+  global gApp, gLayout, gHub, gNav, gPrompt, gSpeedLabel, gPendingLabel, gPendingPreview
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
@@ -864,10 +1047,18 @@ function _buildControls(hwnd)
   gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 548, 103, 32, ID_OPEN)
   gApp.saveButton = _control("BUTTON", "Exportieren", WS_TABSTOP | BS_OWNERDRAW, 126, 548, 103, 32, ID_SAVE)
   gLayout.drawerButton = _control("BUTTON", "Einstellungen", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 150, 36, ID_DRAWER)
-  gApp.transcriptEdit = _control("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 280, 112, 830, 420, 0)
+  LoadLibraryW("Msftedit.dll")
+  gApp.transcriptEdit = _control("RICHEDIT50W", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 280, 112, 830, 420, 0)
+  SendMessageW(gApp.transcriptEdit, EM_EXLIMITTEXT, 0, 10000000)
+  _formatTranscript()
+  gPendingPreview = _control("RICHEDIT50W", "", ES_MULTILINE | ES_READONLY, 300, 450, 830, 86, 0)
+  _formatTranscript(gPendingPreview)
+  ShowWindow(gPendingPreview, 0)
   gApp.inputEdit = _control("EDIT", "", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 300, 630, 640, 66, 0)
   gApp.imageButton = _control("BUTTON", "+ Bild", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 84, 30, ID_IMAGE)
-  gApp.audioButton = _control("BUTTON", "+ Audio", WS_TABSTOP | BS_OWNERDRAW, 390, 710, 90, 30, ID_AUDIO)
+  gApp.audioButton = _control("BUTTON", "+ Audio", WS_TABSTOP | BS_OWNERDRAW, 390, 710, 84, 30, ID_AUDIO)
+  gApp.fileButton = _control("BUTTON", "+ Datei", WS_TABSTOP | BS_OWNERDRAW, 480, 710, 84, 30, ID_FILE)
+  gPendingLabel = _control("STATIC", "", 0, 300, 600, 650, 22, 0)
   gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
   gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
   gApp.statusLabel = _control("STATIC", "Kein Modell geladen", 0, 278, 64, 800, 22, 0)
@@ -955,7 +1146,7 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
-  global gApp, gLayout, gNav, gSpeedLabel
+  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
@@ -968,10 +1159,19 @@ function _layout()
   mainRight = width - drawerWidth
   contentWidth = mainRight - 247 - 56
   contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
-  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, height - 322, true)
+  attached = gApp.mediaPath != "" or gApp.filePath != ""
+  transcriptHeight = height - 322
+  if attached then transcriptHeight = transcriptHeight - 100 end if
+  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, transcriptHeight, true)
+  if gPendingPreview != 0 then
+    MoveWindow(gPendingPreview, contentLeft + 22, height - 296, contentWidth - 44, 80, true)
+    if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
+  end if
   MoveWindow(gApp.inputEdit, contentLeft + 22, height - 162, contentWidth - 44, 62, true)
   MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 84, 30, true)
-  MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 90, 30, true)
+  MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 84, 30, true)
+  MoveWindow(gApp.fileButton, contentLeft + 200, height - 91, 84, 30, true)
+  MoveWindow(gPendingLabel, contentLeft + 22, height - 194, contentWidth - 44, 24, true)
   MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
@@ -988,6 +1188,7 @@ function _layout()
     item = gLayout.drawerItems[i]
     MoveWindow(item.hwnd, gLayout.drawerX + item.x, item.y, item.width, item.height, true)
   end for
+  _scrollTranscript()
   InvalidateRect(gApp.hwnd, 0, false)
 end function
 
@@ -1382,6 +1583,7 @@ function _setBusy(busy)
   EnableWindow(gApp.settingsButton, not busy)
   EnableWindow(gApp.imageButton, not busy)
   EnableWindow(gApp.audioButton, not busy)
+  EnableWindow(gApp.fileButton, not busy)
   EnableWindow(gApp.demoCheck, not busy)
   EnableWindow(gNav.projectList, not busy)
   EnableWindow(gNav.chatList, not busy)
@@ -1436,6 +1638,8 @@ function _loadModel()
   gApp.agent = chat.Agent.create(opened)
   EnableWindow(gPrompt.reasoningCombo, opened.profile == "qwen35")
   gApp.mediaPath = ""
+  gApp.filePath = ""
+  _updatePendingLabel()
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
@@ -1469,15 +1673,61 @@ function _attachMedia(kind, path)
   if path != "" then
     if not fs.exists(path) then return error(1785, "Anhang nicht gefunden: " + path) end if
     gApp.mediaPath = path
+    gApp.filePath = ""
+    _updatePendingLabel()
     _status("Anhang: " + path)
   end if
   return true
 end function
 
+function _attachFile(path)
+  global gApp
+  if gApp.conversation is void then return error(1785, "Bitte zuerst ein Modell laden.") end if
+  if not fs.isFile(path) then return error(1785, "Datei nicht gefunden: " + path) end if
+  if _isImageFile(path) and gApp.settings.projectorPath != "" and gApp.conversation.model.supportsVision() then return _attachMedia("image", path) end if
+  gApp.filePath = path
+  gApp.mediaPath = ""
+  _updatePendingLabel()
+  _status("Datei angehängt: " + path)
+  return true
+end function
+
+function _fileExcerpt(path)
+  file = try(files.openRead(path))
+  if typeof(file) == "error" then return "" end if
+  size = try(file.size())
+  if typeof(size) == "error" then file.close() return "" end if
+  count = size
+  if count > 10000 then count = 10000 end if
+  buffer = bytes(count, 0)
+  if count > 0 then
+    read = try(file.readExactAt(0, buffer, 0, count))
+    if typeof(read) == "error" then file.close() return "" end if
+  end if
+  file.close()
+  if count > 0 then
+    for i = 0 to count - 1
+      if buffer[i] == 0 then return "" end if
+    end for
+  end if
+  content = decode(buffer)
+  attempts = 0
+  while typeof(content) != "string" and count > 0 and attempts < 4
+    count = count - 1
+    attempts = attempts + 1
+    content = decode(slice(buffer, 0, count))
+  end while
+  if typeof(content) != "string" then return "" end if
+  if size > count then content = content + "\n[Dateiauszug gekürzt]" end if
+  return content
+end function
+
 function _worker(request)
   paths = []
   if request.mediaPath != "" then paths = [request.mediaPath] end if
-  started = try(request.agent.beginMediaStream(request.text, paths))
+  filePaths = []
+  if request.filePath != "" then filePaths = [request.filePath] end if
+  started = try(request.agent.beginMediaStream(request.text, paths, request.displayText, filePaths))
   if typeof(started) == "error" then request.events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
   while true
     if threadStopRequested() then
@@ -1498,13 +1748,25 @@ function _send()
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
   if gApp.agent is void then _error("Bitte zuerst ein Modell laden.") return end if
   text = strings.trim(_readText(gApp.inputEdit))
-  if text == "" and gApp.mediaPath == "" then return end if
+  if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
   if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error("Anhang nicht gefunden: " + gApp.mediaPath) return end if
+  if gApp.filePath != "" and not fs.isFile(gApp.filePath) then _error("Datei nicht gefunden: " + gApp.filePath) return end if
   if text == "" then
-    mediaName = strings.toLowerAscii(gApp.mediaPath)
-    text = "Describe this image."
-    if strings.endsWith(mediaName, ".mp3") or strings.endsWith(mediaName, ".wav") or strings.endsWith(mediaName, ".flac") or strings.endsWith(mediaName, ".ogg") then text = "Transcribe this audio." end if
+    if gApp.filePath != "" then text = "Fasse die angehängte Datei zusammen."
+    else
+      mediaName = strings.toLowerAscii(gApp.mediaPath)
+      text = "Describe this image."
+      if strings.endsWith(mediaName, ".mp3") or strings.endsWith(mediaName, ".wav") or strings.endsWith(mediaName, ".flac") or strings.endsWith(mediaName, ".ogg") then text = "Transcribe this audio." end if
+    end if
   end if
+  modelText = text
+  if gApp.filePath != "" then
+    fileName = paths.fileName(gApp.filePath)
+    excerpt = _fileExcerpt(gApp.filePath)
+    if excerpt == "" then modelText = text + "\n\nDatei: " + fileName + ". Der Inhalt ist kein lesbarer UTF-8-Text."
+    else modelText = text + "\n\nDatei " + fileName + ":\n" + excerpt end if
+  end if
+  if not chat._safeContent(modelText) then _error("Die Nachricht oder Datei enthält reservierte Modell-Steuerzeichen.") return end if
   if gWorkspace.activeChatId == "" then
     title = strings.replaceAll(text, "\n", " ")
     if len(title) > 48 then title = strings.substr(title, 0, 48) + "…" end if
@@ -1514,16 +1776,23 @@ function _send()
   end if
   events = try(channels.Channel.new(256))
   if typeof(events) == "error" then _error(events.message) return end if
-  request = RunRequest(gApp.agent, text, gApp.mediaPath, events)
+  request = RunRequest(gApp.agent, modelText, text, gApp.mediaPath, gApp.filePath, events)
   worker = Thread(_worker, "MiniLLMGui-inference")
   if not worker.Start(request) then events.Dispose() _error("Inferenz-Thread konnte nicht starten.") return end if
   gApp.events = events
   gApp.worker = worker
-  prefix = "DU\r\n" + text
-  if gApp.mediaPath != "" then prefix = prefix + " [" + gApp.mediaPath + "]" end if
-  _append(prefix + "\r\n\r\nMINILLM\r\n")
+  _append("DU\r\n" + text + "\r\n")
+  if gApp.mediaPath != "" then
+    kind = "audio"
+    if _isImageFile(gApp.mediaPath) then kind = "image" end if
+    _appendAttachment(gApp.mediaPath, kind)
+  end if
+  if gApp.filePath != "" then _appendAttachment(gApp.filePath, "file") end if
+  _append("\r\nMINILLM\r\n")
   gApp.responseStart = len(gApp.transcript)
   gApp.mediaPath = ""
+  gApp.filePath = ""
+  _updatePendingLabel()
   SetWindowTextW(gApp.inputEdit, "")
   _setBusy(true)
   _status("Generierung läuft ...")
@@ -1574,6 +1843,14 @@ function _poll()
         if typeof(loaded) == "error" then gApp.transcript = gApp.transcript + "load failed: " + loaded.message end if
       end if
     end if
+    if gApp.smokeMode == "--smoke-file-chat" then
+      saved = try(_saveChat(gApp.smokeChatPath))
+      if typeof(saved) == "error" then gApp.transcript = gApp.transcript + "save failed: " + saved.message
+      else
+        loaded = try(_openChat(gApp.smokeChatPath))
+        if typeof(loaded) == "error" then gApp.transcript = gApp.transcript + "load failed: " + loaded.message end if
+      end if
+    end if
     fs.writeAllText(gApp.smokeOutput, gApp.transcript)
     DestroyWindow(gApp.hwnd)
     return
@@ -1590,8 +1867,7 @@ function _handleEvent(event)
   if event.kind == "cancelled" then _append("\r\n[Abgebrochen]\r\n") _status("Generierung abgebrochen") return end if
   if event.kind == "done" then
     if gApp.conversation.profile == "qwen3asr" and gApp.responseStart <= len(gApp.transcript) then
-      gApp.transcript = strings.substr(gApp.transcript, 0, gApp.responseStart) + event.response.text
-      SetWindowTextW(gApp.transcriptEdit, gApp.transcript)
+      _showHistory()
     end if
     _append("\r\n\r\n")
     stats = event.response.stats
@@ -1616,13 +1892,29 @@ function _showHistory()
   if gApp.conversation.messages.len() > 0 then
     for i = 0 to gApp.conversation.messages.len() - 1
       message = gApp.conversation.messages.get(i)
-      content = message.content
-      if message.role == "assistant" then content = chat._visible(content, gApp.conversation.profile) end if
-      if message.role == "user" then _append("DU\r\n" + content + "\r\n\r\n") end if
+      content = message.displayContent
+      if message.role == "assistant" then content = chat._visible(message.content, gApp.conversation.profile, gApp.conversation.settings.reasoningMode) end if
+      if message.role == "user" then
+        _append("DU\r\n" + content + "\r\n")
+        if len(message.mediaPaths) > 0 then
+          for j = 0 to len(message.mediaPaths) - 1
+            kind = "audio"
+            if _isImageFile(message.mediaPaths[j]) then kind = "image" end if
+            _appendAttachment(message.mediaPaths[j], kind)
+          end for
+        end if
+        if len(message.filePaths) > 0 then
+          for j = 0 to len(message.filePaths) - 1
+            _appendAttachment(message.filePaths[j], "file")
+          end for
+        end if
+        _append("\r\n")
+      end if
       if message.role == "assistant" and content != "" then _append("MINILLM\r\n" + content + "\r\n\r\n") end if
       if message.role == "tool" then _append("[Tool-Ergebnis: " + content + "]\r\n") end if
     end for
   end if
+  _scrollTranscript()
 end function
 
 function _saveChat(path)
@@ -1641,6 +1933,8 @@ function _openChat(path)
   saved = try(_autosaveChat())
   if typeof(saved) == "error" then return saved end if
   gApp.mediaPath = ""
+  gApp.filePath = ""
+  _updatePendingLabel()
   restored = try(gApp.conversation.restore(path))
   if typeof(restored) == "error" then return restored end if
   record = try(gWorkspace.newChat(paths.fileName(path)))
@@ -1761,6 +2055,14 @@ function _command(id)
     end if
     return
   end if
+  if id == ID_FILE then
+    path = _fileDialog(false, "Datei auswählen")
+    if path != "" then
+      attached = try(_attachFile(path))
+      if typeof(attached) == "error" then _error(attached.message) end if
+    end if
+    return
+  end if
   if gApp.conversation is void then _error("Bitte zuerst ein Modell laden.") return end if
   if id == ID_CLEAR then
     cleared = try(_newChat())
@@ -1784,7 +2086,7 @@ function _command(id)
 end function
 
 function _wndproc(hwnd, message, wParam, lParam)
-  global gApp, gHub
+  global gApp, gHub, gGdiToken
   if message == WM_CREATE then _buildControls(hwnd) return 0 end if
   if message == WM_SIZE then _layout() return 0 end if
   if message == WM_PAINT then _paint() return 0 end if
@@ -1822,6 +2124,7 @@ function _wndproc(hwnd, message, wParam, lParam)
   if message == WM_DESTROY then
     KillTimer(hwnd, 1)
     if gApp.conversation is not void then gApp.conversation.close() end if
+    if gGdiToken != 0 then GdiplusShutdown(gGdiToken) end if
     _freeSkin()
     PostQuitMessage(0)
     return 0
@@ -1830,7 +2133,7 @@ function _wndproc(hwnd, message, wParam, lParam)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gSpeedLabel
+  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -1846,12 +2149,28 @@ function main(args)
   smokeRepo = ""
   smokeFilename = ""
   if len(args) > 0 then
-    if args[0] == "--smoke-hub" then
+    if args[0] == "--smoke-scroll" then
+      if len(args) != 2 then return 2 end if
+      smokeMode = args[0]
+      smokeOutput = args[1]
+    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" then
+      if len(args) != 3 then return 2 end if
+      smokeMode = args[0]
+      smokeMediaPath = args[1]
+      smokeOutput = args[2]
+    else if args[0] == "--smoke-hub" then
       if len(args) != 4 then return 2 end if
       smokeMode = "--smoke-hub"
       smokeRepo = args[1]
       smokeFilename = args[2]
       smokeOutput = args[3]
+    else if args[0] == "--smoke-file-chat" then
+      if len(args) != 5 then return 2 end if
+      smokeMode = args[0]
+      settings.modelPath = args[1]
+      smokeMediaPath = args[2]
+      smokeOutput = args[3]
+      smokeChatPath = args[4]
     else if args[0] == "--smoke-appdata" then
       if len(args) != 3 then return 2 end if
       smokeMode = "--smoke-appdata"
@@ -1899,7 +2218,15 @@ function main(args)
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gPrompt = PromptControls(0, 0, 0, 0)
   gSpeedLabel = 0
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", smokeOutput, smokeMode, smokeChatPath, 0)
+  gPendingLabel = 0
+  gPendingPreview = 0
+  gPreviewCounter = 0
+  gGdiToken = 0
+  gdiInput = bytes(24, 0)
+  rawbytes.writeU32LE(gdiInput, 0, 1)
+  gdiSlot = bytes(8, 0)
+  if GdiplusStartup(gdiSlot, gdiInput, 0) == 0 then gGdiToken = _readPointer(gdiSlot, 0) end if
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, 0)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)
@@ -1918,6 +2245,42 @@ function main(args)
   UpdateWindow(hwnd)
   _layout()
   if smokeOutput != "" then
+    if smokeMode == "--smoke-scroll" then
+      lines = ""
+      for i = 0 to 199
+        lines = lines + "Line " + str(i) + "\r\n"
+      end for
+      _append(lines)
+      UpdateWindow(gApp.transcriptEdit)
+      info = bytes(28, 0)
+      rawbytes.writeU32LE(info, 0, 28)
+      rawbytes.writeU32LE(info, 4, 0x17)
+      got = GetScrollInfo(gApp.transcriptEdit, SB_VERT, info)
+      maximum = rawbytes.readU32LE(info, 12)
+      page = rawbytes.readU32LE(info, 16)
+      position = rawbytes.readU32LE(info, 20)
+      result = "scroll failed"
+      if got and maximum > page and position + page >= maximum then result = "scroll ok" end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "scroll ok" then return 0 else return 1 end if
+    end if
+    if smokeMode == "--smoke-preview" or smokeMode == "--smoke-file" then
+      if smokeMode == "--smoke-preview" then gApp.mediaPath = smokeMediaPath else gApp.filePath = smokeMediaPath end if
+      _updatePendingLabel()
+      pendingShown = IsWindowVisible(gPendingPreview) and GetWindowTextLengthW(gPendingPreview) > 0
+      if smokeMode == "--smoke-preview" then pendingShown = pendingShown and GetWindowTextLengthW(gPendingPreview) == 1 end if
+      _append("DU\r\nTest\r\n")
+      kind = "file"
+      if smokeMode == "--smoke-preview" then kind = "image" end if
+      inserted = _appendAttachment(smokeMediaPath, kind)
+      result = "attachment failed"
+      if inserted and pendingShown and strings.contains(gApp.transcript, paths.fileName(smokeMediaPath)) and GetWindowTextLengthW(gApp.transcriptEdit) > 10 then result = "attachment ok" end if
+      if kind == "file" and not strings.contains(_fileExcerpt(smokeMediaPath), "Project file") then result = "attachment failed" end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "attachment ok" then return 0 else return 1 end if
+    end if
     if smokeMode == "--smoke-appdata" then
       saved = try(_saveAppSettings())
       result = "appdata failed"
@@ -1970,6 +2333,11 @@ function main(args)
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
       prompt = "Say only the word sunrise."
+      if smokeMode == "--smoke-file-chat" then
+        attached = try(_attachFile(smokeMediaPath))
+        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if
+        prompt = "Which words are in the attached file? Answer briefly."
+      end if
       if smokeMode == "--smoke-tool" then prompt = "Use the add_numbers tool to add 17.5 and 23.25. Then state only the result." end if
       if smokeMode == "--smoke-cancel" then prompt = "Write a long story about the history of the world in many chapters." end if
       if smokeMode == "--smoke-image" or smokeMode == "--smoke-audio" then
