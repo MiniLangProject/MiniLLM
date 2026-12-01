@@ -1,0 +1,34 @@
+// Opt-in in-process image and audio integration using two pinned GGUF pairs.
+import std.llm_chat as chat
+import std.llm_settings as cfg
+import std.string as strings
+
+function main(args)
+  if len(args) != 6 then return error(1785, "expected vision model/projector/image and ASR model/projector/audio") end if
+  vision = cfg.Settings.defaults(args[0])
+  vision.projectorPath = args[1]
+  vision.contextTokens = 4096
+  vision.maxTokens = 64
+  visualChat = try(chat.Chat.open(vision))
+  if typeof(visualChat) == "error" then return visualChat end if
+  if not visualChat.model.supportsVision() or visualChat.model.supportsAudio() then return error(1785, "wrong Qwen3.5 media capabilities") end if
+  agent = chat.Agent.create(visualChat)
+  seen = try(agent.runMedia("What event does the newspaper headline describe? Answer briefly.", args[2]))
+  if typeof(seen) == "error" then return seen end if
+  if strings.indexOf(seen.text, "moon", 0) < 0 then return error(1785, "vision answer missed moon landing") end if
+  visualChat.close()
+
+  audio = cfg.Settings.defaults(args[3])
+  audio.projectorPath = args[4]
+  audio.systemPrompt = ""
+  audio.contextTokens = 4096
+  audio.maxTokens = 96
+  audioChat = try(chat.Chat.open(audio))
+  if typeof(audioChat) == "error" then return audioChat end if
+  if audioChat.model.supportsVision() or not audioChat.model.supportsAudio() then return error(1785, "wrong ASR media capabilities") end if
+  transcript = try(audioChat.sendMedia("Transcribe this audio.", args[5]))
+  if typeof(transcript) == "error" then return transcript end if
+  if strings.indexOf(transcript.text, "New York Times", 0) < 0 then return error(1785, "audio transcript missed expected phrase") end if
+  audioChat.close()
+  print "LLM MEDIA [OK]"
+end function

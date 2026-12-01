@@ -1,0 +1,1492 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native Windows chat UI. Inference and event handling stay in MiniLang.
+import std.llm_chat as chat
+import std.llm_settings as cfg
+import std.concurrent.channel as channels
+import std.string as strings
+import std.bytes as rawbytes
+import std.fs as fs
+import std.llm_hub as hub
+import std.io.file as files
+import std.path as paths
+
+extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
+extern function GetLastError() from "kernel32.dll" returns u32
+extern function RegisterClassW(definition as bytes) from "user32.dll" returns u16
+extern function CreateWindowExW(exStyle as u32, className as wstr, title as wstr, style as u32, x as i32, y as i32, width as i32, height as i32, parent as ptr, controlId as ptr, instance as ptr, parameter as ptr) from "user32.dll" returns ptr
+extern function DefWindowProcW(hwnd as ptr, message as u32, wParam as ptr, lParam as ptr) from "user32.dll" returns ptr
+extern function GetMessageW(message as bytes, hwnd as ptr, minMessage as u32, maxMessage as u32) from "user32.dll" returns i32
+extern function TranslateMessage(message as bytes) from "user32.dll" returns bool
+extern function DispatchMessageW(message as bytes) from "user32.dll" returns ptr
+extern function ShowWindow(hwnd as ptr, command as i32) from "user32.dll" returns bool
+extern function UpdateWindow(hwnd as ptr) from "user32.dll" returns bool
+extern function DestroyWindow(hwnd as ptr) from "user32.dll" returns bool
+extern function PostQuitMessage(code as i32) from "user32.dll" returns void
+extern function GetClientRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
+extern function MoveWindow(hwnd as ptr, x as i32, y as i32, width as i32, height as i32, repaint as bool) from "user32.dll" returns bool
+extern function SetWindowTextW(hwnd as ptr, text as wstr) from "user32.dll" returns bool
+extern function GetWindowTextW(hwnd as ptr, text as bytes, capacity as i32) from "user32.dll" returns i32
+extern function GetWindowTextLengthW(hwnd as ptr) from "user32.dll" returns i32
+extern function EnableWindow(hwnd as ptr, enabled as bool) from "user32.dll" returns bool
+extern function SetFocus(hwnd as ptr) from "user32.dll" returns ptr
+extern function SendMessageW(hwnd as ptr, message as u32, wParam as ptr, lParam as ptr) from "user32.dll" returns ptr
+extern function SendMessageTextW(hwnd as ptr, message as u32, wParam as ptr, lParam as wstr) from "user32.dll" symbol "SendMessageW" returns ptr
+extern function SendMessageBufferW(hwnd as ptr, message as u32, wParam as ptr, lParam as bytes) from "user32.dll" symbol "SendMessageW" returns ptr
+extern function SetTimer(hwnd as ptr, id as ptr, interval as u32, callback as ptr) from "user32.dll" returns ptr
+extern function KillTimer(hwnd as ptr, id as ptr) from "user32.dll" returns bool
+extern function MessageBoxW(hwnd as ptr, text as wstr, caption as wstr, style as u32) from "user32.dll" returns i32
+extern function LoadCursorW(instance as ptr, name as ptr) from "user32.dll" returns ptr
+extern function GetStockObject(index as i32) from "gdi32.dll" returns ptr
+extern function GetOpenFileNameW(options as bytes) from "comdlg32.dll" returns bool
+extern function GetSaveFileNameW(options as bytes) from "comdlg32.dll" returns bool
+extern function BeginPaint(hwnd as ptr, paint as bytes) from "user32.dll" returns ptr
+extern function EndPaint(hwnd as ptr, paint as bytes) from "user32.dll" returns bool
+extern function FillRect(hdc as ptr, rect as bytes, brush as ptr) from "user32.dll" returns i32
+extern function DrawTextW(hdc as ptr, value as wstr, count as i32, rect as bytes, format as u32) from "user32.dll" returns i32
+extern function InvalidateRect(hwnd as ptr, rect as ptr, erase as bool) from "user32.dll" returns bool
+extern function CreateSolidBrush(color as u32) from "gdi32.dll" returns ptr
+extern function CreateFontW(height as i32, width as i32, escapement as i32, orientation as i32, weight as i32, italic as u32, underline as u32, strikeOut as u32, charSet as u32, outputPrecision as u32, clipPrecision as u32, quality as u32, pitchAndFamily as u32, face as wstr) from "gdi32.dll" returns ptr
+extern function SelectObject(hdc as ptr, object as ptr) from "gdi32.dll" returns ptr
+extern function DeleteObject(object as ptr) from "gdi32.dll" returns bool
+extern function SetTextColor(hdc as ptr, color as u32) from "gdi32.dll" returns u32
+extern function SetBkColor(hdc as ptr, color as u32) from "gdi32.dll" returns u32
+extern function SetBkMode(hdc as ptr, mode as i32) from "gdi32.dll" returns i32
+extern function RoundRect(hdc as ptr, left as i32, top as i32, right as i32, bottom as i32, width as i32, height as i32) from "gdi32.dll" returns bool
+extern function MoveNativeBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function CopyNativeBytes(destination as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function DwmSetWindowAttribute(hwnd as ptr, attribute as u32, value as bytes, size as u32) from "dwmapi.dll" returns i32
+extern function GetFocus() from "user32.dll" returns ptr
+extern function GetKeyState(key as i32) from "user32.dll" returns i32
+extern function IsWindowVisible(hwnd as ptr) from "user32.dll" returns bool
+
+const WS_CHILD = 0x40000000
+const WS_VISIBLE = 0x10000000
+const WS_BORDER = 0x00800000
+const WS_TABSTOP = 0x00010000
+const WS_VSCROLL = 0x00200000
+const WS_CLIPCHILDREN = 0x02000000
+const ES_MULTILINE = 0x0004
+const ES_AUTOVSCROLL = 0x0040
+const ES_READONLY = 0x0800
+const ES_WANTRETURN = 0x1000
+const WM_CREATE = 1
+const WM_DESTROY = 2
+const WM_SIZE = 5
+const WM_CLOSE = 16
+const WM_COMMAND = 0x111
+const WM_TIMER = 0x113
+const WM_SETFONT = 0x30
+const WM_PAINT = 0x0F
+const WM_ERASEBKGND = 0x14
+const WM_DRAWITEM = 0x2B
+const WM_MEASUREITEM = 0x2C
+const WM_CTLCOLOREDIT = 0x133
+const WM_CTLCOLORLISTBOX = 0x134
+const WM_CTLCOLORBTN = 0x135
+const WM_CTLCOLORSTATIC = 0x138
+const WM_KEYDOWN = 0x100
+const EM_SETSEL = 0xB1
+const EM_SCROLLCARET = 0xB7
+const EM_SETMARGINS = 0xD3
+const BM_GETCHECK = 0xF0
+const BM_SETCHECK = 0xF1
+const ID_BROWSE_MODEL = 101
+const ID_LOAD_MODEL = 102
+const ID_BROWSE_PROJECTOR = 103
+const ID_SETTINGS = 104
+const ID_SAVE = 105
+const ID_OPEN = 106
+const ID_CLEAR = 107
+const ID_IMAGE = 108
+const ID_AUDIO = 109
+const ID_SEND = 110
+const ID_STOP = 111
+const ID_DEMO = 112
+const ID_CPU = 113
+const ID_DRAWER = 114
+const ID_DRAWER_CLOSE = 115
+const ID_MODEL_TAB = 116
+const ID_TUNING_TAB = 117
+const ID_HUB_TAB = 118
+const ID_HUB_INSTALLED = 119
+const ID_HUB_SELECT = 120
+const ID_HUB_CATALOG = 121
+const ID_HUB_DOWNLOAD = 122
+const CBS_DROPDOWNLIST = 3
+const CBS_OWNERDRAWFIXED = 0x10
+const CBS_HASSTRINGS = 0x0200
+const CB_ADDSTRING = 0x143
+const CB_GETCURSEL = 0x147
+const CB_RESETCONTENT = 0x14B
+const CB_SETCURSEL = 0x14E
+const CB_GETLBTEXT = 0x148
+const CB_GETLBTEXTLEN = 0x149
+const BS_OWNERDRAW = 0x000B
+const DT_CENTER = 0x0001
+const DT_VCENTER = 0x0004
+const DT_SINGLELINE = 0x0020
+const DT_END_ELLIPSIS = 0x00008000
+const DT_NOPREFIX = 0x00000800
+const COLOR_CANVAS = 0x0023211F
+const COLOR_SIDEBAR = 0x001B1917
+const COLOR_PANEL = 0x00312D2A
+const COLOR_INPUT = 0x0036312E
+const COLOR_TEXT = 0x00F5F3F1
+const COLOR_MUTED = 0x00B4ABA3
+const COLOR_ACCENT = 0x00B9D64B
+const COLOR_BORDER = 0x0045403A
+
+struct UiSkin
+  normalFont
+  smallFont
+  titleFont
+  strongFont
+  canvasBrush
+  sidebarBrush
+  panelBrush
+  inputBrush
+  accentBrush
+  buttonBrush
+  borderBrush
+end struct
+
+struct DrawerItem
+  hwnd
+  x
+  y
+  width
+  height
+  page
+end struct
+
+struct UiLayout
+  drawerOpen
+  buildingDrawer
+  drawerX
+  drawerItems
+  drawerButton
+  drawerPage
+  buildingPage
+  modelTab
+  tuningTab
+  hubTab
+end struct
+
+struct HubControls
+  installedCombo
+  selectButton
+  catalogCombo
+  repoEdit
+  fileEdit
+  projectorEdit
+  downloadButton
+  installedPaths
+  events
+  worker
+  downloading
+  modelTarget
+  projectorTarget
+end struct
+
+struct HubDownloadRequest
+  repo
+  filename
+  projector
+  revision
+  events
+end struct
+
+struct TuningControls
+  gpuLayers
+  batch
+  threads
+  topK
+  topP
+  seed
+  repeatPenalty
+  timeout
+  stopSequences
+  contextOverflow
+  maxToolCalls
+  maxSummaryChars
+end struct
+
+struct GuiState
+  hwnd
+  instance
+  modelEdit
+  modelBrowse
+  modelLoad
+  cpuCheck
+  contextEdit
+  maxEdit
+  tempEdit
+  projectorEdit
+  projectorBrowse
+  settingsButton
+  saveButton
+  openButton
+  clearButton
+  imageButton
+  audioButton
+  demoCheck
+  transcriptEdit
+  inputEdit
+  sendButton
+  stopButton
+  statusLabel
+  tuning
+  transcript
+  settings
+  conversation
+  agent
+  worker
+  events
+  busy
+  closing
+  mediaPath
+  smokeOutput
+  smokeMode
+  smokeChatPath
+  responseStart
+end struct
+
+struct RunRequest
+  agent
+  text
+  mediaPath
+  events
+end struct
+
+function _putPointer(buffer, offset, value)
+  rawbytes.writeU32LE(buffer, offset, value & 0xFFFFFFFF)
+  rawbytes.writeU32LE(buffer, offset + 4, (value >> 32) & 0xFFFFFFFF)
+end function
+
+function _wideAscii(value)
+  input = bytes(value)
+  output = bytes((len(input) + 1) * 2, 0)
+  if len(input) > 0 then
+    for i = 0 to len(input) - 1
+      output[i * 2] = input[i]
+    end for
+  end if
+  return output
+end function
+
+function _readText(hwnd)
+  size = GetWindowTextLengthW(hwnd)
+  if size < 0 or size > 1000000 then return "" end if
+  data = bytes((size + 1) * 2, 0)
+  GetWindowTextW(hwnd, data, size + 1)
+  text = decode16Z(data)
+  if typeof(text) != "string" then return "" end if
+  return text
+end function
+
+function _numericText(value)
+  result = str(value)
+  if strings.endsWith(result, ".") then result = result + "0" end if
+  return result
+end function
+
+function _rect(left, top, right, bottom)
+  value = bytes(16, 0)
+  rawbytes.writeU32LE(value, 0, left)
+  rawbytes.writeU32LE(value, 4, top)
+  rawbytes.writeU32LE(value, 8, right)
+  rawbytes.writeU32LE(value, 12, bottom)
+  return value
+end function
+
+function _readPointer(value, offset)
+  return rawbytes.readU32LE(value, offset) | (rawbytes.readU32LE(value, offset + 4) << 32)
+end function
+
+function _drawText(hdc, value, left, top, right, bottom, font, color, flags)
+  SelectObject(hdc, font)
+  SetTextColor(hdc, color)
+  SetBkMode(hdc, 1)
+  DrawTextW(hdc, value, -1, _rect(left, top, right, bottom), flags | DT_NOPREFIX)
+end function
+
+function _clientSize()
+  global gApp
+  rect = bytes(16, 0)
+  GetClientRect(gApp.hwnd, rect)
+  return [rawbytes.readU32LE(rect, 8), rawbytes.readU32LE(rect, 12)]
+end function
+
+function _createSkin()
+  global gSkin
+  gSkin = UiSkin(
+    CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
+    CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
+    CreateFontW(-26, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
+    CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
+    CreateSolidBrush(COLOR_CANVAS),
+    CreateSolidBrush(COLOR_SIDEBAR),
+    CreateSolidBrush(COLOR_PANEL),
+    CreateSolidBrush(COLOR_INPUT),
+    CreateSolidBrush(COLOR_ACCENT),
+    CreateSolidBrush(0x003A3531),
+    CreateSolidBrush(COLOR_BORDER)
+  )
+end function
+
+function _freeSkin()
+  global gSkin
+  DeleteObject(gSkin.normalFont)
+  DeleteObject(gSkin.smallFont)
+  DeleteObject(gSkin.titleFont)
+  DeleteObject(gSkin.strongFont)
+  DeleteObject(gSkin.canvasBrush)
+  DeleteObject(gSkin.sidebarBrush)
+  DeleteObject(gSkin.panelBrush)
+  DeleteObject(gSkin.inputBrush)
+  DeleteObject(gSkin.accentBrush)
+  DeleteObject(gSkin.buttonBrush)
+  DeleteObject(gSkin.borderBrush)
+end function
+
+function _paint()
+  global gApp, gSkin, gLayout
+  paint = bytes(72, 0)
+  hdc = BeginPaint(gApp.hwnd, paint)
+  if hdc == 0 then return end if
+  size = _clientSize()
+  width = size[0]
+  height = size[1]
+  FillRect(hdc, _rect(0, 0, width, height), gSkin.canvasBrush)
+  FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
+  FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
+  FillRect(hdc, _rect(247, 91, width, 92), gSkin.borderBrush)
+  SelectObject(hdc, gSkin.accentBrush)
+  SelectObject(hdc, GetStockObject(8))
+  RoundRect(hdc, 20, 23, 58, 61, 14, 14)
+  _drawText(hdc, "M", 20, 25, 58, 58, gSkin.strongFont, COLOR_SIDEBAR, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  _drawText(hdc, "MiniLLM", 70, 23, 226, 49, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
+  _drawText(hdc, "LOCAL STUDIO", 72, 50, 225, 70, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  _drawText(hdc, "DEIN CHAT", 24, 88, 220, 107, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  _drawText(hdc, "MODELL", 24, height - 157, 220, height - 137, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  SelectObject(hdc, gSkin.panelBrush)
+  RoundRect(hdc, 16, height - 132, 229, height - 28, 18, 18)
+  modelName = gApp.settings.modelPath
+  if modelName == "" then modelName = "Noch kein Modell" end if
+  slash = strings.lastIndexOf(modelName, "\\")
+  forward = strings.lastIndexOf(modelName, "/")
+  if forward > slash then slash = forward end if
+  if slash >= 0 then modelName = strings.substr(modelName, slash + 1, len(modelName) - slash - 1) end if
+  _drawText(hdc, modelName, 29, height - 114, 215, height - 89, gSkin.strongFont, COLOR_TEXT, DT_SINGLELINE | DT_END_ELLIPSIS)
+  device = "GGUF lokal laden"
+  if gApp.conversation is not void then device = gApp.conversation.model.device + " / " + gApp.conversation.profile end if
+  _drawText(hdc, device, 29, height - 82, 215, height - 58, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE | DT_END_ELLIPSIS)
+  mainRight = width
+  if gLayout.drawerOpen then mainRight = width - 350 end if
+  _drawText(hdc, "Dein lokaler Chat", 278, 22, mainRight - 24, 58, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
+  if gApp.transcript == "" then
+    centerX = 247 + ((mainRight - 247) >> 1)
+    centerY = 130 + ((height - 330) >> 1)
+    _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, COLOR_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    hint = "Dein Modell läuft lokal auf deinem Rechner."
+    if gApp.conversation is void then hint = "Wähle links unter Modell & Tuning eine GGUF-Datei." end if
+    _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, COLOR_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  end if
+  chatWidth = mainRight - 247 - 56
+  if chatWidth > 840 then chatWidth = 840 end if
+  chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
+  _drawText(hdc, "NACHRICHT AN MINILLM", chatLeft + 12, height - 192, chatLeft + chatWidth, height - 171, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  SelectObject(hdc, gSkin.inputBrush)
+  RoundRect(hdc, chatLeft, height - 166, chatLeft + chatWidth, height - 34, 22, 22)
+  if gLayout.drawerOpen then
+    FillRect(hdc, _rect(width - 351, 0, width, height), gSkin.borderBrush)
+    FillRect(hdc, _rect(width - 350, 0, width, height), gSkin.panelBrush)
+    _drawText(hdc, "Modell & Tuning", width - 326, 26, width - 60, 62, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
+    _drawText(hdc, "Änderungen gelten beim Laden des Modells.", width - 326, 65, width - 25, 88, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+    detail = "GGUF-Dateien werden direkt im Prozess geladen."
+    if gLayout.drawerPage == 2 then detail = "Feinabstimmung für Leistung und Ausgabe." end if
+    if gLayout.drawerPage == 3 then detail = "Ordner: %APPDATA%\\MiniLLM\\Models" end if
+    _drawText(hdc, detail, width - 326, 540, width - 24, 565, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE | DT_END_ELLIPSIS)
+  end if
+  EndPaint(gApp.hwnd, paint)
+end function
+
+function _drawButton(pointer)
+  global gSkin, gLayout
+  item = bytes(64, 0)
+  MoveNativeBytes(item, pointer, 64)
+  id = rawbytes.readU32LE(item, 4)
+  state = rawbytes.readU32LE(item, 16)
+  hwnd = _readPointer(item, 24)
+  hdc = _readPointer(item, 32)
+  left = rawbytes.readU32LE(item, 40)
+  top = rawbytes.readU32LE(item, 44)
+  right = rawbytes.readU32LE(item, 48)
+  bottom = rawbytes.readU32LE(item, 52)
+  backgroundBrush = gSkin.sidebarBrush
+  if id == ID_IMAGE or id == ID_AUDIO or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
+  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD then backgroundBrush = gSkin.panelBrush end if
+  FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
+  brush = gSkin.buttonBrush
+  textColor = COLOR_TEXT
+  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD then brush = gSkin.accentBrush textColor = COLOR_SIDEBAR end if
+  if id == ID_DRAWER and gLayout.drawerOpen then brush = gSkin.panelBrush end if
+  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) then brush = gSkin.accentBrush textColor = COLOR_SIDEBAR end if
+  if (state & 1) != 0 then brush = gSkin.borderBrush end if
+  if (state & 4) != 0 then textColor = COLOR_MUTED end if
+  SelectObject(hdc, brush)
+  SelectObject(hdc, GetStockObject(8))
+  RoundRect(hdc, left, top, right, bottom, 16, 16)
+  label = _readText(hwnd)
+  if label == "" and id == ID_AUDIO then label = "+ Audio" end if
+  _drawText(hdc, label, left + 6, top, right - 6, bottom, gSkin.strongFont, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+end function
+
+function _drawCombo(pointer)
+  global gSkin
+  item = bytes(64, 0)
+  MoveNativeBytes(item, pointer, 64)
+  index = rawbytes.readU32LE(item, 8)
+  state = rawbytes.readU32LE(item, 16)
+  hwnd = _readPointer(item, 24)
+  hdc = _readPointer(item, 32)
+  left = rawbytes.readU32LE(item, 40)
+  top = rawbytes.readU32LE(item, 44)
+  right = rawbytes.readU32LE(item, 48)
+  bottom = rawbytes.readU32LE(item, 52)
+  brush = gSkin.inputBrush
+  color = COLOR_TEXT
+  if (state & 1) != 0 then brush = gSkin.accentBrush color = COLOR_SIDEBAR end if
+  FillRect(hdc, _rect(left, top, right, bottom), brush)
+  if index == 0xFFFFFFFF then return end if
+  length = SendMessageW(hwnd, CB_GETLBTEXTLEN, index, 0)
+  if length < 0 or length > 1024 then return end if
+  buffer = bytes((length + 1) * 2, 0)
+  SendMessageBufferW(hwnd, CB_GETLBTEXT, index, buffer)
+  label = decode16Z(buffer)
+  if typeof(label) == "string" then _drawText(hdc, label, left + 6, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
+end function
+
+function _measureCombo(pointer)
+  item = bytes(32, 0)
+  MoveNativeBytes(item, pointer, 32)
+  rawbytes.writeU32LE(item, 16, 29)
+  CopyNativeBytes(pointer, item, 32)
+end function
+
+function _controlColor(hdc, child, message)
+  global gApp, gSkin, gLayout
+  brush = gSkin.sidebarBrush
+  background = COLOR_SIDEBAR
+  textColor = COLOR_MUTED
+  if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = COLOR_CANVAS textColor = COLOR_TEXT end if
+  if child == gApp.inputEdit then brush = gSkin.inputBrush background = COLOR_INPUT textColor = COLOR_TEXT end if
+  if child == gApp.statusLabel then brush = gSkin.canvasBrush background = COLOR_CANVAS end if
+  if len(gLayout.drawerItems) > 0 then
+    for i = 0 to len(gLayout.drawerItems) - 1
+      if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = COLOR_PANEL textColor = COLOR_TEXT break end if
+    end for
+  end if
+  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit then
+    brush = gSkin.inputBrush
+    background = COLOR_INPUT
+  end if
+  SetTextColor(hdc, textColor)
+  SetBkColor(hdc, background)
+  return brush
+end function
+
+function _status(value)
+  global gApp
+  if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
+  if gApp.hwnd != 0 then InvalidateRect(gApp.hwnd, 0, false) end if
+end function
+
+function _error(value)
+  global gApp
+  _status(value)
+  MessageBoxW(gApp.hwnd, value, "MiniLLMGui", 0x10)
+end function
+
+function _append(value)
+  global gApp
+  gApp.transcript = gApp.transcript + value
+  if len(gApp.transcript) > 60000 then gApp.transcript = strings.substr(gApp.transcript, len(gApp.transcript) - 50000, 50000) end if
+  SetWindowTextW(gApp.transcriptEdit, gApp.transcript)
+  ShowWindow(gApp.transcriptEdit, 5)
+  InvalidateRect(gApp.hwnd, 0, false)
+  SendMessageW(gApp.transcriptEdit, EM_SETSEL, -1, -1)
+  SendMessageW(gApp.transcriptEdit, EM_SCROLLCARET, 0, 0)
+end function
+
+function _fileDialog(saveFile, title)
+  global gApp
+  selected = bytes(8192, 0)
+  caption = _wideAscii(title)
+  options = bytes(152, 0)
+  rawbytes.writeU32LE(options, 0, 152)
+  _putPointer(options, 8, gApp.hwnd)
+  _putPointer(options, 48, nativeBytesPtr(selected))
+  rawbytes.writeU32LE(options, 56, 4096)
+  _putPointer(options, 88, nativeBytesPtr(caption))
+  flags = 0x00080000 | 0x00000800
+  if saveFile then flags = flags | 0x00000002 else flags = flags | 0x00001000 end if
+  rawbytes.writeU32LE(options, 96, flags)
+  chosen = false
+  if saveFile then chosen = GetSaveFileNameW(options) else chosen = GetOpenFileNameW(options) end if
+  if not chosen then return "" end if
+  result = decode16Z(selected)
+  if typeof(result) != "string" then return "" end if
+  return result
+end function
+
+function _control(className, title, style, x, y, width, height, id)
+  global gApp, gSkin, gLayout
+  actualX = x
+  if gLayout.buildingDrawer then actualX = gLayout.drawerX + x end if
+  hwnd = CreateWindowExW(0, className, title, WS_CHILD | WS_VISIBLE | style, actualX, y, width, height, gApp.hwnd, id, gApp.instance, 0)
+  if hwnd != 0 then
+    font = gSkin.normalFont
+    if className == "STATIC" then font = gSkin.smallFont end if
+    if className == "BUTTON" then font = gSkin.strongFont end if
+    SendMessageW(hwnd, WM_SETFONT, font, 1)
+    if gLayout.buildingDrawer then gLayout.drawerItems = gLayout.drawerItems + [DrawerItem(hwnd, x, y, width, height, gLayout.buildingPage)] end if
+  end if
+  return hwnd
+end function
+
+function _tuningField(label, value, x, y)
+  _control("STATIC", label, 0, x, y, 142, 20, 0)
+  return _control("EDIT", value, WS_TABSTOP | 0x80, x, y + 21, 142, 28, 0)
+end function
+
+function _showSettings()
+  global gApp
+  settings = gApp.settings
+  SetWindowTextW(gApp.modelEdit, settings.modelPath)
+  SetWindowTextW(gApp.projectorEdit, settings.projectorPath)
+  SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
+  SetWindowTextW(gApp.maxEdit, str(settings.maxTokens))
+  SetWindowTextW(gApp.tempEdit, _numericText(settings.temperature))
+  if settings.requireGpu then SendMessageW(gApp.cpuCheck, BM_SETCHECK, 0, 0)
+  else SendMessageW(gApp.cpuCheck, BM_SETCHECK, 1, 0) end if
+  SetWindowTextW(gApp.tuning.gpuLayers, str(settings.gpuLayers))
+  SetWindowTextW(gApp.tuning.batch, str(settings.batchTokens))
+  SetWindowTextW(gApp.tuning.threads, str(settings.threads))
+  SetWindowTextW(gApp.tuning.topK, str(settings.topK))
+  SetWindowTextW(gApp.tuning.topP, _numericText(settings.topP))
+  SetWindowTextW(gApp.tuning.seed, str(settings.seed))
+  SetWindowTextW(gApp.tuning.repeatPenalty, _numericText(settings.repeatPenalty))
+  SetWindowTextW(gApp.tuning.timeout, str(settings.timeoutMs))
+  SetWindowTextW(gApp.tuning.stopSequences, strings.join(settings.stopSequences, "|"))
+  SetWindowTextW(gApp.tuning.contextOverflow, settings.contextOverflow)
+  SetWindowTextW(gApp.tuning.maxToolCalls, str(settings.maxToolCalls))
+  SetWindowTextW(gApp.tuning.maxSummaryChars, str(settings.maxSummaryChars))
+end function
+
+function _buildControls(hwnd)
+  global gApp, gLayout, gHub
+  gApp.hwnd = hwnd
+  gApp.clearButton = _control("BUTTON", "+  Neuer Chat", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 44, ID_CLEAR)
+  gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 178, 213, 38, ID_OPEN)
+  gApp.saveButton = _control("BUTTON", "Chat speichern", WS_TABSTOP | BS_OWNERDRAW, 16, 222, 213, 38, ID_SAVE)
+  gLayout.drawerButton = _control("BUTTON", "Modell & Tuning", WS_TABSTOP | BS_OWNERDRAW, 16, 276, 213, 42, ID_DRAWER)
+  gApp.transcriptEdit = _control("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 280, 112, 830, 420, 0)
+  gApp.inputEdit = _control("EDIT", "", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 300, 630, 640, 66, 0)
+  gApp.imageButton = _control("BUTTON", "+ Bild", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 84, 30, ID_IMAGE)
+  gApp.audioButton = _control("BUTTON", "+ Audio", WS_TABSTOP | BS_OWNERDRAW, 390, 710, 90, 30, ID_AUDIO)
+  gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
+  gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
+  gApp.statusLabel = _control("STATIC", "Kein Modell geladen", 0, 278, 64, 800, 22, 0)
+  SendMessageW(gApp.transcriptEdit, EM_SETMARGINS, 3, 24 | (24 << 16))
+  SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
+  gLayout.buildingDrawer = true
+  gLayout.buildingPage = 0
+  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 94, 38, ID_MODEL_TAB)
+  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 124, 96, 94, 38, ID_TUNING_TAB)
+  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 226, 96, 98, 38, ID_HUB_TAB)
+  gApp.settingsButton = _control("BUTTON", "JSON / XML laden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 34, ID_SETTINGS)
+  gApp.modelLoad = _control("BUTTON", "Modell laden", WS_TABSTOP | BS_OWNERDRAW, 22, 628, 302, 40, ID_LOAD_MODEL)
+  gLayout.buildingPage = 1
+  _control("STATIC", "GGUF-MODELL", 0, 22, 151, 300, 20, 0)
+  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 174, 302, 34, 0)
+  gApp.modelBrowse = _control("BUTTON", "GGUF wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 214, 130, 32, ID_BROWSE_MODEL)
+  _control("STATIC", "PROJEKTOR FÜR BILD / AUDIO", 0, 22, 260, 300, 20, 0)
+  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 283, 302, 34, 0)
+  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 322, 130, 32, ID_BROWSE_PROJECTOR)
+  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 22, 367, 120, 27, ID_CPU)
+  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 180, 367, 144, 27, ID_DEMO)
+  gApp.contextEdit = _tuningField("Kontext", "4096", 22, 413)
+  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 413)
+  gApp.tempEdit = _tuningField("Temperatur", "0.0", 22, 472)
+  gLayout.buildingPage = 2
+  gApp.tuning = TuningControls(
+    _tuningField("GPU-Layer", "-1", 22, 151),
+    _tuningField("Batch", "512", 182, 151),
+    _tuningField("Threads", "0", 22, 211),
+    _tuningField("Top-K", "40", 182, 211),
+    _tuningField("Top-P", "0.95", 22, 271),
+    _tuningField("Seed", "0", 182, 271),
+    _tuningField("Repeat-Penalty", "1.0", 22, 331),
+    _tuningField("Timeout (ms)", "0", 182, 331),
+    _tuningField("Stop-Sequenzen (|)", "", 22, 391),
+    _tuningField("Kontextüberlauf", "drop_oldest", 182, 391),
+    _tuningField("Max. Tool Calls", "4", 22, 451),
+    _tuningField("Zusammenfassung", "2000", 182, 451)
+  )
+  gLayout.buildingPage = 3
+  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 151, 302, 20, 0)
+  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 174, 302, 200, ID_HUB_INSTALLED)
+  gHub.selectButton = _control("BUTTON", "Für Chat auswählen", WS_TABSTOP | BS_OWNERDRAW, 22, 211, 302, 34, ID_HUB_SELECT)
+  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 258, 302, 20, 0)
+  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 282, 302, 170, ID_HUB_CATALOG)
+  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 323, 302, 20, 0)
+  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 346, 302, 31, 0)
+  _control("STATIC", "GGUF-DATEINAME", 0, 22, 390, 302, 20, 0)
+  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 413, 302, 31, 0)
+  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 455, 302, 20, 0)
+  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 478, 302, 31, 0)
+  gHub.downloadButton = _control("BUTTON", "GGUF herunterladen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
+  gLayout.buildingPage = 0
+  gLayout.buildingDrawer = false
+  for i = 0 to len(gLayout.drawerItems) - 1
+    ShowWindow(gLayout.drawerItems[i].hwnd, 0)
+  end for
+  EnableWindow(gApp.stopButton, false)
+  ShowWindow(gApp.stopButton, 0)
+  ShowWindow(gApp.transcriptEdit, 0)
+  _showSettings()
+  _populateHubCatalog()
+  _refreshInstalled()
+  SetTimer(hwnd, 1, 40, 0)
+  _layout()
+end function
+
+function _layout()
+  global gApp, gLayout
+  if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
+  size = _clientSize()
+  width = size[0]
+  height = size[1]
+  if width < 960 then width = 960 end if
+  if height < 620 then height = 620 end if
+  drawerWidth = 0
+  if gLayout.drawerOpen then drawerWidth = 350 end if
+  gLayout.drawerX = width - 350
+  mainRight = width - drawerWidth
+  contentWidth = mainRight - 247 - 56
+  if contentWidth > 840 then contentWidth = 840 end if
+  contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
+  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, height - 300, true)
+  MoveWindow(gApp.inputEdit, contentLeft + 22, height - 147, contentWidth - 44, 64, true)
+  MoveWindow(gApp.imageButton, contentLeft + 16, height - 73, 84, 30, true)
+  MoveWindow(gApp.audioButton, contentLeft + 108, height - 73, 90, 30, true)
+  MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 76, 110, 34, true)
+  MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 76, 110, 34, true)
+  MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
+  for i = 0 to len(gLayout.drawerItems) - 1
+    item = gLayout.drawerItems[i]
+    MoveWindow(item.hwnd, gLayout.drawerX + item.x, item.y, item.width, item.height, true)
+  end for
+  InvalidateRect(gApp.hwnd, 0, false)
+end function
+
+function _showDrawerItems()
+  global gLayout, gApp
+  for i = 0 to len(gLayout.drawerItems) - 1
+    item = gLayout.drawerItems[i]
+    footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
+    if gLayout.drawerOpen and (item.page == gLayout.drawerPage or (item.page == 0 and (gLayout.drawerPage != 3 or not footer))) then ShowWindow(item.hwnd, 5)
+    else ShowWindow(gLayout.drawerItems[i].hwnd, 0) end if
+  end for
+end function
+
+function _toggleDrawer()
+  global gLayout, gApp, gHub
+  gLayout.drawerOpen = not gLayout.drawerOpen
+  _showDrawerItems()
+  _layout()
+  if gLayout.drawerOpen then
+    if gLayout.drawerPage == 1 then SetFocus(gApp.modelEdit)
+    else if gLayout.drawerPage == 2 then SetFocus(gApp.tuning.gpuLayers)
+    else SetFocus(gHub.installedCombo) end if
+  else SetFocus(gApp.inputEdit) end if
+end function
+
+function _selectDrawerPage(page)
+  global gLayout, gApp, gHub
+  gLayout.drawerPage = page
+  _showDrawerItems()
+  InvalidateRect(gApp.hwnd, 0, false)
+  if page == 1 then SetFocus(gApp.modelEdit)
+  else if page == 2 then SetFocus(gApp.tuning.gpuLayers)
+  else _refreshInstalled() SetFocus(gHub.installedCombo) end if
+end function
+
+function _populateHubCatalog()
+  global gHub
+  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3.5 2B · Q4_K_M (Chat + Bild)")
+  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Llama 3.2 1B · Q4_K_M (Chat)")
+  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3 ASR 0.6B · Q8_0 (Audio)")
+  SendMessageW(gHub.catalogCombo, CB_SETCURSEL, 0, 0)
+  _applyHubPreset(0)
+end function
+
+function _applyHubPreset(index)
+  global gHub
+  repo = "bartowski/Qwen_Qwen3.5-2B-GGUF"
+  filename = "Qwen_Qwen3.5-2B-Q4_K_M.gguf"
+  projector = "mmproj-Qwen_Qwen3.5-2B-bf16.gguf"
+  if index == 1 then
+    repo = "bartowski/Llama-3.2-1B-Instruct-GGUF"
+    filename = "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+    projector = ""
+  end if
+  if index == 2 then
+    repo = "ggml-org/Qwen3-ASR-0.6B-GGUF"
+    filename = "Qwen3-ASR-0.6B-Q8_0.gguf"
+    projector = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+  end if
+  SetWindowTextW(gHub.repoEdit, repo)
+  SetWindowTextW(gHub.fileEdit, filename)
+  SetWindowTextW(gHub.projectorEdit, projector)
+end function
+
+function _refreshInstalled()
+  global gHub
+  pathsFound = hub.installed()
+  if typeof(pathsFound) == "error" then _status(pathsFound.message) return end if
+  gHub.installedPaths = pathsFound
+  SendMessageW(gHub.installedCombo, CB_RESETCONTENT, 0, 0)
+  if len(pathsFound) == 0 then SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, "Noch keine Modelle installiert")
+  else
+    for i = 0 to len(pathsFound) - 1
+      folder = paths.fileName(paths.directoryName(pathsFound[i]))
+      label = folder + " / " + paths.fileName(pathsFound[i])
+      SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, label)
+    end for
+  end if
+  SendMessageW(gHub.installedCombo, CB_SETCURSEL, 0, 0)
+end function
+
+function _selectInstalled()
+  global gApp, gHub
+  selected = SendMessageW(gHub.installedCombo, CB_GETCURSEL, 0, 0)
+  if selected < 0 or selected >= len(gHub.installedPaths) then _error("Noch kein Modell installiert.") return end if
+  model = gHub.installedPaths[selected]
+  projector = ""
+  folder = paths.directoryName(model)
+  names = fs.listDir(folder)
+  if typeof(names) == "array" and len(names) > 0 then
+    for i = 0 to len(names) - 1
+      lower = strings.toLowerAscii(names[i])
+      if strings.startsWith(lower, "mmproj") and strings.endsWith(lower, ".gguf") then projector = paths.join(folder, names[i]) break end if
+    end for
+  end if
+  SetWindowTextW(gApp.modelEdit, model)
+  SetWindowTextW(gApp.projectorEdit, projector)
+  saved = try(_saveAppSettings())
+  if typeof(saved) == "error" then _status(saved.message) end if
+  _selectDrawerPage(1)
+  _status("Modell ausgewählt. Mit 'Modell laden' aktivieren.")
+end function
+
+function _downloadHubWorker(request)
+  model = try(hub.download(request.repo, request.filename, request.revision, request.events))
+  if typeof(model) == "error" then request.events.Send(hub.HubEvent("error", model.message, 0, 0, "")) return model end if
+  projector = ""
+  if request.projector != "" then
+    projector = try(hub.download(request.repo, request.projector, request.revision, request.events))
+    if typeof(projector) == "error" then
+      request.events.Send(hub.HubEvent("partial", projector.message, 0, 0, model))
+      return true
+    end if
+  end if
+  request.events.Send(hub.HubEvent("done", projector, 0, 0, model))
+  return true
+end function
+
+function _startHubDownload()
+  global gApp, gHub
+  if gHub.downloading then gHub.worker.Stop() _status("Download wird abgebrochen ...") return end if
+  if gApp.busy then _error("Bitte Chat-Antwort abwarten.") return end if
+  repo = strings.trim(_readText(gHub.repoEdit))
+  filename = strings.trim(_readText(gHub.fileEdit))
+  projector = strings.trim(_readText(gHub.projectorEdit))
+  if projector == filename then _error("Projektor und Modell brauchen unterschiedliche Dateien.") return end if
+  modelTarget = try(hub.modelPath(repo, filename))
+  if typeof(modelTarget) == "error" then _error(modelTarget.message) return end if
+  projectorTarget = ""
+  if projector != "" then
+    projectorTarget = try(hub.modelPath(repo, projector))
+    if typeof(projectorTarget) == "error" then _error(projectorTarget.message) return end if
+  end if
+  revision = "main"
+  if repo == "bartowski/Qwen_Qwen3.5-2B-GGUF" and filename == "Qwen_Qwen3.5-2B-Q4_K_M.gguf" then revision = "7d26695454df6de5fbcce2e58681e62dae06ce43" end if
+  if repo == "ggml-org/Qwen3-ASR-0.6B-GGUF" and filename == "Qwen3-ASR-0.6B-Q8_0.gguf" then revision = "b98bf43" end if
+  events = try(channels.Channel.new(128))
+  if typeof(events) == "error" then _error(events.message) return end if
+  request = HubDownloadRequest(repo, filename, projector, revision, events)
+  worker = Thread(_downloadHubWorker, "MiniLLMGui-huggingface")
+  if not worker.Start(request) then events.Dispose() _error("Download-Thread konnte nicht starten.") return end if
+  gHub.events = events
+  gHub.worker = worker
+  gHub.downloading = true
+  gHub.modelTarget = modelTarget
+  gHub.projectorTarget = projectorTarget
+  SetWindowTextW(gHub.downloadButton, "Download abbrechen")
+  EnableWindow(gApp.modelLoad, false)
+  EnableWindow(gHub.repoEdit, false)
+  EnableWindow(gHub.fileEdit, false)
+  EnableWindow(gHub.projectorEdit, false)
+  EnableWindow(gHub.catalogCombo, false)
+  EnableWindow(gHub.installedCombo, false)
+  EnableWindow(gHub.selectButton, false)
+  _status("Hugging-Face-Download gestartet ...")
+end function
+
+function _handleHubEvent(event)
+  global gApp, gHub
+  if event.kind == "progress" then
+    label = "Download: " + event.message + " – " + str(event.doneBytes >> 20) + " MiB"
+    if event.totalBytes > 0 then label = label + " / " + str(event.totalBytes >> 20) + " MiB" end if
+    _status(label)
+    return
+  end if
+  if event.kind == "error" then _status("Download fehlgeschlagen: " + event.message) return end if
+  if event.kind == "done" or event.kind == "partial" then
+    SetWindowTextW(gApp.modelEdit, event.path)
+    projector = event.message
+    if event.kind == "partial" then projector = "" end if
+    SetWindowTextW(gApp.projectorEdit, projector)
+    saved = try(_saveAppSettings())
+    if typeof(saved) == "error" then _status(saved.message) end if
+    _refreshInstalled()
+    _selectDrawerPage(1)
+    if event.kind == "partial" then _status("Modell geladen; Projektor fehlgeschlagen: " + event.message)
+    else _status("Download fertig. Modell laden, um zu chatten.") end if
+  end if
+end function
+
+function _pollHub()
+  global gApp, gHub
+  if not gHub.downloading then return end if
+  for i = 0 to 99
+    received = gHub.events.TryReceive()
+    if not received.received then break end if
+    _handleHubEvent(received.value)
+  end for
+  if gHub.worker.IsAlive() then return end if
+  gHub.worker.Join()
+  workerStatus = gHub.worker.Status()
+  gHub.worker.Close()
+  if gHub.modelTarget != "" and fs.exists(gHub.modelTarget + ".part") then fs.delete(gHub.modelTarget + ".part") end if
+  if gHub.projectorTarget != "" and fs.exists(gHub.projectorTarget + ".part") then fs.delete(gHub.projectorTarget + ".part") end if
+  while true
+    received = gHub.events.TryReceive()
+    if not received.received then break end if
+    _handleHubEvent(received.value)
+  end while
+  gHub.events.Dispose()
+  gHub.events = void
+  gHub.worker = void
+  gHub.downloading = false
+  gHub.modelTarget = ""
+  gHub.projectorTarget = ""
+  SetWindowTextW(gHub.downloadButton, "GGUF herunterladen")
+  EnableWindow(gApp.modelLoad, true)
+  EnableWindow(gHub.repoEdit, true)
+  EnableWindow(gHub.fileEdit, true)
+  EnableWindow(gHub.projectorEdit, true)
+  EnableWindow(gHub.catalogCombo, true)
+  EnableWindow(gHub.installedCombo, true)
+  EnableWindow(gHub.selectButton, true)
+  if workerStatus == "Stopped" then _status("Download abgebrochen.") end if
+  if gApp.smokeMode == "--smoke-hub" then
+    result = _readText(gApp.modelEdit)
+    if result == "" then result = "download failed: " + _readText(gApp.statusLabel) end if
+    fs.writeAllText(gApp.smokeOutput, result)
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) end if
+end function
+
+function _addNumbers(call)
+  return str(call.getNumber("a") + call.getNumber("b"))
+end function
+
+function _installDemoTool(conversation)
+  tool = try(chat.Tool.create("add_numbers", "Add two numbers exactly and return their sum.", [chat.TypedParameter("a", "First number", true, "number"), chat.TypedParameter("b", "Second number", true, "number")], _addNumbers))
+  if typeof(tool) == "error" then return tool end if
+  return try(conversation.addTool(tool))
+end function
+
+function _settingsFromControls()
+  global gApp
+  settings = gApp.settings
+  settings.modelPath = strings.trim(_readText(gApp.modelEdit))
+  settings.projectorPath = strings.trim(_readText(gApp.projectorEdit))
+  settings.contextTokens = toNumber(strings.trim(_readText(gApp.contextEdit)))
+  settings.maxTokens = toNumber(strings.trim(_readText(gApp.maxEdit)))
+  settings.temperature = toNumber(_numericText(strings.trim(_readText(gApp.tempEdit))))
+  settings.gpuLayers = toNumber(strings.trim(_readText(gApp.tuning.gpuLayers)))
+  settings.batchTokens = toNumber(strings.trim(_readText(gApp.tuning.batch)))
+  settings.threads = toNumber(strings.trim(_readText(gApp.tuning.threads)))
+  settings.topK = toNumber(strings.trim(_readText(gApp.tuning.topK)))
+  settings.topP = toNumber(_numericText(strings.trim(_readText(gApp.tuning.topP))))
+  settings.seed = toNumber(strings.trim(_readText(gApp.tuning.seed)))
+  settings.repeatPenalty = toNumber(_numericText(strings.trim(_readText(gApp.tuning.repeatPenalty))))
+  settings.timeoutMs = toNumber(strings.trim(_readText(gApp.tuning.timeout)))
+  stopText = strings.trim(_readText(gApp.tuning.stopSequences))
+  if stopText == "" then settings.stopSequences = [] else settings.stopSequences = strings.split(stopText, "|") end if
+  settings.contextOverflow = strings.trim(_readText(gApp.tuning.contextOverflow))
+  settings.maxToolCalls = toNumber(strings.trim(_readText(gApp.tuning.maxToolCalls)))
+  settings.maxSummaryChars = toNumber(strings.trim(_readText(gApp.tuning.maxSummaryChars)))
+  settings.requireGpu = SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
+  if settings.requireGpu then
+    if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
+  else settings.gpuLayers = 0 end if
+  return try(settings.validate())
+end function
+
+function _saveAppSettings()
+  global gApp
+  if gApp.smokeOutput != "" and gApp.smokeMode != "--smoke-appdata" then return true end if
+  if strings.trim(_readText(gApp.modelEdit)) == "" then return true end if
+  valid = try(_settingsFromControls())
+  if typeof(valid) == "error" then return valid end if
+  directory = try(hub.ensureDirectories())
+  if typeof(directory) == "error" then return directory end if
+  destination = try(hub.settingsPath())
+  if typeof(destination) == "error" then return destination end if
+  content = try(gApp.settings.toJson())
+  if typeof(content) == "error" then return content end if
+  temporary = destination + ".tmp"
+  written = try(fs.writeAllText(temporary, content))
+  if typeof(written) == "error" then return written end if
+  moved = try(files.atomicMove(temporary, destination, true))
+  if typeof(moved) == "error" then return moved end if
+  return true
+end function
+
+function _setBusy(busy)
+  global gApp
+  gApp.busy = busy
+  EnableWindow(gApp.sendButton, not busy)
+  EnableWindow(gApp.modelLoad, not busy)
+  EnableWindow(gApp.saveButton, not busy)
+  EnableWindow(gApp.openButton, not busy)
+  EnableWindow(gApp.clearButton, not busy)
+  EnableWindow(gApp.modelEdit, not busy)
+  EnableWindow(gApp.modelBrowse, not busy)
+  EnableWindow(gApp.cpuCheck, not busy)
+  EnableWindow(gApp.contextEdit, not busy)
+  EnableWindow(gApp.maxEdit, not busy)
+  EnableWindow(gApp.tempEdit, not busy)
+  EnableWindow(gApp.projectorEdit, not busy)
+  EnableWindow(gApp.projectorBrowse, not busy)
+  EnableWindow(gApp.settingsButton, not busy)
+  EnableWindow(gApp.imageButton, not busy)
+  EnableWindow(gApp.audioButton, not busy)
+  EnableWindow(gApp.demoCheck, not busy)
+  EnableWindow(gApp.tuning.gpuLayers, not busy)
+  EnableWindow(gApp.tuning.batch, not busy)
+  EnableWindow(gApp.tuning.threads, not busy)
+  EnableWindow(gApp.tuning.topK, not busy)
+  EnableWindow(gApp.tuning.topP, not busy)
+  EnableWindow(gApp.tuning.seed, not busy)
+  EnableWindow(gApp.tuning.repeatPenalty, not busy)
+  EnableWindow(gApp.tuning.timeout, not busy)
+  EnableWindow(gApp.tuning.stopSequences, not busy)
+  EnableWindow(gApp.tuning.contextOverflow, not busy)
+  EnableWindow(gApp.tuning.maxToolCalls, not busy)
+  EnableWindow(gApp.tuning.maxSummaryChars, not busy)
+  EnableWindow(gApp.stopButton, busy)
+  if busy then ShowWindow(gApp.sendButton, 0) ShowWindow(gApp.stopButton, 5)
+  else ShowWindow(gApp.stopButton, 0) ShowWindow(gApp.sendButton, 5) end if
+end function
+
+function _loadModel()
+  global gApp, gLayout, gHub
+  if gApp.busy then return end if
+  if gHub.downloading then _error("Bitte Download abwarten.") return end if
+  valid = try(_settingsFromControls())
+  if typeof(valid) == "error" then _error(valid.message) return end if
+  if not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
+  _status("Modell wird geladen ...")
+  UpdateWindow(gApp.hwnd)
+  if gApp.conversation is not void then gApp.conversation.close() end if
+  gApp.conversation = void
+  gApp.agent = void
+  opened = try(chat.Chat.open(gApp.settings))
+  if typeof(opened) == "error" then _error(opened.message) return end if
+  if SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1 then
+    installed = try(_installDemoTool(opened))
+    if typeof(installed) == "error" then opened.close() _error(installed.message) return end if
+  end if
+  gApp.conversation = opened
+  gApp.agent = chat.Agent.create(opened)
+  gApp.mediaPath = ""
+  gApp.transcript = ""
+  SetWindowTextW(gApp.transcriptEdit, "")
+  ShowWindow(gApp.transcriptEdit, 0)
+  _status("Geladen: " + opened.model.device + " / " + opened.profile)
+  saved = try(_saveAppSettings())
+  if typeof(saved) == "error" then _status("Modell geladen; Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
+  if gLayout.drawerOpen then _toggleDrawer() end if
+  SetFocus(gApp.inputEdit)
+end function
+
+function _attachMedia(kind, path)
+  global gApp
+  if gApp.conversation is void then return error(1785, "Bitte zuerst ein Modell laden.") end if
+  if gApp.settings.projectorPath == "" then return error(1785, "Fuer Bild und Audio zuerst einen passenden Projektor waehlen und das Modell neu laden.") end if
+  if kind == "image" and not gApp.conversation.model.supportsVision() then return error(1785, "Dieses Modell unterstuetzt keine Bilder.") end if
+  if kind == "audio" and not gApp.conversation.model.supportsAudio() then return error(1785, "Dieses Modell unterstuetzt kein Audio.") end if
+  if path != "" then
+    if not fs.exists(path) then return error(1785, "Anhang nicht gefunden: " + path) end if
+    gApp.mediaPath = path
+    _status("Anhang: " + path)
+  end if
+  return true
+end function
+
+function _worker(request)
+  paths = []
+  if request.mediaPath != "" then paths = [request.mediaPath] end if
+  started = try(request.agent.beginMediaStream(request.text, paths))
+  if typeof(started) == "error" then request.events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
+  while true
+    if threadStopRequested() then
+      request.agent.cancelStream()
+      request.events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+      return true
+    end if
+    event = try(request.agent.nextEvent())
+    if typeof(event) == "error" then request.events.Send(chat.AgentEvent("error", event.message, void, void, void)) return event end if
+    request.events.Send(event)
+    if event.kind == "done" then return true end if
+  end while
+end function
+
+function _send()
+  global gApp, gHub
+  if gApp.busy then return end if
+  if gHub.downloading then _error("Bitte Download abwarten.") return end if
+  if gApp.agent is void then _error("Bitte zuerst ein Modell laden.") return end if
+  text = strings.trim(_readText(gApp.inputEdit))
+  if text == "" and gApp.mediaPath == "" then return end if
+  if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error("Anhang nicht gefunden: " + gApp.mediaPath) return end if
+  if text == "" then
+    mediaName = strings.toLowerAscii(gApp.mediaPath)
+    text = "Describe this image."
+    if strings.endsWith(mediaName, ".mp3") or strings.endsWith(mediaName, ".wav") or strings.endsWith(mediaName, ".flac") or strings.endsWith(mediaName, ".ogg") then text = "Transcribe this audio." end if
+  end if
+  events = try(channels.Channel.new(256))
+  if typeof(events) == "error" then _error(events.message) return end if
+  request = RunRequest(gApp.agent, text, gApp.mediaPath, events)
+  worker = Thread(_worker, "MiniLLMGui-inference")
+  if not worker.Start(request) then events.Dispose() _error("Inferenz-Thread konnte nicht starten.") return end if
+  gApp.events = events
+  gApp.worker = worker
+  prefix = "DU\r\n" + text
+  if gApp.mediaPath != "" then prefix = prefix + " [" + gApp.mediaPath + "]" end if
+  _append(prefix + "\r\n\r\nMINILLM\r\n")
+  gApp.responseStart = len(gApp.transcript)
+  gApp.mediaPath = ""
+  SetWindowTextW(gApp.inputEdit, "")
+  _setBusy(true)
+  _status("Generierung läuft ...")
+end function
+
+function _poll()
+  global gApp
+  if not gApp.busy then return end if
+  cancelledSeen = false
+  for i = 0 to 99
+    received = gApp.events.TryReceive()
+    if not received.received then break end if
+    if received.value.kind == "cancelled" then cancelledSeen = true end if
+    _handleEvent(received.value)
+  end for
+  if gApp.worker.IsAlive() then return end if
+  gApp.worker.Join()
+  workerStatus = gApp.worker.Status()
+  gApp.worker.Close()
+  while true
+    received = gApp.events.TryReceive()
+    if not received.received then break end if
+    if received.value.kind == "cancelled" then cancelledSeen = true end if
+    _handleEvent(received.value)
+  end while
+  if workerStatus == "Stopped" then
+    gApp.agent.cancelStream()
+    if not cancelledSeen then _handleEvent(chat.AgentEvent("cancelled", "", void, void, void)) end if
+  end if
+  gApp.events.Dispose()
+  gApp.worker = void
+  gApp.events = void
+  _setBusy(false)
+  if gApp.smokeOutput != "" then
+    if gApp.smokeMode == "--smoke-cancel" then
+      gApp.smokeMode = "--smoke"
+      SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+      _send()
+      return
+    end if
+    if gApp.smokeMode == "--smoke-save-load" then
+      saved = try(_saveChat(gApp.smokeChatPath))
+      if typeof(saved) == "error" then gApp.transcript = gApp.transcript + "save failed: " + saved.message
+      else
+        loaded = try(_openChat(gApp.smokeChatPath))
+        if typeof(loaded) == "error" then gApp.transcript = gApp.transcript + "load failed: " + loaded.message end if
+      end if
+    end if
+    fs.writeAllText(gApp.smokeOutput, gApp.transcript)
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) end if
+end function
+
+function _handleEvent(event)
+  global gApp
+  if event.kind == "text" then _append(event.text) return end if
+  if event.kind == "tool_call" then _append("\r\n[Tool: " + event.call.name + "]\r\n") return end if
+  if event.kind == "tool_result" then _append("[Ergebnis: " + event.result + "]\r\n") return end if
+  if event.kind == "error" then _append("\r\nFehler: " + event.text + "\r\n") _status(event.text) return end if
+  if event.kind == "cancelled" then _append("\r\n[Abgebrochen]\r\n") _status("Generierung abgebrochen") return end if
+  if event.kind == "done" then
+    if gApp.conversation.profile == "qwen3asr" and gApp.responseStart <= len(gApp.transcript) then
+      gApp.transcript = strings.substr(gApp.transcript, 0, gApp.responseStart) + event.response.text
+      SetWindowTextW(gApp.transcriptEdit, gApp.transcript)
+    end if
+    _append("\r\n\r\n")
+    stats = event.response.stats
+    _status("Fertig: " + str(stats.outputTokens) + " Tokens, " + str(stats.elapsedMs) + " ms, " + stats.finishReason)
+  end if
+end function
+
+function _showHistory()
+  global gApp
+  gApp.transcript = ""
+  SetWindowTextW(gApp.transcriptEdit, "")
+  ShowWindow(gApp.transcriptEdit, 0)
+  InvalidateRect(gApp.hwnd, 0, false)
+  if gApp.conversation.messages.len() > 0 then
+    for i = 0 to gApp.conversation.messages.len() - 1
+      message = gApp.conversation.messages.get(i)
+      content = message.content
+      if message.role == "assistant" then content = chat._visible(content, gApp.conversation.profile) end if
+      if message.role == "user" then _append("DU\r\n" + content + "\r\n\r\n") end if
+      if message.role == "assistant" and content != "" then _append("MINILLM\r\n" + content + "\r\n\r\n") end if
+      if message.role == "tool" then _append("[Tool-Ergebnis: " + content + "]\r\n") end if
+    end for
+  end if
+end function
+
+function _saveChat(path)
+  global gApp
+  if gApp.conversation is void then return error(1785, "Kein Chat geladen.") end if
+  saved = try(gApp.conversation.save(path))
+  if typeof(saved) == "error" then return saved end if
+  _status("Chat gespeichert: " + path)
+  return true
+end function
+
+function _openChat(path)
+  global gApp
+  if gApp.conversation is void then return error(1785, "Kein Modell geladen.") end if
+  if not fs.exists(path) then return error(1785, "Chat-Datei nicht gefunden.") end if
+  gApp.conversation.close()
+  gApp.conversation = void
+  gApp.agent = void
+  gApp.mediaPath = ""
+  restored = try(chat.Chat.load(gApp.settings, path))
+  if typeof(restored) == "error" then return restored end if
+  if SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1 then
+    installed = try(_installDemoTool(restored))
+    if typeof(installed) == "error" then restored.close() return installed end if
+  end if
+  gApp.conversation = restored
+  gApp.agent = chat.Agent.create(restored)
+  _showHistory()
+  _status("Chat geladen: " + path)
+  return true
+end function
+
+function _command(id)
+  global gApp, gHub
+  if id == 0 then return end if
+  if id == ID_STOP then
+    if gApp.busy then gApp.worker.Stop() _status("Abbruch angefordert ...") end if
+    return
+  end if
+  if gApp.busy then return end if
+  if id == ID_DRAWER or id == ID_DRAWER_CLOSE then _toggleDrawer() return end if
+  if id == ID_MODEL_TAB then _selectDrawerPage(1) return end if
+  if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
+  if id == ID_HUB_TAB then _selectDrawerPage(3) return end if
+  if id == ID_HUB_INSTALLED then return end if
+  if id == ID_HUB_CATALOG then _applyHubPreset(SendMessageW(gHub.catalogCombo, CB_GETCURSEL, 0, 0)) return end if
+  if id == ID_HUB_SELECT then _selectInstalled() return end if
+  if id == ID_HUB_DOWNLOAD then _startHubDownload() return end if
+  if id == ID_BROWSE_MODEL then
+    path = _fileDialog(false, "GGUF-Modell auswaehlen")
+    if path != "" then SetWindowTextW(gApp.modelEdit, path) end if
+    return
+  end if
+  if id == ID_BROWSE_PROJECTOR then
+    path = _fileDialog(false, "Multimodalen Projektor auswaehlen")
+    if path != "" then SetWindowTextW(gApp.projectorEdit, path) end if
+    return
+  end if
+  if id == ID_LOAD_MODEL then _loadModel() return end if
+  if id == ID_CPU then
+    if SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) == 1 then SetWindowTextW(gApp.tuning.gpuLayers, "0")
+    else SetWindowTextW(gApp.tuning.gpuLayers, "-1") end if
+    return
+  end if
+  if id == ID_DEMO then _status("Demo-Tool-Einstellung wird beim Laden des Modells angewendet.") return end if
+  if id == ID_SEND then _send() return end if
+  if id == ID_SETTINGS then
+    path = _fileDialog(false, "JSON- oder XML-Settings laden")
+    if path == "" then return end if
+    loaded = try(cfg.Settings.load(path))
+    if typeof(loaded) == "error" then _error(loaded.message) return end if
+    gApp.settings = loaded
+    _showSettings()
+    saved = try(_saveAppSettings())
+    if typeof(saved) == "error" then _status("Settings geladen; AppData-Speicherung fehlgeschlagen: " + saved.message) return end if
+    _status("Settings geladen. Mit 'Modell laden' anwenden.")
+    return
+  end if
+  if id == ID_IMAGE or id == ID_AUDIO then
+    kind = "image"
+    if id == ID_AUDIO then kind = "audio" end if
+    available = try(_attachMedia(kind, ""))
+    if typeof(available) == "error" then _error(available.message) return end if
+    title = "Bild auswaehlen"
+    if id == ID_AUDIO then title = "Audio auswaehlen" end if
+    path = _fileDialog(false, title)
+    if path != "" then
+      attached = try(_attachMedia(kind, path))
+      if typeof(attached) == "error" then _error(attached.message) end if
+    end if
+    return
+  end if
+  if gApp.conversation is void then _error("Bitte zuerst ein Modell laden.") return end if
+  if id == ID_CLEAR then
+    gApp.conversation.reset()
+    gApp.mediaPath = ""
+    gApp.transcript = ""
+    SetWindowTextW(gApp.transcriptEdit, "")
+    ShowWindow(gApp.transcriptEdit, 0)
+    InvalidateRect(gApp.hwnd, 0, false)
+    _status("Neuer Chat")
+    return
+  end if
+  if id == ID_SAVE then
+    path = _fileDialog(true, "Chat als JSON speichern")
+    if path == "" then return end if
+    saved = try(_saveChat(path))
+    if typeof(saved) == "error" then _error(saved.message) end if
+    return
+  end if
+  if id == ID_OPEN then
+    path = _fileDialog(false, "Chat-JSON laden")
+    if path == "" then return end if
+    loaded = try(_openChat(path))
+    if typeof(loaded) == "error" then _error(loaded.message) end if
+    return
+  end if
+end function
+
+function _wndproc(hwnd, message, wParam, lParam)
+  global gApp, gHub
+  if message == WM_CREATE then _buildControls(hwnd) return 0 end if
+  if message == WM_SIZE then _layout() return 0 end if
+  if message == WM_PAINT then _paint() return 0 end if
+  if message == WM_ERASEBKGND then return 1 end if
+  if message == WM_DRAWITEM then
+    kind = bytes(4, 0)
+    MoveNativeBytes(kind, lParam, 4)
+    if rawbytes.readU32LE(kind, 0) == 3 then _drawCombo(lParam) else _drawButton(lParam) end if
+    return 1
+  end if
+  if message == WM_MEASUREITEM then _measureCombo(lParam) return 1 end if
+  if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
+  if message == WM_COMMAND then _command(wParam & 0xFFFF) return 0 end if
+  if message == WM_TIMER then _pollHub() _poll() return 0 end if
+  if message == WM_CLOSE then
+    if gApp.busy then gApp.closing = true gApp.worker.Stop() _status("Beenden nach Abbruch ...")
+    else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
+    else
+      saved = try(_saveAppSettings())
+      if typeof(saved) == "error" then _status("Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
+      DestroyWindow(hwnd)
+    end if
+    return 0
+  end if
+  if message == WM_DESTROY then
+    KillTimer(hwnd, 1)
+    if gApp.conversation is not void then gApp.conversation.close() end if
+    _freeSkin()
+    PostQuitMessage(0)
+    return 0
+  end if
+  return DefWindowProcW(hwnd, message, wParam, lParam)
+end function
+
+function main(args)
+  global gApp, gLayout, gHub
+  settings = cfg.Settings.defaults()
+  if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
+    storedPath = hub.settingsPath()
+    if typeof(storedPath) == "string" and fs.isFile(storedPath) then
+      stored = try(cfg.Settings.load(storedPath))
+      if typeof(stored) != "error" then settings = stored end if
+    end if
+  end if
+  smokeOutput = ""
+  smokeMode = ""
+  smokeMediaPath = ""
+  smokeChatPath = ""
+  smokeRepo = ""
+  smokeFilename = ""
+  if len(args) > 0 then
+    if args[0] == "--smoke-hub" then
+      if len(args) != 4 then return 2 end if
+      smokeMode = "--smoke-hub"
+      smokeRepo = args[1]
+      smokeFilename = args[2]
+      smokeOutput = args[3]
+    else if args[0] == "--smoke-appdata" then
+      if len(args) != 3 then return 2 end if
+      smokeMode = "--smoke-appdata"
+      settings.modelPath = args[1]
+      smokeOutput = args[2]
+    else if args[0] == "--smoke-layout" then
+      if len(args) != 2 then return 2 end if
+      smokeMode = "--smoke-layout"
+      smokeOutput = args[1]
+    else if args[0] == "--smoke" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
+      smokeMode = args[0]
+      if (smokeMode == "--smoke-image" or smokeMode == "--smoke-audio") and len(args) != 5 then return 2 end if
+      if smokeMode == "--smoke-save-load" and len(args) != 4 then return 2 end if
+      if smokeMode == "--smoke-settings" and len(args) != 3 then return 2 end if
+      if (smokeMode == "--smoke" or smokeMode == "--smoke-tool" or smokeMode == "--smoke-cancel") and len(args) != 3 then return 2 end if
+      settings.modelPath = args[1]
+      smokeOutput = args[2]
+      if smokeMode == "--smoke-save-load" then smokeChatPath = args[3] end if
+      if smokeMode == "--smoke-image" or smokeMode == "--smoke-audio" then
+        settings.projectorPath = args[2]
+        smokeMediaPath = args[3]
+        smokeOutput = args[4]
+      end if
+      if smokeMode == "--smoke-audio" then settings.systemPrompt = "" end if
+      if smokeMode == "--smoke-settings" then
+        loaded = try(cfg.Settings.load(args[1]))
+        if typeof(loaded) == "error" then return 2 end if
+        settings = loaded
+      end if
+    else settings.modelPath = args[0] end if
+  end if
+  if len(args) > 1 and smokeOutput == "" then
+    loaded = try(cfg.Settings.load(args[1]))
+    if typeof(loaded) == "error" then MessageBoxW(0, loaded.message, "MiniLLMGui", 0x10) return 2 end if
+    settings = loaded
+    if len(args) > 0 and args[0] != "" then settings.modelPath = args[0] end if
+  end if
+  instance = GetModuleHandleW(0)
+  _createSkin()
+  gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
+  gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "")
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", smokeOutput, smokeMode, smokeChatPath, 0)
+  name = _wideAscii("MiniLLMGuiWindow")
+  definition = bytes(72, 0)
+  rawbytes.writeU32LE(definition, 0, 0)
+  _putPointer(definition, 8, nativeCallback(_wndproc, "wndproc"))
+  _putPointer(definition, 24, instance)
+  _putPointer(definition, 40, LoadCursorW(0, 32512))
+  _putPointer(definition, 48, 16)
+  _putPointer(definition, 64, nativeBytesPtr(name))
+  registered = RegisterClassW(definition)
+  hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Lokaler Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
+  if hwnd == 0 then MessageBoxW(0, "Fenster konnte nicht erstellt werden (class=" + str(registered) + ", win32=" + str(GetLastError()) + ").", "MiniLLMGui", 0x10) return 1 end if
+  dark = bytes(4, 0)
+  rawbytes.writeU32LE(dark, 0, 1)
+  DwmSetWindowAttribute(hwnd, 20, dark, 4)
+  ShowWindow(hwnd, 5)
+  UpdateWindow(hwnd)
+  _layout()
+  if smokeOutput != "" then
+    if smokeMode == "--smoke-appdata" then
+      saved = try(_saveAppSettings())
+      result = "appdata failed"
+      if typeof(saved) != "error" then
+        storedPath = hub.settingsPath()
+        loaded = try(cfg.Settings.load(storedPath))
+        if typeof(loaded) != "error" and loaded.modelPath == settings.modelPath then result = "appdata ok" end if
+      end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "appdata ok" then return 0 else return 1 end if
+    end if
+    if smokeMode == "--smoke-hub" then
+      _command(ID_DRAWER)
+      _command(ID_HUB_TAB)
+      SetWindowTextW(gHub.repoEdit, smokeRepo)
+      SetWindowTextW(gHub.fileEdit, smokeFilename)
+      SetWindowTextW(gHub.projectorEdit, "")
+      _startHubDownload()
+      if not gHub.downloading then fs.writeAllText(smokeOutput, "download failed") DestroyWindow(hwnd) return 1 end if
+    end if
+    if smokeMode == "--smoke-layout" then
+      _command(ID_DRAWER)
+      firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_TUNING_TAB)
+      secondPage = not IsWindowVisible(gApp.modelEdit) and IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_HUB_TAB)
+      thirdPage = IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_DRAWER)
+      closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit)
+      result = "drawer failed"
+      if firstPage and secondPage and thirdPage and closed then result = "drawer ok" end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "drawer ok" then return 0 else return 1 end if
+    end if
+    if smokeMode != "--smoke-hub" then
+      if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) end if
+      _loadModel()
+      if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
+      prompt = "Say only the word sunrise."
+      if smokeMode == "--smoke-tool" then prompt = "Use the add_numbers tool to add 17.5 and 23.25. Then state only the result." end if
+      if smokeMode == "--smoke-cancel" then prompt = "Write a long story about the history of the world in many chapters." end if
+      if smokeMode == "--smoke-image" or smokeMode == "--smoke-audio" then
+        kind = "image"
+        prompt = "What event does the newspaper headline describe? Answer briefly."
+        if smokeMode == "--smoke-audio" then kind = "audio" prompt = "Transcribe this audio." end if
+        attached = try(_attachMedia(kind, smokeMediaPath))
+        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if
+      end if
+      SetWindowTextW(gApp.inputEdit, prompt)
+      _send()
+      if smokeMode == "--smoke-cancel" and gApp.busy then gApp.worker.Stop() end if
+    end if
+  else
+    if settings.modelPath != "" then _loadModel() else _toggleDrawer() end if
+  end if
+  message = bytes(48, 0)
+  while GetMessageW(message, 0, 0, 0) > 0
+    if rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 13 and GetFocus() == gApp.inputEdit and (GetKeyState(16) & 0x8000) == 0 then
+      _send()
+      continue
+    end if
+    TranslateMessage(message)
+    DispatchMessageW(message)
+  end while
+  return 0
+end function

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Interactive local GGUF chat. Inference and tool handlers run in this process.
+import std.llm_chat as chat
+import std.llm_settings as cfg
+import std.string as strings
+
+#if TARGET_OS == "windows"
+extern function _writeStdout(fd as i32, text as cstr, count as u32) from "ucrtbase.dll" symbol "_write" returns i32
+#else
+extern function _writeStdout(fd as i32, text as cstr, count as u64) from "libc.so.6" symbol "write" returns i64
+#endif
+
+function _addNumbers(call)
+  a = toNumber(call.get("a"))
+  b = toNumber(call.get("b"))
+  if a is void or b is void then return "Both a and b must be numbers." end if
+  return str(a + b)
+end function
+
+function _usage()
+  print "usage: MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
+  print "       [--context N] [--batch N] [--threads N] [--gpu-layers N|--cpu]"
+  print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
+  print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
+  print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
+  print "       [--projector FILE.gguf] [--chat-profile auto|qwen35|qwen25|chatml|llama3|qwen3asr]"
+  print "       [--context-overflow drop_oldest|summarize|error]"
+  print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
+end function
+
+function _setOption(settings, option, value)
+  if option == "--model" then settings.modelPath = value return true end if
+  if option == "--projector" then settings.projectorPath = value return true end if
+  if option == "--chat-profile" then settings.chatProfile = value return true end if
+  if option == "--context-overflow" then settings.contextOverflow = value return true end if
+  if option == "--context" then settings.contextTokens = toNumber(value) return true end if
+  if option == "--batch" then settings.batchTokens = toNumber(value) return true end if
+  if option == "--threads" then settings.threads = toNumber(value) return true end if
+  if option == "--gpu-layers" then settings.gpuLayers = toNumber(value) return true end if
+  if option == "--max-tokens" then settings.maxTokens = toNumber(value) return true end if
+  if option == "--timeout-ms" then settings.timeoutMs = toNumber(value) return true end if
+  if option == "--stop" then settings.stopSequences = settings.stopSequences + [value] return true end if
+  if option == "--max-summary-chars" then settings.maxSummaryChars = toNumber(value) return true end if
+  if option == "--temperature" then settings.temperature = toNumber(value) return true end if
+  if option == "--top-k" then settings.topK = toNumber(value) return true end if
+  if option == "--top-p" then settings.topP = toNumber(value) return true end if
+  if option == "--seed" then settings.seed = toNumber(value) return true end if
+  if option == "--repeat-penalty" then settings.repeatPenalty = toNumber(value) return true end if
+  if option == "--max-tool-calls" then settings.maxToolCalls = toNumber(value) return true end if
+  if option == "--system" then settings.systemPrompt = value return true end if
+  return false
+end function
+
+function main(args)
+  settingsPath = ""
+  for i = 0 to len(args) - 1
+    if args[i] == "--settings" then
+      if i + 1 >= len(args) then _usage() return 2 end if
+      settingsPath = args[i + 1]
+    end if
+  end for
+  settings = cfg.Settings.defaults()
+  if len(settingsPath) > 0 then
+    settings = try(cfg.Settings.load(settingsPath))
+    if typeof(settings) == "error" then print settings.message return 2 end if
+  end if
+  demoTools = false
+  i = 0
+  while i < len(args)
+    option = args[i]
+    if option == "--help" then _usage() return 0 end if
+    if option == "--demo-tools" then demoTools = true i = i + 1
+    else if option == "--cpu" then settings.requireGpu = false settings.gpuLayers = 0 i = i + 1
+    else if option == "--settings" then i = i + 2
+    else
+      if i + 1 >= len(args) or not _setOption(settings, option, args[i + 1]) then _usage() return 2 end if
+      i = i + 2
+    end if
+  end while
+  checked = try(settings.validate())
+  if typeof(checked) == "error" then print checked.message return 2 end if
+  conversation = try(chat.Chat.open(settings))
+  if typeof(conversation) == "error" then print conversation.message return 1 end if
+  tool = void
+  if demoTools then
+    tool = try(chat.Tool.create("add_numbers", "Add two numbers exactly and return their sum.", [chat.Parameter("a", "First number", true), chat.Parameter("b", "Second number", true)], _addNumbers))
+    if typeof(tool) == "error" then print tool.message conversation.close() return 1 end if
+    added = try(conversation.addTool(tool))
+    if typeof(added) == "error" then print added.message conversation.close() return 1 end if
+  end if
+  agent = chat.Agent.create(conversation)
+  print "MiniLang chat on " + conversation.model.device + " (" + conversation.profile + "). /reset clears history; /exit quits."
+  if demoTools then print "Demo tool: add_numbers(a, b)" end if
+  while true
+    print "you>"
+    line = input()
+    if line is void then break end if
+    if line == "/exit" or line == "/quit" then break end if
+    if line == "/reset" then conversation.reset() print "History cleared." continue end if
+    if strings.startsWith(line, "/save ") then
+      saved = try(conversation.save(strings.trim(strings.substr(line, 6, len(line) - 6))))
+      if typeof(saved) == "error" then print "error: " + saved.message else print "Chat saved." end if
+      continue
+    end if
+    if strings.startsWith(line, "/load ") then
+      loaded = try(chat.Chat.load(settings, strings.trim(strings.substr(line, 6, len(line) - 6))))
+      if typeof(loaded) == "error" then print "error: " + loaded.message
+      else
+        if demoTools then
+          loaded.addTool(tool)
+        end if
+        conversation.close()
+        conversation = loaded
+        agent = chat.Agent.create(conversation)
+        print "Chat loaded."
+      end if
+      continue
+    end if
+    if line == "/stats" then
+      stats = conversation.session.stats()
+      print "prompt=" + str(stats.promptTokens) + " output=" + str(stats.outputTokens) + " reused=" + str(stats.reusedTokens) + " elapsed_ms=" + str(stats.elapsedMs) + " first_token_ms=" + str(stats.firstTokenMs) + " finish=" + stats.finishReason
+      continue
+    end if
+    if strings.trim(line) == "" then continue end if
+    mediaPath = ""
+    question = line
+    isAudio = false
+    if strings.startsWith(line, "/image ") or strings.startsWith(line, "/audio ") then
+      isAudio = strings.startsWith(line, "/audio ")
+      rest = strings.trim(strings.substr(line, 7, len(line) - 7))
+      separator = strings.indexOf(rest, " | ", 0)
+      if separator >= 0 then
+        mediaPath = strings.trim(strings.substr(rest, 0, separator))
+        question = strings.trim(strings.substr(rest, separator + 3, len(rest) - separator - 3))
+      else
+        mediaPath = rest
+        question = "Describe this image."
+        if isAudio then question = "Transcribe this audio." end if
+      end if
+      if mediaPath == "" then print "error: missing media path" continue end if
+    end if
+    if demoTools then
+      started = void
+      if mediaPath == "" then started = try(agent.beginStream(question))
+      else started = try(agent.beginMediaStream(question, mediaPath)) end if
+      if typeof(started) == "error" then print "error: " + started.message
+      else
+        print "assistant>"
+        while true
+          event = try(agent.nextEvent())
+          if typeof(event) == "error" then print "error: " + event.message break end if
+          if event.kind == "done" then print "" break end if
+          if event.kind == "text" then _writeStdout(1, event.text, len(event.text)) end if
+          if event.kind == "tool_call" then print "\n[tool call: " + event.call.name + "]" end if
+          if event.kind == "tool_result" then print "[tool result: " + event.result + "]" end if
+        end while
+      end if
+    else
+      started = false
+      if mediaPath == "" then started = try(conversation.beginStream(question))
+      else started = try(conversation.beginMediaStream(question, mediaPath)) end if
+      if typeof(started) == "error" then
+        print "error: " + started.message
+      else
+        print "assistant>"
+        awaitingAsrText = conversation.profile == "qwen3asr"
+        asrPrefix = ""
+        while true
+          piece = try(conversation.nextPiece())
+          if typeof(piece) == "error" then print "error: " + piece.message break end if
+          if piece is void then break end if
+          if awaitingAsrText then
+            asrPrefix = asrPrefix + piece
+            marker = strings.indexOf(asrPrefix, "<asr_text>", 0)
+            if marker < 0 then continue end if
+            piece = strings.substr(asrPrefix, marker + 10, len(asrPrefix) - marker - 10)
+            awaitingAsrText = false
+          end if
+          if len(piece) > 0 then _writeStdout(1, piece, len(piece)) end if
+        end while
+        if awaitingAsrText and len(asrPrefix) > 0 then _writeStdout(1, asrPrefix, len(asrPrefix)) end if
+        print ""
+      end if
+    end if
+  end while
+  conversation.close()
+  return 0
+end function

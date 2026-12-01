@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<llm>
+  <modelPath>build/Qwen_Qwen3.5-2B-Q4_K_M.gguf</modelPath>
+  <projectorPath></projectorPath>
+  <requireGpu>true</requireGpu>
+  <gpuLayers>-1</gpuLayers>
+  <contextTokens>4096</contextTokens>
+  <batchTokens>512</batchTokens>
+  <threads>0</threads>
+  <maxTokens>256</maxTokens>
+  <timeoutMs>0</timeoutMs>
+  <stopSequences></stopSequences>
+  <temperature>0.0</temperature>
+  <topK>40</topK>
+  <topP>0.95</topP>
+  <seed>0</seed>
+  <repeatPenalty>1.0</repeatPenalty>
+  <maxToolCalls>4</maxToolCalls>
+  <maxToolArgumentChars>4096</maxToolArgumentChars>
+  <maxToolResultChars>8192</maxToolResultChars>
+  <contextOverflow>drop_oldest</contextOverflow>
+  <maxSummaryChars>2000</maxSummaryChars>
+  <chatProfile>auto</chatProfile>
+  <systemPrompt>You are a helpful assistant.</systemPrompt>
+</llm>
