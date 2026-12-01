@@ -656,6 +656,54 @@ struct Chat
     return fs.moveFile(tempPath, path, true)
   end function
 
+  // Restore a saved chat into the currently loaded model, avoiding a second
+  // GGUF allocation when the desktop UI switches between conversations.
+  function restore(path)
+    if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("restore requires an idle conversation") end if
+    if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
+    source = try(fs.readAllText(path))
+    if typeof(source) == "error" then return source end if
+    if len(source) > 10000000 then return _bad("chat file exceeds 10 MB") end if
+    root = try(json.parse(source))
+    if typeof(root) == "error" or root.kind != "object" then return _bad("invalid chat file") end if
+    version = json.get(root, "version")
+    modelPath = json.get(root, "modelPath")
+    profile = json.get(root, "profile")
+    summary = json.get(root, "summary")
+    entries = json.get(root, "messages")
+    if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or modelPath.stringValue != this.settings.modelPath or profile is void or profile.kind != "string" or profile.stringValue != this.profile or summary is void or summary.kind != "string" or len(summary.stringValue) > this.settings.maxSummaryChars or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
+    restored = []
+    if len(entries.arrayItems) > 0 then
+      for i = 0 to len(entries.arrayItems) - 1
+        item = entries.arrayItems[i]
+        if item.kind != "object" then return _bad("invalid saved message") end if
+        role = json.get(item, "role")
+        content = json.get(item, "content")
+        media = json.get(item, "mediaPaths")
+        if role is void or content is void or media is void or role.kind != "string" or content.kind != "string" or media.kind != "array" then return _bad("invalid saved message") end if
+        if role.stringValue != "user" and role.stringValue != "assistant" and role.stringValue != "tool" then return _bad("invalid saved role") end if
+        if not _safeContent(content.stringValue) then return _bad("unsafe saved message") end if
+        mediaPaths = []
+        if len(media.arrayItems) > 0 then
+          for j = 0 to len(media.arrayItems) - 1
+            if media.arrayItems[j].kind != "string" then return _bad("invalid saved media path") end if
+            mediaPaths = mediaPaths + [media.arrayItems[j].stringValue]
+          end for
+        end if
+        restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths)]
+      end for
+    end if
+    cleared = try(this.reset())
+    if typeof(cleared) == "error" then return cleared end if
+    this.summary = summary.stringValue
+    if len(restored) > 0 then
+      for i = 0 to len(restored) - 1
+        this.messages.add(restored[i])
+      end for
+    end if
+    return true
+  end function
+
   static function load(settings, path)
     if settings is not cfg.Settings or typeof(path) != "string" or len(path) == 0 then return _bad("invalid settings or chat path") end if
     source = try(fs.readAllText(path))

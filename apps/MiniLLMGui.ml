@@ -9,6 +9,7 @@ import std.fs as fs
 import std.llm_hub as hub
 import std.io.file as files
 import std.path as paths
+import std.llm_projects as projects
 
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
@@ -52,12 +53,20 @@ extern function SetTextColor(hdc as ptr, color as u32) from "gdi32.dll" returns 
 extern function SetBkColor(hdc as ptr, color as u32) from "gdi32.dll" returns u32
 extern function SetBkMode(hdc as ptr, mode as i32) from "gdi32.dll" returns i32
 extern function RoundRect(hdc as ptr, left as i32, top as i32, right as i32, bottom as i32, width as i32, height as i32) from "gdi32.dll" returns bool
+extern function CreateCompatibleDC(hdc as ptr) from "gdi32.dll" returns ptr
+extern function CreateCompatibleBitmap(hdc as ptr, width as i32, height as i32) from "gdi32.dll" returns ptr
+extern function BitBlt(destination as ptr, x as i32, y as i32, width as i32, height as i32, source as ptr, sourceX as i32, sourceY as i32, operation as u32) from "gdi32.dll" returns bool
+extern function DeleteDC(hdc as ptr) from "gdi32.dll" returns bool
+extern function RedrawWindow(hwnd as ptr, rect as ptr, region as ptr, flags as u32) from "user32.dll" returns bool
 extern function MoveNativeBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
 extern function CopyNativeBytes(destination as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
 extern function DwmSetWindowAttribute(hwnd as ptr, attribute as u32, value as bytes, size as u32) from "dwmapi.dll" returns i32
 extern function GetFocus() from "user32.dll" returns ptr
 extern function GetKeyState(key as i32) from "user32.dll" returns i32
 extern function IsWindowVisible(hwnd as ptr) from "user32.dll" returns bool
+extern function SHBrowseForFolderW(info as bytes) from "shell32.dll" returns ptr
+extern function SHGetPathFromIDListW(pidl as ptr, path as bytes) from "shell32.dll" returns bool
+extern function CoTaskMemFree(pointer as ptr) from "ole32.dll" returns void
 
 const WS_CHILD = 0x40000000
 const WS_VISIBLE = 0x10000000
@@ -112,6 +121,21 @@ const ID_HUB_INSTALLED = 119
 const ID_HUB_SELECT = 120
 const ID_HUB_CATALOG = 121
 const ID_HUB_DOWNLOAD = 122
+const ID_PROJECT_LIST = 123
+const ID_CHAT_LIST = 124
+const ID_NEW_PROJECT = 125
+const ID_PROJECT_MEMORY = 126
+const ID_SAVE_MEMORY = 127
+const ID_THEME = 128
+const LBS_NOTIFY = 1
+const LBS_OWNERDRAWFIXED = 0x10
+const LBS_HASSTRINGS = 0x40
+const LB_ADDSTRING = 0x180
+const LB_RESETCONTENT = 0x184
+const LB_SETCURSEL = 0x186
+const LB_GETCURSEL = 0x188
+const LB_GETTEXT = 0x189
+const LB_GETTEXTLEN = 0x18A
 const CBS_DROPDOWNLIST = 3
 const CBS_OWNERDRAWFIXED = 0x10
 const CBS_HASSTRINGS = 0x0200
@@ -135,6 +159,18 @@ const COLOR_TEXT = 0x00F5F3F1
 const COLOR_MUTED = 0x00B4ABA3
 const COLOR_ACCENT = 0x00B9D64B
 const COLOR_BORDER = 0x0045403A
+
+struct UiPalette
+  canvas
+  sidebar
+  panel
+  input
+  text
+  muted
+  accent
+  border
+  button
+end struct
 
 struct UiSkin
   normalFont
@@ -186,6 +222,17 @@ struct HubControls
   downloading
   modelTarget
   projectorTarget
+end struct
+
+struct NavControls
+  projectList
+  chatList
+  newProjectButton
+  memoryButton
+  memoryEdit
+  saveMemoryButton
+  themeButton
+  chatIds
 end struct
 
 struct HubDownloadRequest
@@ -317,21 +364,54 @@ function _clientSize()
   return [rawbytes.readU32LE(rect, 8), rawbytes.readU32LE(rect, 12)]
 end function
 
+function _palette(theme)
+  if theme == "light" then return UiPalette(0x00FCFAF9, 0x00F6F2F0, 0x00FFFFFF, 0x00F7F4F3, 0x00242120, 0x00756B65, 0x00A7C52C, 0x00E8E2DE, 0x00F0EAE6) end if
+  return UiPalette(COLOR_CANVAS, COLOR_SIDEBAR, COLOR_PANEL, COLOR_INPUT, COLOR_TEXT, COLOR_MUTED, COLOR_ACCENT, COLOR_BORDER, 0x003A3531)
+end function
+
+function _replaceBrushes()
+  global gSkin, gPalette
+  if gSkin.canvasBrush != 0 then DeleteObject(gSkin.canvasBrush) end if
+  if gSkin.sidebarBrush != 0 then DeleteObject(gSkin.sidebarBrush) end if
+  if gSkin.panelBrush != 0 then DeleteObject(gSkin.panelBrush) end if
+  if gSkin.inputBrush != 0 then DeleteObject(gSkin.inputBrush) end if
+  if gSkin.accentBrush != 0 then DeleteObject(gSkin.accentBrush) end if
+  if gSkin.buttonBrush != 0 then DeleteObject(gSkin.buttonBrush) end if
+  if gSkin.borderBrush != 0 then DeleteObject(gSkin.borderBrush) end if
+  gSkin.canvasBrush = CreateSolidBrush(gPalette.canvas)
+  gSkin.sidebarBrush = CreateSolidBrush(gPalette.sidebar)
+  gSkin.panelBrush = CreateSolidBrush(gPalette.panel)
+  gSkin.inputBrush = CreateSolidBrush(gPalette.input)
+  gSkin.accentBrush = CreateSolidBrush(gPalette.accent)
+  gSkin.buttonBrush = CreateSolidBrush(gPalette.button)
+  gSkin.borderBrush = CreateSolidBrush(gPalette.border)
+end function
+
 function _createSkin()
-  global gSkin
+  global gSkin, gPalette
   gSkin = UiSkin(
     CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
     CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
     CreateFontW(-26, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
     CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
-    CreateSolidBrush(COLOR_CANVAS),
-    CreateSolidBrush(COLOR_SIDEBAR),
-    CreateSolidBrush(COLOR_PANEL),
-    CreateSolidBrush(COLOR_INPUT),
-    CreateSolidBrush(COLOR_ACCENT),
-    CreateSolidBrush(0x003A3531),
-    CreateSolidBrush(COLOR_BORDER)
+    0, 0, 0, 0, 0, 0, 0
   )
+  _replaceBrushes()
+end function
+
+function _setTheme(theme)
+  global gApp, gPalette, gWorkspace, gLayout
+  gPalette = _palette(theme)
+  _replaceBrushes()
+  dark = bytes(4, 0)
+  if theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
+  DwmSetWindowAttribute(gApp.hwnd, 20, dark, 4)
+  gWorkspace.theme = theme
+  saved = try(gWorkspace.save())
+  RedrawWindow(gApp.hwnd, 0, 0, 0x0085)
+  for i = 0 to len(gLayout.drawerItems) - 1
+    InvalidateRect(gLayout.drawerItems[i].hwnd, 0, true)
+  end for
 end function
 
 function _freeSkin()
@@ -350,13 +430,17 @@ function _freeSkin()
 end function
 
 function _paint()
-  global gApp, gSkin, gLayout
+  global gApp, gSkin, gLayout, gPalette, gWorkspace
   paint = bytes(72, 0)
-  hdc = BeginPaint(gApp.hwnd, paint)
-  if hdc == 0 then return end if
+  target = BeginPaint(gApp.hwnd, paint)
+  if target == 0 then return end if
   size = _clientSize()
   width = size[0]
   height = size[1]
+  memoryDC = CreateCompatibleDC(target)
+  bitmap = CreateCompatibleBitmap(target, width, height)
+  oldBitmap = SelectObject(memoryDC, bitmap)
+  hdc = memoryDC
   FillRect(hdc, _rect(0, 0, width, height), gSkin.canvasBrush)
   FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
   FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
@@ -364,11 +448,12 @@ function _paint()
   SelectObject(hdc, gSkin.accentBrush)
   SelectObject(hdc, GetStockObject(8))
   RoundRect(hdc, 20, 23, 58, 61, 14, 14)
-  _drawText(hdc, "M", 20, 25, 58, 58, gSkin.strongFont, COLOR_SIDEBAR, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-  _drawText(hdc, "MiniLLM", 70, 23, 226, 49, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
-  _drawText(hdc, "LOCAL STUDIO", 72, 50, 225, 70, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
-  _drawText(hdc, "DEIN CHAT", 24, 88, 220, 107, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
-  _drawText(hdc, "MODELL", 24, height - 157, 220, height - 137, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  _drawText(hdc, "M", 20, 25, 58, 58, gSkin.strongFont, gPalette.sidebar, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  _drawText(hdc, "MiniLLM", 70, 23, 226, 49, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+  _drawText(hdc, "LOCAL STUDIO", 72, 50, 225, 70, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+  _drawText(hdc, "PROJEKTE", 24, 88, 220, 107, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+  _drawText(hdc, "CHATS", 24, 289, 220, 310, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+  _drawText(hdc, "MODELL", 24, height - 157, 220, height - 137, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
   SelectObject(hdc, gSkin.panelBrush)
   RoundRect(hdc, 16, height - 132, 229, height - 28, 18, 18)
   modelName = gApp.settings.modelPath
@@ -377,42 +462,55 @@ function _paint()
   forward = strings.lastIndexOf(modelName, "/")
   if forward > slash then slash = forward end if
   if slash >= 0 then modelName = strings.substr(modelName, slash + 1, len(modelName) - slash - 1) end if
-  _drawText(hdc, modelName, 29, height - 114, 215, height - 89, gSkin.strongFont, COLOR_TEXT, DT_SINGLELINE | DT_END_ELLIPSIS)
+  _drawText(hdc, modelName, 29, height - 114, 215, height - 89, gSkin.strongFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
   device = "GGUF lokal laden"
   if gApp.conversation is not void then device = gApp.conversation.model.device + " / " + gApp.conversation.profile end if
-  _drawText(hdc, device, 29, height - 82, 215, height - 58, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE | DT_END_ELLIPSIS)
+  _drawText(hdc, device, 29, height - 82, 215, height - 58, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
   mainRight = width
   if gLayout.drawerOpen then mainRight = width - 350 end if
-  _drawText(hdc, "Dein lokaler Chat", 278, 22, mainRight - 24, 58, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
+  chatTitle = "Dein lokaler Chat"
+  if gWorkspace.activeProjectId != "" then
+    project = gWorkspace.findProject(gWorkspace.activeProjectId)
+    if project is not void then chatTitle = project.name end if
+  end if
+  _drawText(hdc, chatTitle, 278, 22, mainRight - 24, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
   if gApp.transcript == "" then
     centerX = 247 + ((mainRight - 247) >> 1)
     centerY = 130 + ((height - 330) >> 1)
-    _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, COLOR_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
     hint = "Dein Modell läuft lokal auf deinem Rechner."
-    if gApp.conversation is void then hint = "Wähle links unter Modell & Tuning eine GGUF-Datei." end if
-    _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, COLOR_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    if gApp.conversation is void then hint = "Öffne Einstellungen unten rechts und lade ein Modell." end if
+    _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
   end if
   chatWidth = mainRight - 247 - 56
-  if chatWidth > 840 then chatWidth = 840 end if
   chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
-  _drawText(hdc, "NACHRICHT AN MINILLM", chatLeft + 12, height - 192, chatLeft + chatWidth, height - 171, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+  _drawText(hdc, "NACHRICHT AN MINILLM", chatLeft + 12, height - 206, chatLeft + chatWidth, height - 185, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
   SelectObject(hdc, gSkin.inputBrush)
-  RoundRect(hdc, chatLeft, height - 166, chatLeft + chatWidth, height - 34, 22, 22)
+  RoundRect(hdc, chatLeft, height - 180, chatLeft + chatWidth, height - 55, 22, 22)
   if gLayout.drawerOpen then
     FillRect(hdc, _rect(width - 351, 0, width, height), gSkin.borderBrush)
     FillRect(hdc, _rect(width - 350, 0, width, height), gSkin.panelBrush)
-    _drawText(hdc, "Modell & Tuning", width - 326, 26, width - 60, 62, gSkin.titleFont, COLOR_TEXT, DT_SINGLELINE)
-    _drawText(hdc, "Änderungen gelten beim Laden des Modells.", width - 326, 65, width - 25, 88, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE)
+    drawerTitle = "Einstellungen"
+    if gLayout.drawerPage == 4 then drawerTitle = "Projektgedächtnis" end if
+    _drawText(hdc, drawerTitle, width - 326, 26, width - 60, 62, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+    drawerHint = "Änderungen gelten beim Laden des Modells."
+    if gLayout.drawerPage == 4 then drawerHint = "Notizen für alle Chats dieses Projekts." end if
+    _drawText(hdc, drawerHint, width - 326, 65, width - 25, 88, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
     detail = "GGUF-Dateien werden direkt im Prozess geladen."
     if gLayout.drawerPage == 2 then detail = "Feinabstimmung für Leistung und Ausgabe." end if
     if gLayout.drawerPage == 3 then detail = "Ordner: %APPDATA%\\MiniLLM\\Models" end if
-    _drawText(hdc, detail, width - 326, 540, width - 24, 565, gSkin.smallFont, COLOR_MUTED, DT_SINGLELINE | DT_END_ELLIPSIS)
+    if gLayout.drawerPage == 4 then detail = "Maximal 16 KB; gespeichert in AppData." end if
+    _drawText(hdc, detail, width - 326, 540, width - 24, 565, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
   end if
+  BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
+  SelectObject(memoryDC, oldBitmap)
+  DeleteObject(bitmap)
+  DeleteDC(memoryDC)
   EndPaint(gApp.hwnd, paint)
 end function
 
 function _drawButton(pointer)
-  global gSkin, gLayout
+  global gSkin, gLayout, gPalette
   item = bytes(64, 0)
   MoveNativeBytes(item, pointer, 64)
   id = rawbytes.readU32LE(item, 4)
@@ -425,15 +523,16 @@ function _drawButton(pointer)
   bottom = rawbytes.readU32LE(item, 52)
   backgroundBrush = gSkin.sidebarBrush
   if id == ID_IMAGE or id == ID_AUDIO or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
-  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD then backgroundBrush = gSkin.panelBrush end if
+  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
+  if id == ID_DRAWER then backgroundBrush = gSkin.canvasBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
   brush = gSkin.buttonBrush
-  textColor = COLOR_TEXT
-  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD then brush = gSkin.accentBrush textColor = COLOR_SIDEBAR end if
+  textColor = gPalette.text
+  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if id == ID_DRAWER and gLayout.drawerOpen then brush = gSkin.panelBrush end if
-  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) then brush = gSkin.accentBrush textColor = COLOR_SIDEBAR end if
+  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if (state & 1) != 0 then brush = gSkin.borderBrush end if
-  if (state & 4) != 0 then textColor = COLOR_MUTED end if
+  if (state & 4) != 0 then textColor = gPalette.muted end if
   SelectObject(hdc, brush)
   SelectObject(hdc, GetStockObject(8))
   RoundRect(hdc, left, top, right, bottom, 16, 16)
@@ -443,7 +542,7 @@ function _drawButton(pointer)
 end function
 
 function _drawCombo(pointer)
-  global gSkin
+  global gSkin, gPalette
   item = bytes(64, 0)
   MoveNativeBytes(item, pointer, 64)
   index = rawbytes.readU32LE(item, 8)
@@ -455,8 +554,8 @@ function _drawCombo(pointer)
   right = rawbytes.readU32LE(item, 48)
   bottom = rawbytes.readU32LE(item, 52)
   brush = gSkin.inputBrush
-  color = COLOR_TEXT
-  if (state & 1) != 0 then brush = gSkin.accentBrush color = COLOR_SIDEBAR end if
+  color = gPalette.text
+  if (state & 1) != 0 then brush = gSkin.accentBrush color = gPalette.sidebar end if
   FillRect(hdc, _rect(left, top, right, bottom), brush)
   if index == 0xFFFFFFFF then return end if
   length = SendMessageW(hwnd, CB_GETLBTEXTLEN, index, 0)
@@ -467,6 +566,31 @@ function _drawCombo(pointer)
   if typeof(label) == "string" then _drawText(hdc, label, left + 6, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
 end function
 
+function _drawList(pointer)
+  global gSkin, gPalette
+  item = bytes(64, 0)
+  MoveNativeBytes(item, pointer, 64)
+  index = rawbytes.readU32LE(item, 8)
+  state = rawbytes.readU32LE(item, 16)
+  hwnd = _readPointer(item, 24)
+  hdc = _readPointer(item, 32)
+  left = rawbytes.readU32LE(item, 40)
+  top = rawbytes.readU32LE(item, 44)
+  right = rawbytes.readU32LE(item, 48)
+  bottom = rawbytes.readU32LE(item, 52)
+  brush = gSkin.sidebarBrush
+  color = gPalette.text
+  if (state & 1) != 0 then brush = gSkin.buttonBrush end if
+  FillRect(hdc, _rect(left, top, right, bottom), brush)
+  if index == 0xFFFFFFFF then return end if
+  length = SendMessageW(hwnd, LB_GETTEXTLEN, index, 0)
+  if length < 0 or length > 1024 then return end if
+  buffer = bytes((length + 1) * 2, 0)
+  SendMessageBufferW(hwnd, LB_GETTEXT, index, buffer)
+  label = decode16Z(buffer)
+  if typeof(label) == "string" then _drawText(hdc, label, left + 10, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
+end function
+
 function _measureCombo(pointer)
   item = bytes(32, 0)
   MoveNativeBytes(item, pointer, 32)
@@ -475,21 +599,21 @@ function _measureCombo(pointer)
 end function
 
 function _controlColor(hdc, child, message)
-  global gApp, gSkin, gLayout
+  global gApp, gSkin, gLayout, gPalette, gNav
   brush = gSkin.sidebarBrush
-  background = COLOR_SIDEBAR
-  textColor = COLOR_MUTED
-  if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = COLOR_CANVAS textColor = COLOR_TEXT end if
-  if child == gApp.inputEdit then brush = gSkin.inputBrush background = COLOR_INPUT textColor = COLOR_TEXT end if
-  if child == gApp.statusLabel then brush = gSkin.canvasBrush background = COLOR_CANVAS end if
+  background = gPalette.sidebar
+  textColor = gPalette.muted
+  if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
+  if child == gApp.inputEdit then brush = gSkin.inputBrush background = gPalette.input textColor = gPalette.text end if
+  if child == gApp.statusLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
   if len(gLayout.drawerItems) > 0 then
     for i = 0 to len(gLayout.drawerItems) - 1
-      if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = COLOR_PANEL textColor = COLOR_TEXT break end if
+      if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = gPalette.panel textColor = gPalette.text break end if
     end for
   end if
-  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit then
+  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit and child != gNav.projectList and child != gNav.chatList then
     brush = gSkin.inputBrush
-    background = COLOR_INPUT
+    background = gPalette.input
   end if
   SetTextColor(hdc, textColor)
   SetBkColor(hdc, background)
@@ -499,7 +623,6 @@ end function
 function _status(value)
   global gApp
   if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
-  if gApp.hwnd != 0 then InvalidateRect(gApp.hwnd, 0, false) end if
 end function
 
 function _error(value)
@@ -538,6 +661,125 @@ function _fileDialog(saveFile, title)
   result = decode16Z(selected)
   if typeof(result) != "string" then return "" end if
   return result
+end function
+
+function _chooseFolder()
+  global gApp
+  display = bytes(520, 0)
+  title = _wideAscii("Projektverzeichnis auswählen")
+  info = bytes(64, 0)
+  _putPointer(info, 0, gApp.hwnd)
+  _putPointer(info, 16, nativeBytesPtr(display))
+  _putPointer(info, 24, nativeBytesPtr(title))
+  rawbytes.writeU32LE(info, 32, 0x51)
+  pidl = SHBrowseForFolderW(info)
+  if pidl == 0 then return "" end if
+  selected = bytes(65536, 0)
+  valid = SHGetPathFromIDListW(pidl, selected)
+  CoTaskMemFree(pidl)
+  if not valid then return "" end if
+  folder = decode16Z(selected)
+  if typeof(folder) != "string" then return "" end if
+  return folder
+end function
+
+function _themeLabel()
+  global gWorkspace
+  if gWorkspace.theme == "dark" then return "Tagmodus einschalten" end if
+  return "Nachtmodus einschalten"
+end function
+
+function _refreshSidebar()
+  global gWorkspace, gNav
+  if gNav.projectList == 0 then return end if
+  SendMessageW(gNav.projectList, LB_RESETCONTENT, 0, 0)
+  SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, "Alle Chats")
+  projectSelected = 0
+  if len(gWorkspace.projects) > 0 then
+    for i = 0 to len(gWorkspace.projects) - 1
+      project = gWorkspace.projects[i]
+      SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, project.name)
+      if project.id == gWorkspace.activeProjectId then projectSelected = i + 1 end if
+    end for
+  end if
+  SendMessageW(gNav.projectList, LB_SETCURSEL, projectSelected, 0)
+  EnableWindow(gNav.memoryButton, projectSelected != 0)
+  SendMessageW(gNav.chatList, LB_RESETCONTENT, 0, 0)
+  gNav.chatIds = []
+  chatSelected = -1
+  if len(gWorkspace.chats) > 0 then
+    for i = 0 to len(gWorkspace.chats) - 1
+      record = gWorkspace.chats[i]
+      if gWorkspace.activeProjectId == "" or record.projectId == gWorkspace.activeProjectId then
+        SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, record.title)
+        if record.id == gWorkspace.activeChatId then chatSelected = len(gNav.chatIds) end if
+        gNav.chatIds = gNav.chatIds + [record.id]
+      end if
+    end for
+  end if
+  SendMessageW(gNav.chatList, LB_SETCURSEL, chatSelected, 0)
+end function
+
+function _autosaveChat()
+  global gWorkspace, gApp
+  if gWorkspace.activeChatId == "" or gApp.conversation is void then return true end if
+  location = try(gWorkspace.chatPath(gWorkspace.activeChatId))
+  if typeof(location) == "error" then return location end if
+  return gApp.conversation.save(location)
+end function
+
+function _newChat()
+  global gWorkspace, gApp
+  saved = try(_autosaveChat())
+  if typeof(saved) == "error" then return saved end if
+  gWorkspace.activeChatId = ""
+  persisted = try(gWorkspace.save())
+  if typeof(persisted) == "error" then return persisted end if
+  if gApp.conversation is not void then gApp.conversation.reset() end if
+  gApp.mediaPath = ""
+  gApp.transcript = ""
+  SetWindowTextW(gApp.transcriptEdit, "")
+  ShowWindow(gApp.transcriptEdit, 0)
+  _refreshSidebar()
+  InvalidateRect(gApp.hwnd, 0, false)
+  return true
+end function
+
+function _selectProject()
+  global gWorkspace, gNav
+  index = SendMessageW(gNav.projectList, LB_GETCURSEL, 0, 0)
+  if index < 0 then return true end if
+  id = ""
+  if index > 0 and index <= len(gWorkspace.projects) then id = gWorkspace.projects[index - 1].id end if
+  if id == gWorkspace.activeProjectId then return true end if
+  changed = try(_newChat())
+  if typeof(changed) == "error" then return changed end if
+  gWorkspace.activeProjectId = id
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then return saved end if
+  _refreshSidebar()
+  return true
+end function
+
+function _selectChat()
+  global gWorkspace, gNav, gApp
+  index = SendMessageW(gNav.chatList, LB_GETCURSEL, 0, 0)
+  if index < 0 or index >= len(gNav.chatIds) then return true end if
+  id = gNav.chatIds[index]
+  if id == gWorkspace.activeChatId then return true end if
+  if gApp.conversation is void then return error(1785, "Zum Öffnen eines Chats zuerst das passende Modell laden.") end if
+  saved = try(_autosaveChat())
+  if typeof(saved) == "error" then return saved end if
+  location = try(gWorkspace.chatPath(id))
+  if typeof(location) == "error" then return location end if
+  restored = try(gApp.conversation.restore(location))
+  if typeof(restored) == "error" then _refreshSidebar() return restored end if
+  gWorkspace.activeChatId = id
+  persisted = try(gWorkspace.save())
+  if typeof(persisted) == "error" then return persisted end if
+  _showHistory()
+  _refreshSidebar()
+  return true
 end function
 
 function _control(className, title, style, x, y, width, height, id)
@@ -585,12 +827,16 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub
+  global gApp, gLayout, gHub, gNav
   gApp.hwnd = hwnd
-  gApp.clearButton = _control("BUTTON", "+  Neuer Chat", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 44, ID_CLEAR)
-  gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 178, 213, 38, ID_OPEN)
-  gApp.saveButton = _control("BUTTON", "Chat speichern", WS_TABSTOP | BS_OWNERDRAW, 16, 222, 213, 38, ID_SAVE)
-  gLayout.drawerButton = _control("BUTTON", "Modell & Tuning", WS_TABSTOP | BS_OWNERDRAW, 16, 276, 213, 42, ID_DRAWER)
+  gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
+  gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
+  gNav.memoryButton = _control("BUTTON", "Projektgedächtnis", WS_TABSTOP | BS_OWNERDRAW, 16, 249, 213, 32, ID_PROJECT_MEMORY)
+  gApp.clearButton = _control("BUTTON", "+ Neuer Chat", WS_TABSTOP | BS_OWNERDRAW, 16, 316, 213, 38, ID_CLEAR)
+  gNav.chatList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 362, 213, 180, ID_CHAT_LIST)
+  gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 548, 103, 32, ID_OPEN)
+  gApp.saveButton = _control("BUTTON", "Exportieren", WS_TABSTOP | BS_OWNERDRAW, 126, 548, 103, 32, ID_SAVE)
+  gLayout.drawerButton = _control("BUTTON", "Einstellungen", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 150, 36, ID_DRAWER)
   gApp.transcriptEdit = _control("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 280, 112, 830, 420, 0)
   gApp.inputEdit = _control("EDIT", "", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 300, 630, 640, 66, 0)
   gApp.imageButton = _control("BUTTON", "+ Bild", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 84, 30, ID_IMAGE)
@@ -607,6 +853,7 @@ function _buildControls(hwnd)
   gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 226, 96, 98, 38, ID_HUB_TAB)
   gApp.settingsButton = _control("BUTTON", "JSON / XML laden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 34, ID_SETTINGS)
   gApp.modelLoad = _control("BUTTON", "Modell laden", WS_TABSTOP | BS_OWNERDRAW, 22, 628, 302, 40, ID_LOAD_MODEL)
+  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 679, 302, 36, ID_THEME)
   gLayout.buildingPage = 1
   _control("STATIC", "GGUF-MODELL", 0, 22, 151, 300, 20, 0)
   gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 174, 302, 34, 0)
@@ -647,6 +894,10 @@ function _buildControls(hwnd)
   _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 455, 302, 20, 0)
   gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 478, 302, 31, 0)
   gHub.downloadButton = _control("BUTTON", "GGUF herunterladen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
+  gLayout.buildingPage = 4
+  _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 151, 302, 20, 0)
+  gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 177, 302, 330, 0)
+  gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
   gLayout.buildingPage = 0
   gLayout.buildingDrawer = false
   for i = 0 to len(gLayout.drawerItems) - 1
@@ -658,12 +909,14 @@ function _buildControls(hwnd)
   _showSettings()
   _populateHubCatalog()
   _refreshInstalled()
+  _refreshSidebar()
+  SetWindowTextW(gNav.themeButton, _themeLabel())
   SetTimer(hwnd, 1, 40, 0)
   _layout()
 end function
 
 function _layout()
-  global gApp, gLayout
+  global gApp, gLayout, gNav
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
@@ -675,14 +928,21 @@ function _layout()
   gLayout.drawerX = width - 350
   mainRight = width - drawerWidth
   contentWidth = mainRight - 247 - 56
-  if contentWidth > 840 then contentWidth = 840 end if
   contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
-  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, height - 300, true)
-  MoveWindow(gApp.inputEdit, contentLeft + 22, height - 147, contentWidth - 44, 64, true)
-  MoveWindow(gApp.imageButton, contentLeft + 16, height - 73, 84, 30, true)
-  MoveWindow(gApp.audioButton, contentLeft + 108, height - 73, 90, 30, true)
-  MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 76, 110, 34, true)
-  MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 76, 110, 34, true)
+  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, height - 322, true)
+  MoveWindow(gApp.inputEdit, contentLeft + 22, height - 162, contentWidth - 44, 62, true)
+  MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 84, 30, true)
+  MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 90, 30, true)
+  MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
+  MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
+  MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
+  projectHeight = 86
+  chatHeight = height - 594
+  if chatHeight < 90 then chatHeight = 90 end if
+  MoveWindow(gNav.projectList, 16, 157, 213, projectHeight, true)
+  MoveWindow(gNav.chatList, 16, 362, 213, chatHeight, true)
+  MoveWindow(gApp.openButton, 16, height - 210, 103, 32, true)
+  MoveWindow(gApp.saveButton, 126, height - 210, 103, 32, true)
   MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
@@ -692,34 +952,41 @@ function _layout()
 end function
 
 function _showDrawerItems()
-  global gLayout, gApp
+  global gLayout, gApp, gNav
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
-    if gLayout.drawerOpen and (item.page == gLayout.drawerPage or (item.page == 0 and (gLayout.drawerPage != 3 or not footer))) then ShowWindow(item.hwnd, 5)
+    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton))
+    if gLayout.drawerOpen and (item.page == gLayout.drawerPage or showCommon) then ShowWindow(item.hwnd, 5)
     else ShowWindow(gLayout.drawerItems[i].hwnd, 0) end if
   end for
 end function
 
 function _toggleDrawer()
-  global gLayout, gApp, gHub
+  global gLayout, gApp, gHub, gNav
   gLayout.drawerOpen = not gLayout.drawerOpen
   _showDrawerItems()
   _layout()
   if gLayout.drawerOpen then
     if gLayout.drawerPage == 1 then SetFocus(gApp.modelEdit)
     else if gLayout.drawerPage == 2 then SetFocus(gApp.tuning.gpuLayers)
+    else if gLayout.drawerPage == 4 then SetFocus(gNav.memoryEdit)
     else SetFocus(gHub.installedCombo) end if
   else SetFocus(gApp.inputEdit) end if
 end function
 
 function _selectDrawerPage(page)
-  global gLayout, gApp, gHub
+  global gLayout, gApp, gHub, gNav, gWorkspace
   gLayout.drawerPage = page
   _showDrawerItems()
   InvalidateRect(gApp.hwnd, 0, false)
   if page == 1 then SetFocus(gApp.modelEdit)
   else if page == 2 then SetFocus(gApp.tuning.gpuLayers)
+  else if page == 4 then
+    memory = try(gWorkspace.readMemory(gWorkspace.activeProjectId))
+    if typeof(memory) == "error" then _error(memory.message) return end if
+    SetWindowTextW(gNav.memoryEdit, memory)
+    SetFocus(gNav.memoryEdit)
   else _refreshInstalled() SetFocus(gHub.installedCombo) end if
 end function
 
@@ -922,6 +1189,54 @@ function _installDemoTool(conversation)
   return try(conversation.addTool(tool))
 end function
 
+function _listProjectFiles(call)
+  global gWorkspace
+  relative = call.get("directory")
+  if relative is void then relative = "" end if
+  return gWorkspace.listProjectFiles(gWorkspace.activeProjectId, relative)
+end function
+
+function _readProjectFile(call)
+  global gWorkspace
+  return gWorkspace.readProjectFile(gWorkspace.activeProjectId, call.get("path"))
+end function
+
+function _searchProjectChats(call)
+  global gWorkspace
+  return gWorkspace.searchChats(gWorkspace.activeProjectId, call.get("query"), gWorkspace.activeChatId)
+end function
+
+function _readProjectMemory(call)
+  global gWorkspace
+  return gWorkspace.readMemory(gWorkspace.activeProjectId)
+end function
+
+function _writeProjectMemory(call)
+  global gWorkspace
+  content = call.get("content")
+  saved = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, content))
+  if typeof(saved) == "error" then return saved end if
+  return "Projektgedächtnis gespeichert."
+end function
+
+function _installProjectTools(conversation)
+  toolsToAdd = [
+    ["list_project_files", "List files in the selected project folder. Use a relative directory path; empty lists the root.", [chat.TypedParameter("directory", "Relative directory, or empty for project root", false, "string")], _listProjectFiles],
+    ["read_project_file", "Read a UTF-8 text file in the selected project folder, up to 64 KB. Only relative paths allowed.", [chat.TypedParameter("path", "Relative file path", true, "string")], _readProjectFile],
+    ["search_project_chats", "Search messages in other saved chats of the selected project.", [chat.TypedParameter("query", "Search text; empty returns recent excerpts", true, "string")], _searchProjectChats],
+    ["read_project_memory", "Read persistent notes shared across all chats in the selected project.", [], _readProjectMemory],
+    ["write_project_memory", "Replace persistent project notes with the given content, maximum 16 KB.", [chat.TypedParameter("content", "Complete new project notes", true, "string")], _writeProjectMemory]
+  ]
+  for i = 0 to len(toolsToAdd) - 1
+    spec = toolsToAdd[i]
+    tool = try(chat.Tool.create(spec[0], spec[1], spec[2], spec[3]))
+    if typeof(tool) == "error" then return tool end if
+    added = try(conversation.addTool(tool))
+    if typeof(added) == "error" then return added end if
+  end for
+  return true
+end function
+
 function _settingsFromControls()
   global gApp
   settings = gApp.settings
@@ -971,7 +1286,7 @@ function _saveAppSettings()
 end function
 
 function _setBusy(busy)
-  global gApp
+  global gApp, gNav, gWorkspace
   gApp.busy = busy
   EnableWindow(gApp.sendButton, not busy)
   EnableWindow(gApp.modelLoad, not busy)
@@ -990,6 +1305,12 @@ function _setBusy(busy)
   EnableWindow(gApp.imageButton, not busy)
   EnableWindow(gApp.audioButton, not busy)
   EnableWindow(gApp.demoCheck, not busy)
+  EnableWindow(gNav.projectList, not busy)
+  EnableWindow(gNav.chatList, not busy)
+  EnableWindow(gNav.newProjectButton, not busy)
+  EnableWindow(gNav.memoryButton, not busy and gWorkspace.activeProjectId != "")
+  EnableWindow(gNav.memoryEdit, not busy)
+  EnableWindow(gNav.saveMemoryButton, not busy)
   EnableWindow(gApp.tuning.gpuLayers, not busy)
   EnableWindow(gApp.tuning.batch, not busy)
   EnableWindow(gApp.tuning.threads, not busy)
@@ -1008,9 +1329,11 @@ function _setBusy(busy)
 end function
 
 function _loadModel()
-  global gApp, gLayout, gHub
+  global gApp, gLayout, gHub, gWorkspace
   if gApp.busy then return end if
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
+  savedPrevious = try(_autosaveChat())
+  if typeof(savedPrevious) == "error" then _error(savedPrevious.message) return end if
   valid = try(_settingsFromControls())
   if typeof(valid) == "error" then _error(valid.message) return end if
   if not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
@@ -1021,6 +1344,8 @@ function _loadModel()
   gApp.agent = void
   opened = try(chat.Chat.open(gApp.settings))
   if typeof(opened) == "error" then _error(opened.message) return end if
+  installedProjects = try(_installProjectTools(opened))
+  if typeof(installedProjects) == "error" then opened.close() _error(installedProjects.message) return end if
   if SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1 then
     installed = try(_installDemoTool(opened))
     if typeof(installed) == "error" then opened.close() _error(installed.message) return end if
@@ -1031,6 +1356,18 @@ function _loadModel()
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
+  if gWorkspace.activeChatId != "" then
+    location = gWorkspace.chatPath(gWorkspace.activeChatId)
+    if typeof(location) == "string" and fs.isFile(location) then
+      restored = try(opened.restore(location))
+      if typeof(restored) == "error" then
+        gWorkspace.activeChatId = ""
+        persisted = try(gWorkspace.save())
+        _refreshSidebar()
+        _status("Chat konnte mit diesem Modell nicht geöffnet werden: " + restored.message)
+      else _showHistory() end if
+    end if
+  end if
   _status("Geladen: " + opened.model.device + " / " + opened.profile)
   saved = try(_saveAppSettings())
   if typeof(saved) == "error" then _status("Modell geladen; Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
@@ -1071,7 +1408,7 @@ function _worker(request)
 end function
 
 function _send()
-  global gApp, gHub
+  global gApp, gHub, gWorkspace
   if gApp.busy then return end if
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
   if gApp.agent is void then _error("Bitte zuerst ein Modell laden.") return end if
@@ -1082,6 +1419,13 @@ function _send()
     mediaName = strings.toLowerAscii(gApp.mediaPath)
     text = "Describe this image."
     if strings.endsWith(mediaName, ".mp3") or strings.endsWith(mediaName, ".wav") or strings.endsWith(mediaName, ".flac") or strings.endsWith(mediaName, ".ogg") then text = "Transcribe this audio." end if
+  end if
+  if gWorkspace.activeChatId == "" then
+    title = strings.replaceAll(text, "\n", " ")
+    if len(title) > 48 then title = strings.substr(title, 0, 48) + "…" end if
+    created = try(gWorkspace.newChat(title))
+    if typeof(created) == "error" then _error(created.message) return end if
+    _refreshSidebar()
   end if
   events = try(channels.Channel.new(256))
   if typeof(events) == "error" then _error(events.message) return end if
@@ -1128,6 +1472,8 @@ function _poll()
   gApp.worker = void
   gApp.events = void
   _setBusy(false)
+  persisted = try(_autosaveChat())
+  if typeof(persisted) == "error" then _status("Chat konnte nicht gespeichert werden: " + persisted.message) end if
   if gApp.smokeOutput != "" then
     if gApp.smokeMode == "--smoke-cancel" then
       gApp.smokeMode = "--smoke"
@@ -1196,34 +1542,72 @@ function _saveChat(path)
 end function
 
 function _openChat(path)
-  global gApp
+  global gApp, gWorkspace
   if gApp.conversation is void then return error(1785, "Kein Modell geladen.") end if
   if not fs.exists(path) then return error(1785, "Chat-Datei nicht gefunden.") end if
-  gApp.conversation.close()
-  gApp.conversation = void
-  gApp.agent = void
+  saved = try(_autosaveChat())
+  if typeof(saved) == "error" then return saved end if
   gApp.mediaPath = ""
-  restored = try(chat.Chat.load(gApp.settings, path))
+  restored = try(gApp.conversation.restore(path))
   if typeof(restored) == "error" then return restored end if
-  if SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1 then
-    installed = try(_installDemoTool(restored))
-    if typeof(installed) == "error" then restored.close() return installed end if
-  end if
-  gApp.conversation = restored
-  gApp.agent = chat.Agent.create(restored)
+  record = try(gWorkspace.newChat(paths.fileName(path)))
+  if typeof(record) == "error" then return record end if
+  copied = try(_autosaveChat())
+  if typeof(copied) == "error" then return copied end if
   _showHistory()
+  _refreshSidebar()
   _status("Chat geladen: " + path)
   return true
 end function
 
 function _command(id)
-  global gApp, gHub
+  global gApp, gHub, gNav, gWorkspace, gLayout
   if id == 0 then return end if
   if id == ID_STOP then
     if gApp.busy then gApp.worker.Stop() _status("Abbruch angefordert ...") end if
     return
   end if
   if gApp.busy then return end if
+  if id == ID_PROJECT_LIST then
+    selected = try(_selectProject())
+    if typeof(selected) == "error" then _error(selected.message) _refreshSidebar() end if
+    return
+  end if
+  if id == ID_CHAT_LIST then
+    selected = try(_selectChat())
+    if typeof(selected) == "error" then _error(selected.message) _refreshSidebar() end if
+    return
+  end if
+  if id == ID_NEW_PROJECT then
+    folder = _chooseFolder()
+    if folder == "" then return end if
+    cleared = try(_newChat())
+    if typeof(cleared) == "error" then _error(cleared.message) return end if
+    added = try(gWorkspace.addProject(folder))
+    if typeof(added) == "error" then _error(added.message) return end if
+    _refreshSidebar()
+    _status("Projekt angelegt: " + added.name)
+    InvalidateRect(gApp.hwnd, 0, false)
+    return
+  end if
+  if id == ID_PROJECT_MEMORY then
+    if gWorkspace.activeProjectId == "" then _error("Bitte ein Projekt auswählen.") return end if
+    if not gLayout.drawerOpen then _toggleDrawer() end if
+    _selectDrawerPage(4)
+    return
+  end if
+  if id == ID_SAVE_MEMORY then
+    written = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, _readText(gNav.memoryEdit)))
+    if typeof(written) == "error" then _error(written.message) else _status("Projektgedächtnis gespeichert.") end if
+    return
+  end if
+  if id == ID_THEME then
+    theme = "light"
+    if gWorkspace.theme == "light" then theme = "dark" end if
+    _setTheme(theme)
+    SetWindowTextW(gNav.themeButton, _themeLabel())
+    return
+  end if
   if id == ID_DRAWER or id == ID_DRAWER_CLOSE then _toggleDrawer() return end if
   if id == ID_MODEL_TAB then _selectDrawerPage(1) return end if
   if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
@@ -1278,13 +1662,8 @@ function _command(id)
   end if
   if gApp.conversation is void then _error("Bitte zuerst ein Modell laden.") return end if
   if id == ID_CLEAR then
-    gApp.conversation.reset()
-    gApp.mediaPath = ""
-    gApp.transcript = ""
-    SetWindowTextW(gApp.transcriptEdit, "")
-    ShowWindow(gApp.transcriptEdit, 0)
-    InvalidateRect(gApp.hwnd, 0, false)
-    _status("Neuer Chat")
+    cleared = try(_newChat())
+    if typeof(cleared) == "error" then _error(cleared.message) else _status("Neuer Chat") end if
     return
   end if
   if id == ID_SAVE then
@@ -1312,17 +1691,27 @@ function _wndproc(hwnd, message, wParam, lParam)
   if message == WM_DRAWITEM then
     kind = bytes(4, 0)
     MoveNativeBytes(kind, lParam, 4)
-    if rawbytes.readU32LE(kind, 0) == 3 then _drawCombo(lParam) else _drawButton(lParam) end if
+    if rawbytes.readU32LE(kind, 0) == 3 then _drawCombo(lParam)
+    else if rawbytes.readU32LE(kind, 0) == 2 then _drawList(lParam)
+    else _drawButton(lParam) end if
     return 1
   end if
   if message == WM_MEASUREITEM then _measureCombo(lParam) return 1 end if
   if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
-  if message == WM_COMMAND then _command(wParam & 0xFFFF) return 0 end if
+  if message == WM_COMMAND then
+    id = wParam & 0xFFFF
+    if id == ID_PROJECT_LIST or id == ID_CHAT_LIST then
+      if ((wParam >> 16) & 0xFFFF) == 1 then _command(id) end if
+    else _command(id) end if
+    return 0
+  end if
   if message == WM_TIMER then _pollHub() _poll() return 0 end if
   if message == WM_CLOSE then
     if gApp.busy then gApp.closing = true gApp.worker.Stop() _status("Beenden nach Abbruch ...")
     else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
     else
+      archived = try(_autosaveChat())
+      if typeof(archived) == "error" then _error(archived.message) return 0 end if
       saved = try(_saveAppSettings())
       if typeof(saved) == "error" then _status("Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
       DestroyWindow(hwnd)
@@ -1340,7 +1729,7 @@ function _wndproc(hwnd, message, wParam, lParam)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub
+  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -1400,9 +1789,13 @@ function main(args)
     if len(args) > 0 and args[0] != "" then settings.modelPath = args[0] end if
   end if
   instance = GetModuleHandleW(0)
+  gWorkspace = try(projects.Workspace.load())
+  if typeof(gWorkspace) == "error" then MessageBoxW(0, gWorkspace.message, "MiniLLMGui", 0x10) return 2 end if
+  gPalette = _palette(gWorkspace.theme)
   _createSkin()
   gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "")
+  gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", smokeOutput, smokeMode, smokeChatPath, 0)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
@@ -1416,7 +1809,7 @@ function main(args)
   hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Lokaler Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
   if hwnd == 0 then MessageBoxW(0, "Fenster konnte nicht erstellt werden (class=" + str(registered) + ", win32=" + str(GetLastError()) + ").", "MiniLLMGui", 0x10) return 1 end if
   dark = bytes(4, 0)
-  rawbytes.writeU32LE(dark, 0, 1)
+  if gWorkspace.theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
   DwmSetWindowAttribute(hwnd, 20, dark, 4)
   ShowWindow(hwnd, 5)
   UpdateWindow(hwnd)
@@ -1444,6 +1837,11 @@ function main(args)
       if not gHub.downloading then fs.writeAllText(smokeOutput, "download failed") DestroyWindow(hwnd) return 1 end if
     end if
     if smokeMode == "--smoke-layout" then
+      initialTheme = gWorkspace.theme
+      _command(ID_THEME)
+      themeChanged = gWorkspace.theme != initialTheme
+      _command(ID_THEME)
+      themeRestored = gWorkspace.theme == initialTheme
       _command(ID_DRAWER)
       firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
       _command(ID_TUNING_TAB)
@@ -1453,7 +1851,7 @@ function main(args)
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit)
       result = "drawer failed"
-      if firstPage and secondPage and thirdPage and closed then result = "drawer ok" end if
+      if firstPage and secondPage and thirdPage and closed and themeChanged and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
@@ -1477,7 +1875,7 @@ function main(args)
       if smokeMode == "--smoke-cancel" and gApp.busy then gApp.worker.Stop() end if
     end if
   else
-    if settings.modelPath != "" then _loadModel() else _toggleDrawer() end if
+    if settings.modelPath != "" then _loadModel() end if
   end if
   message = bytes(48, 0)
   while GetMessageW(message, 0, 0, 0) > 0

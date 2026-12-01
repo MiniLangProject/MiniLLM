@@ -10,7 +10,7 @@ Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
 
 | Verzeichnis | Inhalt |
 | --- | --- |
-| `std/` | MiniLang-Module `std.llm`, Chat/Agent, Settings und Downloads |
+| `std/` | MiniLang-Module für Modelle, Chat/Agent, Projekte, Settings und Downloads |
 | `native/` | C++-Bridge und C-ABI für `llama.cpp` |
 | `apps/` | Windows-GUI und Terminal-Chat in MiniLang |
 | `scripts/` | Build-, Start- und Testskripte für Windows und Linux |
@@ -30,10 +30,11 @@ GPU/CPU-Wahl, Kontext-/Token-/Temperaturwerten, optionalem Projektor,
 Bild-/Audioanhang, Chatverlauf, Speichern/Laden und Stop-Knopf. Die
 Generierung läuft in einem MiniLang-Worker und liefert Text und Tool-Ereignisse
 laufend ins Fenster. `Settings` können als JSON oder XML geladen werden.
-Die Oberfläche hat eine Aktions-Seitenleiste, einen festen Eingabebereich und
-eine aufklappbare Seitenfläche mit getrennten Ansichten für Modell, Tuning
-und Downloads. Dort stehen vorkonfigurierte GGUF-Modelle von Hugging Face
-bereit; Repository und GGUF-Dateiname können auch selbst eingetragen werden.
+Die Oberfläche nutzt die Fensterbreite für den Chat. Links stehen Projekte und
+gespeicherte Chats; unten rechts öffnet sich „Einstellungen“ mit Modell,
+Tuning, Tag-/Nachtmodus und Downloads. Dort stehen vorkonfigurierte
+GGUF-Modelle von Hugging Face bereit; Repository und GGUF-Dateiname können
+auch selbst eingetragen werden.
 Der Dateiname muss direkt im Repository liegen (kein Unterordner).
 Ein optionaler Projektor wird aus demselben Repository geladen. Der Download
 läuft per WinHTTP direkt in der MiniLang-Anwendung, zeigt den Fortschritt an
@@ -43,6 +44,15 @@ Unter Windows liegen die Dateien in `%APPDATA%\MiniLLM\Models\<Autor>--<Reposito
 Bereits installierte Modelle erscheinen in der Downloads-Ansicht und können
 für den Chat ausgewählt werden. Die GUI speichert die Modell- und Tuningwerte
 in `%APPDATA%\MiniLLM\settings.json` und lädt sie beim nächsten Start.
+Der Projekt- und Chatindex liegt in `%APPDATA%\MiniLLM\workspace.json`,
+Chatdateien in `Chats/` und das Projektgedächtnis in `Projects/<ID>/memory.md`.
+Ein Projekt verknüpft ein ausgewähltes Verzeichnis. Der Agent kann Dateien in
+diesem Verzeichnis auflisten und als Text lesen, das Projektgedächtnis lesen
+und schreiben sowie andere gespeicherte Chats desselben Projekts durchsuchen.
+Die MiniLang-Tools heißen `list_project_files`, `read_project_file`,
+`read_project_memory`, `write_project_memory` und `search_project_chats`.
+Dateizugriffe bleiben auf das ausgewählte Verzeichnis begrenzt; ein Dateiinhalt
+ist auf 64 KB und das Gedächtnis auf 16 KB begrenzt.
 Öffentliche, frei zugängliche Hugging-Face-Repositorys funktionieren direkt;
 geschützte Repositorys benötigen weiterhin eine Freigabe und werden ohne
 Anmeldung nicht heruntergeladen.
@@ -157,7 +167,8 @@ die unvollständige Chat-Nachricht. `Agent.beginStream(text)` bzw.
 `tool_result` und `done`. Der Handler wird erst beim nächsten `nextEvent()`
 nach `tool_call` ausgeführt; bis dahin kann `Agent.cancelStream()` abbrechen.
 `Chat.save(path)` schreibt einen abgeschlossenen Verlauf atomar als JSON;
-`Chat.load(settings, path)` stellt ihn wieder her. Entwickler registrieren
+`Chat.load(settings, path)` stellt ihn wieder her. `Chat.restore(path)` lädt
+einen Verlauf in ein bereits geladenes Modell. Entwickler registrieren
 Tools nach dem Laden erneut. `Chat.reset()` leert Verlauf und Zusammenfassung;
 `Chat.close()` gibt Session und Modell frei.
 Beim Laden müssen Modellpfad und Chat-Profil übereinstimmen; gespeicherte

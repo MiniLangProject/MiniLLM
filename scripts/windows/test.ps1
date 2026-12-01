@@ -31,6 +31,27 @@ try {
 } finally {
   Pop-Location
 }
+$restore = Join-Path $repo 'build/windows-x64/llm_restore_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_restore_smoke.ml') $restore -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke compilation failed.' }
+& $restore ([IO.Path]::GetFullPath($ModelPath)) (Join-Path $repo 'build/windows-x64/restore-smoke.json')
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke test failed.' }
+$projectTest = Join-Path $repo 'build/windows-x64/llm_projects_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_projects_smoke.ml') $projectTest -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang project smoke compilation failed.' }
+$fixture = Join-Path $repo 'build/windows-x64/project-fixture'
+[IO.Directory]::CreateDirectory($fixture) | Out-Null
+[IO.File]::WriteAllText((Join-Path $fixture 'notes.txt'), 'Project file')
+$projectAppData = Join-Path $repo ('build/windows-x64/project-appdata-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($projectAppData) | Out-Null
+$previousAppData = $env:APPDATA
+try {
+  $env:APPDATA = $projectAppData
+  & $projectTest $fixture
+  if ($LASTEXITCODE -ne 0) { throw 'MiniLang project smoke test failed.' }
+} finally {
+  $env:APPDATA = $previousAppData
+}
 $context = Join-Path $repo 'build/windows-x64/llm_context.exe'
 & $compiler (Join-Path $repo 'tests/llm_context.ml') $context -I $imports --target windows-x64
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang context test compilation failed.' }
