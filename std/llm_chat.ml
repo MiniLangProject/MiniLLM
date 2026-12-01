@@ -481,7 +481,11 @@ struct Chat
     return this.beginMediaStream(text, [])
   end function
 
-  function beginMediaStream(text, paths, displayContent = void, filePaths = [])
+  function beginMediaStream(text, paths)
+    return this.beginMediaStreamWithAttachments(text, paths, text, [])
+  end function
+
+  function beginMediaStreamWithAttachments(text, paths, displayContent, filePaths)
     if this.closed or this.streaming then return _bad("chat is closed or already streaming") end if
     if not _safeContent(text) then return _bad("invalid user message") end if
     if typeof(paths) == "string" then paths = [paths] end if
@@ -919,10 +923,14 @@ struct Agent
     return this.beginMediaStream(text, [])
   end function
 
-  function beginMediaStream(text, paths, displayContent = void, filePaths = [])
+  function beginMediaStream(text, paths)
+    return this.beginMediaStreamWithAttachments(text, paths, text, [])
+  end function
+
+  function beginMediaStreamWithAttachments(text, paths, displayContent, filePaths)
     if this.streamPhase != "idle" then return _bad("agent stream is active") end if
     this.streamStartCount = this.chat.messages.len()
-    started = try(this.chat.beginMediaStream(text, paths, displayContent, filePaths))
+    started = try(this.chat.beginMediaStreamWithAttachments(text, paths, displayContent, filePaths))
     if typeof(started) == "error" then return started end if
     this.streamUsed = 0
     this.streamRaw = ""

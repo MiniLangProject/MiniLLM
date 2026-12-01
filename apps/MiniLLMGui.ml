@@ -1727,7 +1727,7 @@ function _worker(request)
   if request.mediaPath != "" then paths = [request.mediaPath] end if
   filePaths = []
   if request.filePath != "" then filePaths = [request.filePath] end if
-  started = try(request.agent.beginMediaStream(request.text, paths, request.displayText, filePaths))
+  started = try(request.agent.beginMediaStreamWithAttachments(request.text, paths, request.displayText, filePaths))
   if typeof(started) == "error" then request.events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
   while true
     if threadStopRequested() then
