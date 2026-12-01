@@ -20,5 +20,6 @@
   "contextOverflow": "drop_oldest",
   "maxSummaryChars": 2000,
   "chatProfile": "auto",
-  "systemPrompt": "You are a helpful assistant."
+  "systemPrompt": "You are a helpful assistant.",
+  "reasoningMode": "auto"
 }

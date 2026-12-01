@@ -22,10 +22,12 @@ function _usage()
   print "       [--context N] [--batch N] [--threads N] [--gpu-layers N|--cpu]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
+  print "       [--reasoning auto|off|on] (off/on: Qwen3.5)"
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
   print "       [--projector FILE.gguf] [--chat-profile auto|qwen35|qwen25|chatml|llama3|qwen3asr]"
   print "       [--context-overflow drop_oldest|summarize|error]"
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
+  print "         /system TEXT, /reasoning auto|off|on"
 end function
 
 function _setOption(settings, option, value)
@@ -48,6 +50,7 @@ function _setOption(settings, option, value)
   if option == "--repeat-penalty" then settings.repeatPenalty = toNumber(value) return true end if
   if option == "--max-tool-calls" then settings.maxToolCalls = toNumber(value) return true end if
   if option == "--system" then settings.systemPrompt = value return true end if
+  if option == "--reasoning" then settings.reasoningMode = value return true end if
   return false
 end function
 
@@ -97,6 +100,20 @@ function main(args)
     if line is void then break end if
     if line == "/exit" or line == "/quit" then break end if
     if line == "/reset" then conversation.reset() print "History cleared." continue end if
+    if line == "/system" then settings.systemPrompt = "" print "System prompt cleared." continue end if
+    if strings.startsWith(line, "/system ") then
+      settings.systemPrompt = strings.substr(line, 8, len(line) - 8)
+      print "System prompt updated for the next answer."
+      continue
+    end if
+    if strings.startsWith(line, "/reasoning ") then
+      mode = strings.trim(strings.substr(line, 11, len(line) - 11))
+      if mode != "auto" and mode != "off" and mode != "on" then print "error: choose auto, off or on" continue end if
+      if conversation.profile != "qwen35" and mode != "auto" then print "error: this model does not support a reasoning switch" continue end if
+      settings.reasoningMode = mode
+      print "Reasoning: " + mode
+      continue
+    end if
     if strings.startsWith(line, "/save ") then
       saved = try(conversation.save(strings.trim(strings.substr(line, 6, len(line) - 6))))
       if typeof(saved) == "error" then print "error: " + saved.message else print "Chat saved." end if
@@ -118,7 +135,7 @@ function main(args)
     end if
     if line == "/stats" then
       stats = conversation.session.stats()
-      print "prompt=" + str(stats.promptTokens) + " output=" + str(stats.outputTokens) + " reused=" + str(stats.reusedTokens) + " elapsed_ms=" + str(stats.elapsedMs) + " first_token_ms=" + str(stats.firstTokenMs) + " finish=" + stats.finishReason
+      print "prompt=" + str(stats.promptTokens) + " output=" + str(stats.outputTokens) + " reused=" + str(stats.reusedTokens) + " elapsed_ms=" + str(stats.elapsedMs) + " first_token_ms=" + str(stats.firstTokenMs) + " tok_s=" + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " finish=" + stats.finishReason
       continue
     end if
     if strings.trim(line) == "" then continue end if
@@ -146,14 +163,16 @@ function main(args)
       if typeof(started) == "error" then print "error: " + started.message
       else
         print "assistant>"
+        lastStats = void
         while true
           event = try(agent.nextEvent())
           if typeof(event) == "error" then print "error: " + event.message break end if
-          if event.kind == "done" then print "" break end if
+          if event.kind == "done" then lastStats = event.response.stats print "" break end if
           if event.kind == "text" then _writeStdout(1, event.text, len(event.text)) end if
           if event.kind == "tool_call" then print "\n[tool call: " + event.call.name + "]" end if
           if event.kind == "tool_result" then print "[tool result: " + event.result + "]" end if
         end while
+        if lastStats is not void then print "Last answer: " + chat.formatTokenRate(chat.tokensPerSecond(lastStats)) + " tok/s" end if
       end if
     else
       started = false
@@ -180,6 +199,8 @@ function main(args)
         end while
         if awaitingAsrText and len(asrPrefix) > 0 then _writeStdout(1, asrPrefix, len(asrPrefix)) end if
         print ""
+        completed = try(conversation.streamResponse())
+        if typeof(completed) != "error" then print "Last answer: " + chat.formatTokenRate(chat.tokensPerSecond(completed.stats)) + " tok/s" end if
       end if
     end if
   end while

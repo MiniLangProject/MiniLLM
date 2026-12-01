@@ -441,7 +441,11 @@ function stringify(v)
     if v.boolValue then return "true" end if
     return "false"
   end if
-  if v.kind == "number" then return str(v.numberValue) end if
+  if v.kind == "number" then
+    output = str(v.numberValue)
+    if str.endsWith(output, ".") then output = output + "0" end if
+    return output
+  end if
   if v.kind == "string" then return quote(v.stringValue) end if
   if v.kind == "array" then
     output = "["

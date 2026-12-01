@@ -32,7 +32,11 @@ Generierung läuft in einem MiniLang-Worker und liefert Text und Tool-Ereignisse
 laufend ins Fenster. `Settings` können als JSON oder XML geladen werden.
 Die Oberfläche nutzt die Fensterbreite für den Chat. Links stehen Projekte und
 gespeicherte Chats; unten rechts öffnet sich „Einstellungen“ mit Modell,
-Tuning, Tag-/Nachtmodus und Downloads. Dort stehen vorkonfigurierte
+Tuning, Prompt, Tag-/Nachtmodus und Downloads. Im Reiter „Prompt“ lassen sich
+der System-Prompt und für Qwen3.5 das Reasoning (Auto, Aus, An) einstellen.
+„Prompt anwenden“ speichert beide Werte für die nächste Antwort. Rechts oben
+im Chat bleibt die Tokenrate der letzten Antwort sichtbar; sie wird je Chat
+gespeichert. In den Einstellungen stehen außerdem vorkonfigurierte
 GGUF-Modelle von Hugging Face bereit; Repository und GGUF-Dateiname können
 auch selbst eingetragen werden.
 Der Dateiname muss direkt im Repository liegen (kein Unterordner).
@@ -94,7 +98,10 @@ Das Startskript lädt das Qwen3.5-2B-Q4_K_M-Testmodell bei Bedarf und baut
 die Bridge und `MiniLLCli.exe`. `-ModelPath` und `-ProjectorPath` erlauben eigene
 GGUF-Dateien. Die CLI streamt Text standardmäßig. Im Chat: `/reset`, `/exit`,
 `/image DATEI | FRAGE`, `/audio DATEI | FRAGE`, `/save DATEI`, `/load DATEI`
-und `/stats`. `-DemoTools` aktiviert das MiniLang-Beispieltool `add_numbers`;
+und `/stats`. Mit `/system TEXT` ändert man den System-Prompt für die nächste
+Antwort, mit `/reasoning auto|off|on` den Qwen3.5-Modus. Nach jeder Antwort
+erscheint die zuletzt gemessene Tokenrate. `-DemoTools` aktiviert das
+MiniLang-Beispieltool `add_numbers`;
 der Agent streamt dann auch Tool-Aufrufe und Tool-Ergebnisse.
 
 Unter Linux x64 (CPU-Backend):
@@ -117,7 +124,7 @@ CLI-Optionen: `--settings`, `--model`, `--projector`, `--chat-profile`,
 `--context-overflow`, `--context`, `--batch`, `--threads`, `--gpu-layers`,
 `--cpu`, `--max-tokens`, `--timeout-ms`, `--stop` (mehrfach möglich),
 `--max-summary-chars`, `--temperature`, `--top-k`, `--top-p`, `--seed`,
-`--repeat-penalty`, `--max-tool-calls`, `--system`. CLI-Werte überschreiben
+`--repeat-penalty`, `--max-tool-calls`, `--system`, `--reasoning`. CLI-Werte überschreiben
 die Datei. Modellpfade aus einer Datei sind relativ zum aktuellen
 Arbeitsverzeichnis.
 
@@ -213,7 +220,16 @@ ein String-Array.
 | `contextOverflow` | `drop_oldest` | Älteste vollständige Turns entfernen; alternativ `summarize` oder `error` |
 | `maxSummaryChars` | `2000` | Maximale Länge der automatischen Zusammenfassung |
 | `chatProfile` | `auto` | `qwen35`, `qwen25`, `chatml`, `llama3`, `qwen3asr` explizit wählbar |
+| `systemPrompt` | `You are a helpful assistant.` | Anweisung für den nächsten Prompt; höchstens 16.000 Zeichen |
+| `reasoningMode` | `auto` | `off`/`on` bei Qwen3.5; andere Profile akzeptieren nur `auto` |
 | `projectorPath` | `""` | Passenden `mmproj` für Bild/Audio laden |
+
+Qwen3.5-2B kennt laut [Modellkarte](https://huggingface.co/Qwen/Qwen3.5-2B)
+einen Thinking-Schalter. Eigene Stufen wie „niedrig“, „mittel“ und „hoch“
+sind für dieses Modell nicht ausgewiesen und werden deshalb nicht angeboten.
+Die Tokenrate misst die Dekodierung nach dem ersten Token; sie zieht dessen
+Vorlaufzeit von der Gesamtzeit ab. Bei nur einem Ausgabetoken wird die gesamte
+Antwortzeit verwendet.
 
 Bei reinen Textturns wird ein gemeinsames Prompt-Präfix im nativen KV-Zustand
 wiederverwendet. Bild- und Audioverläufe werden zurzeit vollständig erneut
@@ -240,7 +256,8 @@ aus [bartowskis Repository](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGU
 
 Der Basistest prüft GPU-Platzierung, Agent-Streaming, Tool Calls,
 Speichern/Laden, Zusammenfassung, Stop-Sequenzen, Timeout, Messwerte,
-JSON/XML, KV-Wiederverwendung und Kontextkürzung. `-WithMedia` lädt zusätzlich den
+System-Prompt, Qwen3.5-Reasoning, JSON/XML, KV-Wiederverwendung und
+Kontextkürzung. `-WithMedia` lädt zusätzlich den
 [Qwen3.5-Bildprojektor](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/mmproj-Qwen_Qwen3.5-2B-bf16.gguf)
 und [Qwen3-ASR-0.6B mit Audioprojektor](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF).
 Die Modelle liegen nur im ignorierten `build/`-Verzeichnis. Das

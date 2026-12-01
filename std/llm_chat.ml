@@ -9,9 +9,25 @@ import std.string as str
 import std.string_builder as sb
 import std.ds.list as list
 import std.fs as fs
+import std.math as math
 
 const CHAT_ERROR = 1785
 const QWEN_NONTHINK_PREFIX = "<think>\n\n</think>\n\n"
+const QWEN_THINK_PREFIX = "<think>\n"
+
+function tokensPerSecond(stats)
+  if stats is void or stats.outputTokens <= 0 or stats.elapsedMs <= 0 then return 0.0 end if
+  decodeMs = stats.elapsedMs - stats.firstTokenMs
+  if stats.outputTokens > 1 and stats.firstTokenMs >= 0 and decodeMs > 0 then return (stats.outputTokens - 1) * 1000.0 / decodeMs end if
+  return stats.outputTokens * 1000.0 / stats.elapsedMs
+end function
+
+function formatTokenRate(rate)
+  if rate <= 0 then return "–" end if
+  tenths = math.roundInt(rate * 10.0)
+  whole = math.floorInt(tenths / 10)
+  return str(whole) + "." + str(tenths % 10)
+end function
 
 function _bad(message)
   return error(CHAT_ERROR, message)
@@ -234,13 +250,14 @@ function _toolSystem(tools, systemPrompt, profile)
   return prompt
 end function
 
-function _visible(raw, profile)
+function _visible(raw, profile, reasoningMode = "auto")
   if profile == "qwen3asr" then
     speech = str.indexOf(raw, "<asr_text>", 0)
     if speech >= 0 then raw = str.substr(raw, speech + 10, len(raw) - speech - 10) end if
   end if
   endThink = str.indexOf(raw, "</think>", 0)
   if endThink >= 0 then raw = str.substr(raw, endThink + 8, len(raw) - endThink - 8) end if
+  if endThink < 0 and profile == "qwen35" and (reasoningMode == "on" or str.startsWith(raw, QWEN_THINK_PREFIX)) then return "" end if
   callAt = str.indexOf(raw, "<tool_call>", 0)
   if callAt >= 0 then raw = str.substr(raw, 0, callAt) end if
   return str.trim(raw)
@@ -345,6 +362,7 @@ struct Chat
       else model.close() return _bad("unknown chat template; set chatProfile explicitly")
       end if
     end if
+    if profile != "qwen35" and settings.reasoningMode != "auto" then model.close() return _bad("reasoningMode off/on is only supported by the qwen35 profile") end if
     if len(settings.projectorPath) > 0 then
       attached = try(model.attachProjector(settings.projectorPath))
       if typeof(attached) == "error" then model.close() return attached end if
@@ -426,7 +444,7 @@ struct Chat
     this.messages.add(Message("assistant", this.assistantHistory(raw), []))
     this.pendingCalls = calls
     this.pendingIndex = 0
-    return Response(_visible(raw, this.profile), calls, raw, this.session.stats())
+    return Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
   end function
 
   function trimOldestTurn()
@@ -515,7 +533,7 @@ struct Chat
     this.messages.add(Message("assistant", this.assistantHistory(raw), []))
     this.pendingCalls = calls
     this.pendingIndex = 0
-    this.streamAnswer = Response(_visible(raw, this.profile), calls, raw, this.session.stats())
+    this.streamAnswer = Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
     return
   end function
 
@@ -563,7 +581,10 @@ struct Chat
   end function
 
   function assistantHistory(raw)
-    if this.profile == "qwen35" then return QWEN_NONTHINK_PREFIX + raw end if
+    if this.profile == "qwen35" then
+      if this.settings.reasoningMode == "on" then return QWEN_THINK_PREFIX + raw end if
+      return QWEN_NONTHINK_PREFIX + raw
+    end if
     return raw
   end function
 
@@ -616,7 +637,9 @@ struct Chat
       output.appendString("<|im_end|>\n")
     end if
     if this.profile == "llama3" then output.appendString("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    else if this.profile == "qwen35" then output.appendString("<|im_start|>assistant\n" + QWEN_NONTHINK_PREFIX)
+    else if this.profile == "qwen35" then
+      if this.settings.reasoningMode == "on" then output.appendString("<|im_start|>assistant\n" + QWEN_THINK_PREFIX)
+      else output.appendString("<|im_start|>assistant\n" + QWEN_NONTHINK_PREFIX) end if
     else output.appendString("<|im_start|>assistant\n") end if
     return output.toString()
   end function
@@ -865,6 +888,11 @@ struct Agent
         if typeof(piece) == "error" then return this.streamError(piece) end if
         if piece is not void then
           this.streamRaw = this.streamRaw + piece
+          if this.chat.profile == "qwen35" and this.chat.settings.reasoningMode == "on" then
+            thoughtEnd = str.indexOf(this.streamRaw, "</think>", 0)
+            if thoughtEnd < 0 then continue end if
+            if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
+          end if
           marker = str.indexOf(this.streamRaw, "<tool_call>", 0)
           safeEnd = len(this.streamRaw) - 10
           if marker >= 0 then safeEnd = marker end if
@@ -878,6 +906,11 @@ struct Agent
         response = try(this.chat.streamResponse())
         if typeof(response) == "error" then return this.streamError(response) end if
         this.streamResponseValue = response
+        if this.chat.profile == "qwen35" and this.chat.settings.reasoningMode == "on" then
+          thoughtEnd = str.indexOf(this.streamRaw, "</think>", 0)
+          if thoughtEnd < 0 then this.streamEmitted = len(this.streamRaw)
+          else if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
+        end if
         marker = str.indexOf(this.streamRaw, "<tool_call>", 0)
         safeEnd = len(this.streamRaw)
         if marker >= 0 then safeEnd = marker end if

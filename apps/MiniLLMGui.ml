@@ -127,6 +127,8 @@ const ID_NEW_PROJECT = 125
 const ID_PROJECT_MEMORY = 126
 const ID_SAVE_MEMORY = 127
 const ID_THEME = 128
+const ID_PROMPT_TAB = 129
+const ID_APPLY_PROMPT = 130
 const LBS_NOTIFY = 1
 const LBS_OWNERDRAWFIXED = 0x10
 const LBS_HASSTRINGS = 0x40
@@ -233,6 +235,13 @@ struct NavControls
   saveMemoryButton
   themeButton
   chatIds
+end struct
+
+struct PromptControls
+  tab
+  systemEdit
+  reasoningCombo
+  applyButton
 end struct
 
 struct HubDownloadRequest
@@ -473,7 +482,7 @@ function _paint()
     project = gWorkspace.findProject(gWorkspace.activeProjectId)
     if project is not void then chatTitle = project.name end if
   end if
-  _drawText(hdc, chatTitle, 278, 22, mainRight - 24, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+  _drawText(hdc, chatTitle, 278, 22, mainRight - 262, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
   if gApp.transcript == "" then
     centerX = 247 + ((mainRight - 247) >> 1)
     centerY = 130 + ((height - 330) >> 1)
@@ -495,11 +504,13 @@ function _paint()
     _drawText(hdc, drawerTitle, width - 326, 26, width - 60, 62, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
     drawerHint = "Änderungen gelten beim Laden des Modells."
     if gLayout.drawerPage == 4 then drawerHint = "Notizen für alle Chats dieses Projekts." end if
+    if gLayout.drawerPage == 5 then drawerHint = "Prompt und Reasoning für neue Antworten." end if
     _drawText(hdc, drawerHint, width - 326, 65, width - 25, 88, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
     detail = "GGUF-Dateien werden direkt im Prozess geladen."
     if gLayout.drawerPage == 2 then detail = "Feinabstimmung für Leistung und Ausgabe." end if
     if gLayout.drawerPage == 3 then detail = "Ordner: %APPDATA%\\MiniLLM\\Models" end if
     if gLayout.drawerPage == 4 then detail = "Maximal 16 KB; gespeichert in AppData." end if
+    if gLayout.drawerPage == 5 then detail = "Qwen3.5: Denken Aus oder An; andere: Auto." end if
     _drawText(hdc, detail, width - 326, 540, width - 24, 565, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
   end if
   BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
@@ -523,14 +534,14 @@ function _drawButton(pointer)
   bottom = rawbytes.readU32LE(item, 52)
   backgroundBrush = gSkin.sidebarBrush
   if id == ID_IMAGE or id == ID_AUDIO or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
-  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
+  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_PROMPT_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
   if id == ID_DRAWER then backgroundBrush = gSkin.canvasBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
   brush = gSkin.buttonBrush
   textColor = gPalette.text
-  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if id == ID_DRAWER and gLayout.drawerOpen then brush = gSkin.panelBrush end if
-  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) or (id == ID_PROMPT_TAB and gLayout.drawerPage == 5) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if (state & 1) != 0 then brush = gSkin.borderBrush end if
   if (state & 4) != 0 then textColor = gPalette.muted end if
   SelectObject(hdc, brush)
@@ -599,13 +610,13 @@ function _measureCombo(pointer)
 end function
 
 function _controlColor(hdc, child, message)
-  global gApp, gSkin, gLayout, gPalette, gNav
+  global gApp, gSkin, gLayout, gPalette, gNav, gSpeedLabel
   brush = gSkin.sidebarBrush
   background = gPalette.sidebar
   textColor = gPalette.muted
   if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
   if child == gApp.inputEdit then brush = gSkin.inputBrush background = gPalette.input textColor = gPalette.text end if
-  if child == gApp.statusLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
+  if child == gApp.statusLabel or child == gSpeedLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
   if len(gLayout.drawerItems) > 0 then
     for i = 0 to len(gLayout.drawerItems) - 1
       if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = gPalette.panel textColor = gPalette.text break end if
@@ -689,6 +700,15 @@ function _themeLabel()
   return "Nachtmodus einschalten"
 end function
 
+function _updateSpeedLabel()
+  global gSpeedLabel, gWorkspace
+  if gSpeedLabel == 0 then return end if
+  label = "Letzte Antwort: – Tok/s"
+  record = gWorkspace.findChat(gWorkspace.activeChatId)
+  if record is not void and record.lastTokensPerSecond > 0 then label = "Letzte Antwort: " + chat.formatTokenRate(record.lastTokensPerSecond) + " Tok/s" end if
+  SetWindowTextW(gSpeedLabel, label)
+end function
+
 function _refreshSidebar()
   global gWorkspace, gNav
   if gNav.projectList == 0 then return end if
@@ -741,6 +761,7 @@ function _newChat()
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
   _refreshSidebar()
+  _updateSpeedLabel()
   InvalidateRect(gApp.hwnd, 0, false)
   return true
 end function
@@ -779,6 +800,7 @@ function _selectChat()
   if typeof(persisted) == "error" then return persisted end if
   _showHistory()
   _refreshSidebar()
+  _updateSpeedLabel()
   return true
 end function
 
@@ -803,7 +825,7 @@ function _tuningField(label, value, x, y)
 end function
 
 function _showSettings()
-  global gApp
+  global gApp, gPrompt
   settings = gApp.settings
   SetWindowTextW(gApp.modelEdit, settings.modelPath)
   SetWindowTextW(gApp.projectorEdit, settings.projectorPath)
@@ -824,10 +846,15 @@ function _showSettings()
   SetWindowTextW(gApp.tuning.contextOverflow, settings.contextOverflow)
   SetWindowTextW(gApp.tuning.maxToolCalls, str(settings.maxToolCalls))
   SetWindowTextW(gApp.tuning.maxSummaryChars, str(settings.maxSummaryChars))
+  SetWindowTextW(gPrompt.systemEdit, settings.systemPrompt)
+  reasoningIndex = 0
+  if settings.reasoningMode == "off" then reasoningIndex = 1 end if
+  if settings.reasoningMode == "on" then reasoningIndex = 2 end if
+  SendMessageW(gPrompt.reasoningCombo, CB_SETCURSEL, reasoningIndex, 0)
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub, gNav
+  global gApp, gLayout, gHub, gNav, gPrompt, gSpeedLabel
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
@@ -844,13 +871,15 @@ function _buildControls(hwnd)
   gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
   gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
   gApp.statusLabel = _control("STATIC", "Kein Modell geladen", 0, 278, 64, 800, 22, 0)
+  gSpeedLabel = _control("STATIC", "Letzte Antwort: – Tok/s", 0x2, 960, 29, 240, 24, 0)
   SendMessageW(gApp.transcriptEdit, EM_SETMARGINS, 3, 24 | (24 << 16))
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
-  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 94, 38, ID_MODEL_TAB)
-  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 124, 96, 94, 38, ID_TUNING_TAB)
-  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 226, 96, 98, 38, ID_HUB_TAB)
+  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 68, 38, ID_MODEL_TAB)
+  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 94, 96, 68, 38, ID_TUNING_TAB)
+  gPrompt.tab = _control("BUTTON", "Prompt", WS_TABSTOP | BS_OWNERDRAW, 166, 96, 68, 38, ID_PROMPT_TAB)
+  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 238, 96, 86, 38, ID_HUB_TAB)
   gApp.settingsButton = _control("BUTTON", "JSON / XML laden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 34, ID_SETTINGS)
   gApp.modelLoad = _control("BUTTON", "Modell laden", WS_TABSTOP | BS_OWNERDRAW, 22, 628, 302, 40, ID_LOAD_MODEL)
   gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 679, 302, 36, ID_THEME)
@@ -898,6 +927,15 @@ function _buildControls(hwnd)
   _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 151, 302, 20, 0)
   gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 177, 302, 330, 0)
   gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
+  gLayout.buildingPage = 5
+  _control("STATIC", "SYSTEM-PROMPT", 0, 22, 151, 302, 20, 0)
+  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 177, 302, 273, 0)
+  _control("STATIC", "REASONING (MODELLABHÄNGIG)", 0, 22, 466, 302, 20, 0)
+  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 489, 302, 128, 0)
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Auto (Modellvorgabe)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
+  gPrompt.applyButton = _control("BUTTON", "Prompt anwenden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_APPLY_PROMPT)
   gLayout.buildingPage = 0
   gLayout.buildingDrawer = false
   for i = 0 to len(gLayout.drawerItems) - 1
@@ -910,13 +948,14 @@ function _buildControls(hwnd)
   _populateHubCatalog()
   _refreshInstalled()
   _refreshSidebar()
+  _updateSpeedLabel()
   SetWindowTextW(gNav.themeButton, _themeLabel())
   SetTimer(hwnd, 1, 40, 0)
   _layout()
 end function
 
 function _layout()
-  global gApp, gLayout, gNav
+  global gApp, gLayout, gNav, gSpeedLabel
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
@@ -944,6 +983,7 @@ function _layout()
   MoveWindow(gApp.openButton, 16, height - 210, 103, 32, true)
   MoveWindow(gApp.saveButton, 126, height - 210, 103, 32, true)
   MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
+  MoveWindow(gSpeedLabel, mainRight - 250, 28, 230, 25, true)
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     MoveWindow(item.hwnd, gLayout.drawerX + item.x, item.y, item.width, item.height, true)
@@ -956,14 +996,14 @@ function _showDrawerItems()
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
-    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton))
+    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton)) and (gLayout.drawerPage != 5 or not footer)
     if gLayout.drawerOpen and (item.page == gLayout.drawerPage or showCommon) then ShowWindow(item.hwnd, 5)
     else ShowWindow(gLayout.drawerItems[i].hwnd, 0) end if
   end for
 end function
 
 function _toggleDrawer()
-  global gLayout, gApp, gHub, gNav
+  global gLayout, gApp, gHub, gNav, gPrompt
   gLayout.drawerOpen = not gLayout.drawerOpen
   _showDrawerItems()
   _layout()
@@ -971,17 +1011,19 @@ function _toggleDrawer()
     if gLayout.drawerPage == 1 then SetFocus(gApp.modelEdit)
     else if gLayout.drawerPage == 2 then SetFocus(gApp.tuning.gpuLayers)
     else if gLayout.drawerPage == 4 then SetFocus(gNav.memoryEdit)
+    else if gLayout.drawerPage == 5 then SetFocus(gPrompt.systemEdit)
     else SetFocus(gHub.installedCombo) end if
   else SetFocus(gApp.inputEdit) end if
 end function
 
 function _selectDrawerPage(page)
-  global gLayout, gApp, gHub, gNav, gWorkspace
+  global gLayout, gApp, gHub, gNav, gWorkspace, gPrompt
   gLayout.drawerPage = page
   _showDrawerItems()
   InvalidateRect(gApp.hwnd, 0, false)
   if page == 1 then SetFocus(gApp.modelEdit)
   else if page == 2 then SetFocus(gApp.tuning.gpuLayers)
+  else if page == 5 then SetFocus(gPrompt.systemEdit)
   else if page == 4 then
     memory = try(gWorkspace.readMemory(gWorkspace.activeProjectId))
     if typeof(memory) == "error" then _error(memory.message) return end if
@@ -1238,7 +1280,7 @@ function _installProjectTools(conversation)
 end function
 
 function _settingsFromControls()
-  global gApp
+  global gApp, gPrompt
   settings = gApp.settings
   settings.modelPath = strings.trim(_readText(gApp.modelEdit))
   settings.projectorPath = strings.trim(_readText(gApp.projectorEdit))
@@ -1258,6 +1300,11 @@ function _settingsFromControls()
   settings.contextOverflow = strings.trim(_readText(gApp.tuning.contextOverflow))
   settings.maxToolCalls = toNumber(strings.trim(_readText(gApp.tuning.maxToolCalls)))
   settings.maxSummaryChars = toNumber(strings.trim(_readText(gApp.tuning.maxSummaryChars)))
+  settings.systemPrompt = _readText(gPrompt.systemEdit)
+  reasoningIndex = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
+  settings.reasoningMode = "auto"
+  if reasoningIndex == 1 then settings.reasoningMode = "off" end if
+  if reasoningIndex == 2 then settings.reasoningMode = "on" end if
   settings.requireGpu = SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
   if settings.requireGpu then
     if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
@@ -1265,11 +1312,42 @@ function _settingsFromControls()
   return try(settings.validate())
 end function
 
+function _applyPromptControls()
+  global gApp, gPrompt
+  prompt = _readText(gPrompt.systemEdit)
+  if len(prompt) > 16000 then return error(1784, "System-Prompt darf höchstens 16000 Zeichen enthalten.") end if
+  selected = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
+  mode = "auto"
+  if selected == 1 then mode = "off" end if
+  if selected == 2 then mode = "on" end if
+  if gApp.conversation is not void and gApp.conversation.profile != "qwen35" and mode != "auto" then return error(1785, "Dieses Modell unterstützt die Reasoning-Wahl nicht.") end if
+  gApp.settings.systemPrompt = prompt
+  gApp.settings.reasoningMode = mode
+  if strings.trim(_readText(gApp.modelEdit)) != "" then
+    saved = try(_persistAppSettings())
+    if typeof(saved) == "error" then return saved end if
+  end if
+  if gApp.conversation is not void then
+    gApp.conversation.settings.systemPrompt = prompt
+    gApp.conversation.settings.reasoningMode = mode
+  end if
+  return true
+end function
+
 function _saveAppSettings()
   global gApp
   if gApp.smokeOutput != "" and gApp.smokeMode != "--smoke-appdata" then return true end if
   if strings.trim(_readText(gApp.modelEdit)) == "" then return true end if
   valid = try(_settingsFromControls())
+  if typeof(valid) == "error" then return valid end if
+  return _persistAppSettings()
+end function
+
+function _persistAppSettings()
+  global gApp
+  if gApp.smokeOutput != "" and gApp.smokeMode != "--smoke-appdata" then return true end if
+  if gApp.settings.modelPath == "" then return true end if
+  valid = try(gApp.settings.validate())
   if typeof(valid) == "error" then return valid end if
   directory = try(hub.ensureDirectories())
   if typeof(directory) == "error" then return directory end if
@@ -1286,7 +1364,7 @@ function _saveAppSettings()
 end function
 
 function _setBusy(busy)
-  global gApp, gNav, gWorkspace
+  global gApp, gNav, gWorkspace, gPrompt
   gApp.busy = busy
   EnableWindow(gApp.sendButton, not busy)
   EnableWindow(gApp.modelLoad, not busy)
@@ -1311,6 +1389,10 @@ function _setBusy(busy)
   EnableWindow(gNav.memoryButton, not busy and gWorkspace.activeProjectId != "")
   EnableWindow(gNav.memoryEdit, not busy)
   EnableWindow(gNav.saveMemoryButton, not busy)
+  EnableWindow(gPrompt.systemEdit, not busy)
+  EnableWindow(gPrompt.applyButton, not busy)
+  if gApp.conversation is void then EnableWindow(gPrompt.reasoningCombo, not busy)
+  else EnableWindow(gPrompt.reasoningCombo, not busy and gApp.conversation.profile == "qwen35") end if
   EnableWindow(gApp.tuning.gpuLayers, not busy)
   EnableWindow(gApp.tuning.batch, not busy)
   EnableWindow(gApp.tuning.threads, not busy)
@@ -1329,7 +1411,7 @@ function _setBusy(busy)
 end function
 
 function _loadModel()
-  global gApp, gLayout, gHub, gWorkspace
+  global gApp, gLayout, gHub, gWorkspace, gPrompt
   if gApp.busy then return end if
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
   savedPrevious = try(_autosaveChat())
@@ -1352,10 +1434,12 @@ function _loadModel()
   end if
   gApp.conversation = opened
   gApp.agent = chat.Agent.create(opened)
+  EnableWindow(gPrompt.reasoningCombo, opened.profile == "qwen35")
   gApp.mediaPath = ""
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
+  _updateSpeedLabel()
   if gWorkspace.activeChatId != "" then
     location = gWorkspace.chatPath(gWorkspace.activeChatId)
     if typeof(location) == "string" and fs.isFile(location) then
@@ -1364,6 +1448,7 @@ function _loadModel()
         gWorkspace.activeChatId = ""
         persisted = try(gWorkspace.save())
         _refreshSidebar()
+        _updateSpeedLabel()
         _status("Chat konnte mit diesem Modell nicht geöffnet werden: " + restored.message)
       else _showHistory() end if
     end if
@@ -1497,7 +1582,7 @@ function _poll()
 end function
 
 function _handleEvent(event)
-  global gApp
+  global gApp, gWorkspace
   if event.kind == "text" then _append(event.text) return end if
   if event.kind == "tool_call" then _append("\r\n[Tool: " + event.call.name + "]\r\n") return end if
   if event.kind == "tool_result" then _append("[Ergebnis: " + event.result + "]\r\n") return end if
@@ -1510,7 +1595,15 @@ function _handleEvent(event)
     end if
     _append("\r\n\r\n")
     stats = event.response.stats
-    _status("Fertig: " + str(stats.outputTokens) + " Tokens, " + str(stats.elapsedMs) + " ms, " + stats.finishReason)
+    rate = chat.tokensPerSecond(stats)
+    record = gWorkspace.findChat(gWorkspace.activeChatId)
+    if record is not void then
+      record.lastTokensPerSecond = rate
+      saved = try(gWorkspace.save())
+      if typeof(saved) == "error" then _status("Tokenrate konnte nicht gespeichert werden: " + saved.message) end if
+    end if
+    _updateSpeedLabel()
+    _status("Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(rate) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + stats.finishReason)
   end if
 end function
 
@@ -1556,6 +1649,7 @@ function _openChat(path)
   if typeof(copied) == "error" then return copied end if
   _showHistory()
   _refreshSidebar()
+  _updateSpeedLabel()
   _status("Chat geladen: " + path)
   return true
 end function
@@ -1611,7 +1705,14 @@ function _command(id)
   if id == ID_DRAWER or id == ID_DRAWER_CLOSE then _toggleDrawer() return end if
   if id == ID_MODEL_TAB then _selectDrawerPage(1) return end if
   if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
+  if id == ID_PROMPT_TAB then _selectDrawerPage(5) return end if
   if id == ID_HUB_TAB then _selectDrawerPage(3) return end if
+  if id == ID_APPLY_PROMPT then
+    applied = try(_applyPromptControls())
+    if typeof(applied) == "error" then _error(applied.message)
+    else _status("System-Prompt und Reasoning gelten ab der nächsten Antwort.") end if
+    return
+  end if
   if id == ID_HUB_INSTALLED then return end if
   if id == ID_HUB_CATALOG then _applyHubPreset(SendMessageW(gHub.catalogCombo, CB_GETCURSEL, 0, 0)) return end if
   if id == ID_HUB_SELECT then _selectInstalled() return end if
@@ -1729,7 +1830,7 @@ function _wndproc(hwnd, message, wParam, lParam)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette
+  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gSpeedLabel
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -1796,6 +1897,8 @@ function main(args)
   gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "")
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
+  gPrompt = PromptControls(0, 0, 0, 0)
+  gSpeedLabel = 0
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", smokeOutput, smokeMode, smokeChatPath, 0)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
@@ -1846,12 +1949,18 @@ function main(args)
       firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
       _command(ID_TUNING_TAB)
       secondPage = not IsWindowVisible(gApp.modelEdit) and IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_PROMPT_TAB)
+      promptPage = IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gPrompt.reasoningCombo) and not IsWindowVisible(gApp.modelEdit)
+      SetWindowTextW(gPrompt.systemEdit, "Smoke system prompt")
+      SendMessageW(gPrompt.reasoningCombo, CB_SETCURSEL, 2, 0)
+      _command(ID_APPLY_PROMPT)
+      promptApplied = gApp.settings.systemPrompt == "Smoke system prompt" and gApp.settings.reasoningMode == "on"
       _command(ID_HUB_TAB)
       thirdPage = IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit)
       result = "drawer failed"
-      if firstPage and secondPage and thirdPage and closed and themeChanged and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if firstPage and secondPage and promptPage and promptApplied and thirdPage and closed and themeChanged and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if

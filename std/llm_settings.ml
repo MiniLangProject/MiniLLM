@@ -35,9 +35,10 @@ struct Settings
   maxSummaryChars
   chatProfile
   systemPrompt
+  reasoningMode
 
   static function defaults(modelPath = "")
-    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.")
+    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto")
   end function
 
   function toJson()
@@ -47,8 +48,8 @@ struct Settings
         stops = stops + [json.string(this.stopSequences[i])]
       end for
     end if
-    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt"]
-    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt)]
+    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode"]
+    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode)]
     return json.stringify(json.object(keys, values))
   end function
 
@@ -80,7 +81,8 @@ struct Settings
     if this.contextOverflow != "drop_oldest" and this.contextOverflow != "error" and this.contextOverflow != "summarize" then return _bad("contextOverflow must be drop_oldest, summarize or error") end if
     if typeof(this.maxSummaryChars) != "int" or this.maxSummaryChars < 128 or this.maxSummaryChars > 16000 then return _bad("maxSummaryChars must be 128..16000") end if
     if this.chatProfile != "auto" and this.chatProfile != "qwen35" and this.chatProfile != "qwen25" and this.chatProfile != "chatml" and this.chatProfile != "llama3" and this.chatProfile != "qwen3asr" then return _bad("chatProfile must be auto, qwen35, qwen25, chatml, llama3 or qwen3asr") end if
-    if typeof(this.systemPrompt) != "string" then return _bad("systemPrompt must be string") end if
+    if typeof(this.systemPrompt) != "string" or len(this.systemPrompt) > 16000 then return _bad("systemPrompt must be a string of at most 16000 characters") end if
+    if this.reasoningMode != "auto" and this.reasoningMode != "off" and this.reasoningMode != "on" then return _bad("reasoningMode must be auto, off or on") end if
     return true
   end function
 
@@ -217,6 +219,7 @@ function _apply(settings, key, value)
   if key == "maxSummaryChars" then settings.maxSummaryChars = _numberValue(value) return true end if
   if key == "chatProfile" then settings.chatProfile = value return true end if
   if key == "systemPrompt" then settings.systemPrompt = value return true end if
+  if key == "reasoningMode" then settings.reasoningMode = value return true end if
   return _bad("unknown setting: " + key)
 end function
 

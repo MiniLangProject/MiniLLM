@@ -22,4 +22,5 @@
   <maxSummaryChars>2000</maxSummaryChars>
   <chatProfile>auto</chatProfile>
   <systemPrompt>You are a helpful assistant.</systemPrompt>
+  <reasoningMode>auto</reasoningMode>
 </llm>

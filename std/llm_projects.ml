@@ -27,6 +27,7 @@ struct ChatRecord
   id
   title
   projectId
+  lastTokensPerSecond
 end struct
 
 struct Workspace
@@ -70,7 +71,10 @@ struct Workspace
         id = json.asString(json.get(item, "id"), "")
         title = json.asString(json.get(item, "title"), "")
         projectId = json.asString(json.get(item, "projectId"), "")
-        if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then workspace.chats = workspace.chats + [ChatRecord(id, title, projectId)] end if
+        speed = json.get(item, "lastTokensPerSecond")
+        rate = 0.0
+        if speed is not void and speed.kind == "number" and speed.numberValue >= 0 and speed.numberValue < 10000 then rate = speed.numberValue end if
+        if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate)] end if
       end for
     end if
     activeProject = json.asString(json.get(document, "activeProjectId"), "")
@@ -92,7 +96,7 @@ struct Workspace
     if len(this.chats) > 0 then
       for i = 0 to len(this.chats) - 1
         item = this.chats[i]
-        chatValues = chatValues + [json.object(["id", "title", "projectId"], [json.string(item.id), json.string(item.title), json.string(item.projectId)])]
+        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond)])]
       end for
     end if
     document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues)])
@@ -151,7 +155,7 @@ struct Workspace
   function newChat(title)
     id = try(uuid.v4())
     if typeof(id) == "error" then return id end if
-    chat = ChatRecord(id, title, this.activeProjectId)
+    chat = ChatRecord(id, title, this.activeProjectId, 0.0)
     this.chats = this.chats + [chat]
     this.activeChatId = id
     saved = try(this.save())

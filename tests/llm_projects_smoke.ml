@@ -25,6 +25,9 @@ function main(args)
   if typeof(escaped) != "error" then return 1 end if
   chat = try(workspace.newChat("Erster Chat"))
   if typeof(chat) == "error" then return 1 end if
+  chat.lastTokensPerSecond = 37.5
+  updated = try(workspace.save())
+  if typeof(updated) == "error" then return 1 end if
   location = try(workspace.chatPath(chat.id))
   if typeof(location) == "error" then return 1 end if
   fs.writeAllText(location, "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Projekt Alpha\",\"mediaPaths\":[]}]}")
@@ -32,6 +35,7 @@ function main(args)
   if typeof(found) == "error" or not strings.contains(found, "Projekt Alpha") then return 1 end if
   loaded = try(projects.Workspace.load())
   if typeof(loaded) == "error" or len(loaded.projects) != 1 or len(loaded.chats) != 1 then return 1 end if
+  if loaded.chats[0].lastTokensPerSecond != 37.5 then return 1 end if
   if loaded.theme != "dark" or loaded.activeProjectId != project.id or loaded.activeChatId != chat.id then return 1 end if
   print("projects ok")
   return 0

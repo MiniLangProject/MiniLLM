@@ -36,6 +36,11 @@ $restore = Join-Path $repo 'build/windows-x64/llm_restore_smoke.exe'
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke compilation failed.' }
 & $restore ([IO.Path]::GetFullPath($ModelPath)) (Join-Path $repo 'build/windows-x64/restore-smoke.json')
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke test failed.' }
+$reasoning = Join-Path $repo 'build/windows-x64/llm_reasoning_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_reasoning_smoke.ml') $reasoning -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang reasoning smoke compilation failed.' }
+& $reasoning ([IO.Path]::GetFullPath($ModelPath))
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang reasoning smoke test failed.' }
 $projectTest = Join-Path $repo 'build/windows-x64/llm_projects_smoke.exe'
 & $compiler (Join-Path $repo 'tests/llm_projects_smoke.ml') $projectTest -I $imports --target windows-x64
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang project smoke compilation failed.' }
