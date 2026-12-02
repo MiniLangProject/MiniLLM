@@ -9,6 +9,7 @@ import std.fs as fs
 import std.io.file as files
 import std.path as paths
 import std.string as strings
+import std.llm_access as access
 
 extern function _projectOpen(path as wstr, access as u32, sharing as u32, security as ptr, creation as u32, flags as u32, template as ptr) from "kernel32.dll" symbol "CreateFileW" returns ptr
 extern function _projectFinalPath(handle as ptr, output as bytes, capacity as u32, flags as u32) from "kernel32.dll" symbol "GetFinalPathNameByHandleW" returns u32
@@ -28,6 +29,7 @@ struct ChatRecord
   title
   projectId
   lastTokensPerSecond
+  policy
 end struct
 
 struct Workspace
@@ -37,13 +39,14 @@ struct Workspace
   activeProjectId
   activeChatId
   theme
+  defaultPolicy
 
   static function load()
     root = try(hub.appDirectory())
     if typeof(root) == "error" then return root end if
     prepared = try(_prepare(root))
     if typeof(prepared) == "error" then return prepared end if
-    workspace = Workspace(root, [], [], "", "", "dark")
+    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults())
     location = paths.join(root, "workspace.json")
     if not fs.isFile(location) then return workspace end if
     source = try(files.readAllText(location, 1000000))
@@ -54,6 +57,9 @@ struct Workspace
     if version is void or version.kind != "number" or version.numberValue != 1 then return _bad("Unbekannte Projektindex-Version.") end if
     theme = json.asString(json.get(document, "theme"), "dark")
     if theme == "light" then workspace.theme = "light" end if
+    defaultPolicy = try(access.Policy.fromJsonValue(json.get(document, "defaultPolicy")))
+    if typeof(defaultPolicy) == "error" then return defaultPolicy end if
+    workspace.defaultPolicy = defaultPolicy
     entries = json.get(document, "projects")
     if entries is not void and entries.kind == "array" and len(entries.arrayItems) > 0 then
       for i = 0 to len(entries.arrayItems) - 1
@@ -74,7 +80,11 @@ struct Workspace
         speed = json.get(item, "lastTokensPerSecond")
         rate = 0.0
         if speed is not void and speed.kind == "number" and speed.numberValue >= 0 and speed.numberValue < 10000 then rate = speed.numberValue end if
-        if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate)] end if
+        if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then
+          policy = try(access.Policy.fromJsonValue(json.get(item, "policy")))
+          if typeof(policy) == "error" then return policy end if
+          workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate, policy)]
+        end if
       end for
     end if
     activeProject = json.asString(json.get(document, "activeProjectId"), "")
@@ -96,10 +106,10 @@ struct Workspace
     if len(this.chats) > 0 then
       for i = 0 to len(this.chats) - 1
         item = this.chats[i]
-        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond)])]
+        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "policy"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), item.policy.toJsonValue()])]
       end for
     end if
-    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues)])
+    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue()])
     content = try(json.stringify(document))
     if typeof(content) == "error" then return content end if
     temporary = paths.join(this.root, "workspace.json.tmp")
@@ -125,6 +135,12 @@ struct Workspace
       end for
     end if
     return
+  end function
+
+  function activePolicy()
+    chat = this.findChat(this.activeChatId)
+    if chat is void then return this.defaultPolicy end if
+    return chat.policy
   end function
 
   function addProject(folder)
@@ -155,7 +171,7 @@ struct Workspace
   function newChat(title)
     id = try(uuid.v4())
     if typeof(id) == "error" then return id end if
-    chat = ChatRecord(id, title, this.activeProjectId, 0.0)
+    chat = ChatRecord(id, title, this.activeProjectId, 0.0, this.defaultPolicy.copy())
     this.chats = this.chats + [chat]
     this.activeChatId = id
     saved = try(this.save())
@@ -294,6 +310,13 @@ struct Workspace
     if typeof(location) == "error" then return location end if
     if not fs.isFile(location) then return _bad("Projektdatei nicht gefunden.") end if
     return files.readAllText(location, 65536)
+  end function
+
+  function writeProjectFile(projectId, relative, content)
+    project = this.findProject(projectId)
+    if project is void then return _bad("Kein Projekt gewählt.") end if
+    policy = access.Policy([], [access.FolderGrant(project.folder, true, true)], [])
+    return policy.writeFolderFile(0, relative, content)
   end function
 end struct
 

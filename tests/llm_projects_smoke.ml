@@ -23,8 +23,15 @@ function main(args)
   if typeof(file) == "error" or file != "Project file" then return 1 end if
   escaped = try(workspace.readProjectFile(project.id, "../outside.txt"))
   if typeof(escaped) != "error" then return 1 end if
+  writtenFile = try(workspace.writeProjectFile(project.id, "created.txt", "Hello project"))
+  if typeof(writtenFile) == "error" or workspace.readProjectFile(project.id, "created.txt") != "Hello project" then return 1 end if
+  defaultRight = try(workspace.defaultPolicy.setTool("write_project_file", true))
+  if typeof(defaultRight) == "error" then return 1 end if
   chat = try(workspace.newChat("Erster Chat"))
   if typeof(chat) == "error" then return 1 end if
+  if not chat.policy.allows("write_project_file") then return 1 end if
+  chat.policy.setTool("write_project_file", false)
+  if not workspace.defaultPolicy.allows("write_project_file") then return 1 end if
   chat.lastTokensPerSecond = 37.5
   updated = try(workspace.save())
   if typeof(updated) == "error" then return 1 end if
@@ -36,6 +43,7 @@ function main(args)
   loaded = try(projects.Workspace.load())
   if typeof(loaded) == "error" or len(loaded.projects) != 1 or len(loaded.chats) != 1 then return 1 end if
   if loaded.chats[0].lastTokensPerSecond != 37.5 then return 1 end if
+  if loaded.chats[0].policy.allows("write_project_file") or not loaded.defaultPolicy.allows("write_project_file") then return 1 end if
   if loaded.theme != "dark" or loaded.activeProjectId != project.id or loaded.activeChatId != chat.id then return 1 end if
   print("projects ok")
   return 0

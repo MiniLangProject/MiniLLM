@@ -11,6 +11,9 @@ import std.io.file as files
 import std.path as paths
 import std.llm_projects as projects
 import std.math as math
+import std.llm_access as access
+import std.llm_modules as modules
+import std.llm_json as json
 
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
@@ -154,6 +157,14 @@ const ID_THEME = 128
 const ID_PROMPT_TAB = 129
 const ID_APPLY_PROMPT = 130
 const ID_FILE = 131
+const ID_RIGHTS_TAB = 132
+const ID_MODULES_TAB = 133
+const ID_RIGHTS_SAVE = 134
+const ID_ADD_READ_FOLDER = 135
+const ID_ADD_WRITE_FOLDER = 136
+const ID_REMOVE_FOLDER = 137
+const ID_MODULE_INSTALL = 138
+const ID_MODULE_TOGGLE = 139
 const LBS_NOTIFY = 1
 const LBS_OWNERDRAWFIXED = 0x10
 const LBS_HASSTRINGS = 0x40
@@ -267,6 +278,21 @@ struct PromptControls
   systemEdit
   reasoningCombo
   applyButton
+end struct
+
+struct AccessControls
+  rightsTab
+  modulesTab
+  toggles
+  folderList
+  addRead
+  addWrite
+  removeFolder
+  apply
+  moduleList
+  install
+  toggleModule
+  moduleEntries
 end struct
 
 struct HubDownloadRequest
@@ -403,7 +429,7 @@ function _clientSize()
 end function
 
 function _palette(theme)
-  if theme == "light" then return UiPalette(0x00FCFAF9, 0x00F6F2F0, 0x00FFFFFF, 0x00F7F4F3, 0x00242120, 0x00756B65, 0x00A7C52C, 0x00E8E2DE, 0x00F0EAE6) end if
+  if theme == "light" then return UiPalette(0x00FCFAF8, 0x00F9F5F1, 0x00FFFFFF, 0x00FAF7F5, 0x002D2117, 0x00796559, 0x00EB6325, 0x00EAE0D8, 0x00F5EEE9) end if
   return UiPalette(COLOR_CANVAS, COLOR_SIDEBAR, COLOR_PANEL, COLOR_INPUT, COLOR_TEXT, COLOR_MUTED, COLOR_ACCENT, COLOR_BORDER, 0x003A3531)
 end function
 
@@ -525,7 +551,6 @@ function _paint()
   end if
   chatWidth = mainRight - 247 - 56
   chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
-  _drawText(hdc, "NACHRICHT AN MINILLM", chatLeft + 12, height - 206, chatLeft + chatWidth, height - 185, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
   SelectObject(hdc, gSkin.inputBrush)
   RoundRect(hdc, chatLeft, height - 180, chatLeft + chatWidth, height - 55, 22, 22)
   if gLayout.drawerOpen then
@@ -537,13 +562,16 @@ function _paint()
     drawerHint = "Änderungen gelten beim Laden des Modells."
     if gLayout.drawerPage == 4 then drawerHint = "Notizen für alle Chats dieses Projekts." end if
     if gLayout.drawerPage == 5 then drawerHint = "Prompt und Reasoning für neue Antworten." end if
+    if gLayout.drawerPage == 6 then
+      drawerHint = "Vorgaben für neue Chats einstellen."
+      if gWorkspace.activeChatId != "" then drawerHint = "Werkzeuge für diesen Chat freigeben." end if
+    end if
+    if gLayout.drawerPage == 7 then drawerHint = "Erweiterungen aus MiniLang hinzufügen." end if
     _drawText(hdc, drawerHint, width - 326, 65, width - 25, 88, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-    detail = "GGUF-Dateien werden direkt im Prozess geladen."
-    if gLayout.drawerPage == 2 then detail = "Feinabstimmung für Leistung und Ausgabe." end if
-    if gLayout.drawerPage == 3 then detail = "Ordner: %APPDATA%\\MiniLLM\\Models" end if
-    if gLayout.drawerPage == 4 then detail = "Maximal 16 KB; gespeichert in AppData." end if
-    if gLayout.drawerPage == 5 then detail = "Qwen3.5: Denken Aus oder An; andere: Auto." end if
-    _drawText(hdc, detail, width - 326, 540, width - 24, 565, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
+    detail = ""
+    if gLayout.drawerPage == 6 then detail = "Ohne Chat gelten Rechte für neue Chats." end if
+    if gLayout.drawerPage == 7 then detail = "Module haben deine Windows-Rechte." end if
+    if detail != "" then _drawText(hdc, detail, width - 326, 544, width - 24, 568, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS) end if
   end if
   BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
   SelectObject(memoryDC, oldBitmap)
@@ -566,14 +594,14 @@ function _drawButton(pointer)
   bottom = rawbytes.readU32LE(item, 52)
   backgroundBrush = gSkin.sidebarBrush
   if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
-  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_PROMPT_TAB or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
+  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_PROMPT_TAB or id == ID_RIGHTS_TAB or id == ID_MODULES_TAB or id == ID_RIGHTS_SAVE or id == ID_ADD_READ_FOLDER or id == ID_ADD_WRITE_FOLDER or id == ID_REMOVE_FOLDER or id == ID_MODULE_INSTALL or id == ID_MODULE_TOGGLE or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
   if id == ID_DRAWER then backgroundBrush = gSkin.canvasBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
   brush = gSkin.buttonBrush
   textColor = gPalette.text
-  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if id == ID_DRAWER and gLayout.drawerOpen then brush = gSkin.panelBrush end if
-  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) or (id == ID_PROMPT_TAB and gLayout.drawerPage == 5) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) or (id == ID_PROMPT_TAB and gLayout.drawerPage == 5) or (id == ID_RIGHTS_TAB and gLayout.drawerPage == 6) or (id == ID_MODULES_TAB and gLayout.drawerPage == 7) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if (state & 1) != 0 then brush = gSkin.borderBrush end if
   if (state & 4) != 0 then textColor = gPalette.muted end if
   SelectObject(hdc, brush)
@@ -581,7 +609,9 @@ function _drawButton(pointer)
   RoundRect(hdc, left, top, right, bottom, 16, 16)
   label = _readText(hwnd)
   if label == "" and id == ID_AUDIO then label = "+ Audio" end if
-  _drawText(hdc, label, left + 6, top, right - 6, bottom, gSkin.strongFont, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  font = gSkin.strongFont
+  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_PROMPT_TAB or id == ID_RIGHTS_TAB or id == ID_MODULES_TAB or id == ID_HUB_TAB then font = gSkin.smallFont end if
+  _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
 end function
 
 function _drawCombo(pointer)
@@ -888,7 +918,7 @@ function _updateSpeedLabel()
 end function
 
 function _refreshSidebar()
-  global gWorkspace, gNav
+  global gWorkspace, gNav, gAccess
   if gNav.projectList == 0 then return end if
   SendMessageW(gNav.projectList, LB_RESETCONTENT, 0, 0)
   SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, "Alle Chats")
@@ -916,6 +946,8 @@ function _refreshSidebar()
     end for
   end if
   SendMessageW(gNav.chatList, LB_SETCURSEL, chatSelected, 0)
+  if gAccess.folderList != 0 then _syncRightsControls() end if
+  if gAccess.moduleList != 0 then _refreshModuleList() end if
 end function
 
 function _autosaveChat()
@@ -934,6 +966,8 @@ function _newChat()
   persisted = try(gWorkspace.save())
   if typeof(persisted) == "error" then return persisted end if
   if gApp.conversation is not void then gApp.conversation.reset() end if
+  updated = try(_rebuildTools())
+  if typeof(updated) == "error" then return updated end if
   gApp.mediaPath = ""
   gApp.filePath = ""
   _updatePendingLabel()
@@ -958,6 +992,8 @@ function _selectProject()
   gWorkspace.activeProjectId = id
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
+  updated = try(_rebuildTools())
+  if typeof(updated) == "error" then return updated end if
   _refreshSidebar()
   return true
 end function
@@ -981,6 +1017,8 @@ function _selectChat()
   gWorkspace.activeChatId = id
   persisted = try(gWorkspace.save())
   if typeof(persisted) == "error" then return persisted end if
+  updated = try(_rebuildTools())
+  if typeof(updated) == "error" then return updated end if
   _showHistory()
   _refreshSidebar()
   _updateSpeedLabel()
@@ -1037,7 +1075,7 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub, gNav, gPrompt, gSpeedLabel, gPendingLabel, gPendingPreview
+  global gApp, gLayout, gHub, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
@@ -1067,66 +1105,98 @@ function _buildControls(hwnd)
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
-  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 68, 38, ID_MODEL_TAB)
-  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 94, 96, 68, 38, ID_TUNING_TAB)
-  gPrompt.tab = _control("BUTTON", "Prompt", WS_TABSTOP | BS_OWNERDRAW, 166, 96, 68, 38, ID_PROMPT_TAB)
-  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 238, 96, 86, 38, ID_HUB_TAB)
+  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 96, 34, ID_MODEL_TAB)
+  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 125, 96, 96, 34, ID_TUNING_TAB)
+  gPrompt.tab = _control("BUTTON", "Prompt", WS_TABSTOP | BS_OWNERDRAW, 228, 96, 96, 34, ID_PROMPT_TAB)
+  gAccess.rightsTab = _control("BUTTON", "Rechte", WS_TABSTOP | BS_OWNERDRAW, 22, 135, 96, 34, ID_RIGHTS_TAB)
+  gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 125, 135, 96, 34, ID_MODULES_TAB)
+  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 228, 135, 96, 34, ID_HUB_TAB)
   gApp.settingsButton = _control("BUTTON", "JSON / XML laden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 34, ID_SETTINGS)
   gApp.modelLoad = _control("BUTTON", "Modell laden", WS_TABSTOP | BS_OWNERDRAW, 22, 628, 302, 40, ID_LOAD_MODEL)
   gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 679, 302, 36, ID_THEME)
   gLayout.buildingPage = 1
-  _control("STATIC", "GGUF-MODELL", 0, 22, 151, 300, 20, 0)
-  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 174, 302, 34, 0)
-  gApp.modelBrowse = _control("BUTTON", "GGUF wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 214, 130, 32, ID_BROWSE_MODEL)
-  _control("STATIC", "PROJEKTOR FÜR BILD / AUDIO", 0, 22, 260, 300, 20, 0)
-  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 283, 302, 34, 0)
-  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 322, 130, 32, ID_BROWSE_PROJECTOR)
-  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 22, 367, 120, 27, ID_CPU)
-  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 180, 367, 144, 27, ID_DEMO)
-  gApp.contextEdit = _tuningField("Kontext", "4096", 22, 413)
-  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 413)
-  gApp.tempEdit = _tuningField("Temperatur", "0.0", 22, 472)
+  _control("STATIC", "GGUF-MODELL", 0, 22, 191, 300, 20, 0)
+  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 214, 302, 34, 0)
+  gApp.modelBrowse = _control("BUTTON", "GGUF wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 254, 130, 32, ID_BROWSE_MODEL)
+  _control("STATIC", "PROJEKTOR FÜR BILD / AUDIO", 0, 22, 300, 300, 20, 0)
+  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 323, 302, 34, 0)
+  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 362, 130, 32, ID_BROWSE_PROJECTOR)
+  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 22, 407, 120, 27, ID_CPU)
+  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 180, 407, 144, 27, ID_DEMO)
+  gApp.contextEdit = _tuningField("Kontext", "4096", 22, 453)
+  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 453)
+  gApp.tempEdit = _tuningField("Temperatur", "0.0", 22, 512)
   gLayout.buildingPage = 2
   gApp.tuning = TuningControls(
-    _tuningField("GPU-Layer", "-1", 22, 151),
-    _tuningField("Batch", "512", 182, 151),
-    _tuningField("Threads", "0", 22, 211),
-    _tuningField("Top-K", "40", 182, 211),
-    _tuningField("Top-P", "0.95", 22, 271),
-    _tuningField("Seed", "0", 182, 271),
-    _tuningField("Repeat-Penalty", "1.0", 22, 331),
-    _tuningField("Timeout (ms)", "0", 182, 331),
-    _tuningField("Stop-Sequenzen (|)", "", 22, 391),
-    _tuningField("Kontextüberlauf", "drop_oldest", 182, 391),
-    _tuningField("Max. Tool Calls", "4", 22, 451),
-    _tuningField("Zusammenfassung", "2000", 182, 451)
+    _tuningField("GPU-Layer", "-1", 22, 191),
+    _tuningField("Batch", "512", 182, 191),
+    _tuningField("Threads", "0", 22, 251),
+    _tuningField("Top-K", "40", 182, 251),
+    _tuningField("Top-P", "0.95", 22, 311),
+    _tuningField("Seed", "0", 182, 311),
+    _tuningField("Repeat-Penalty", "1.0", 22, 371),
+    _tuningField("Timeout (ms)", "0", 182, 371),
+    _tuningField("Stop-Sequenzen (|)", "", 22, 431),
+    _tuningField("Kontextüberlauf", "drop_oldest", 182, 431),
+    _tuningField("Max. Tool Calls", "4", 22, 491),
+    _tuningField("Zusammenfassung", "2000", 182, 491)
   )
   gLayout.buildingPage = 3
-  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 151, 302, 20, 0)
-  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 174, 302, 200, ID_HUB_INSTALLED)
-  gHub.selectButton = _control("BUTTON", "Für Chat auswählen", WS_TABSTOP | BS_OWNERDRAW, 22, 211, 302, 34, ID_HUB_SELECT)
-  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 258, 302, 20, 0)
-  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 282, 302, 170, ID_HUB_CATALOG)
-  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 323, 302, 20, 0)
-  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 346, 302, 31, 0)
-  _control("STATIC", "GGUF-DATEINAME", 0, 22, 390, 302, 20, 0)
-  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 413, 302, 31, 0)
-  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 455, 302, 20, 0)
-  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 478, 302, 31, 0)
+  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 191, 302, 20, 0)
+  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 214, 302, 200, ID_HUB_INSTALLED)
+  gHub.selectButton = _control("BUTTON", "Für Chat auswählen", WS_TABSTOP | BS_OWNERDRAW, 22, 251, 302, 34, ID_HUB_SELECT)
+  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 298, 302, 20, 0)
+  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 322, 302, 170, ID_HUB_CATALOG)
+  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 363, 302, 20, 0)
+  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 386, 302, 31, 0)
+  _control("STATIC", "GGUF-DATEINAME", 0, 22, 430, 302, 20, 0)
+  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 453, 302, 31, 0)
+  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 495, 302, 20, 0)
+  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 518, 302, 31, 0)
   gHub.downloadButton = _control("BUTTON", "GGUF herunterladen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
   gLayout.buildingPage = 4
-  _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 151, 302, 20, 0)
-  gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 177, 302, 330, 0)
+  _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
+  gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
   gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
   gLayout.buildingPage = 5
-  _control("STATIC", "SYSTEM-PROMPT", 0, 22, 151, 302, 20, 0)
-  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 177, 302, 273, 0)
-  _control("STATIC", "REASONING (MODELLABHÄNGIG)", 0, 22, 466, 302, 20, 0)
-  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 489, 302, 128, 0)
+  _control("STATIC", "SYSTEM-PROMPT", 0, 22, 191, 302, 20, 0)
+  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 273, 0)
+  _control("STATIC", "REASONING (MODELLABHÄNGIG)", 0, 22, 506, 302, 20, 0)
+  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 529, 302, 128, 0)
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Auto (Modellvorgabe)")
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
   gPrompt.applyButton = _control("BUTTON", "Prompt anwenden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_APPLY_PROMPT)
+  gLayout.buildingPage = 6
+  _control("STATIC", "WERKZEUGRECHTE", 0, 22, 191, 302, 19, 0)
+  rights = [
+    ["list_project_files", "Projektdateien auflisten"],
+    ["read_project_file", "Projektdateien lesen"],
+    ["write_project_file", "Projektdateien schreiben"],
+    ["search_project_chats", "Andere Projektchats durchsuchen"],
+    ["read_project_memory", "Projektgedächtnis lesen"],
+    ["write_project_memory", "Projektgedächtnis schreiben"],
+    ["list_allowed_files", "Freigabeordner auflisten"],
+    ["read_allowed_file", "Freigabeordner lesen"],
+    ["write_allowed_file", "Freigabeordner schreiben"],
+    ["add_numbers", "Demo: Zahlen addieren"]
+  ]
+  for i = 0 to len(rights) - 1
+    entry = rights[i]
+    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 211 + i * 21, 302, 21, 140 + i)
+    gAccess.toggles = gAccess.toggles + [[entry[0], control]]
+  end for
+  _control("STATIC", "WEITERE ORDNER (0–15)", 0, 22, 423, 302, 19, 0)
+  gAccess.folderList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 445, 302, 55, 0)
+  gAccess.addRead = _control("BUTTON", "+ Lesen", WS_TABSTOP | BS_OWNERDRAW, 22, 508, 96, 30, ID_ADD_READ_FOLDER)
+  gAccess.addWrite = _control("BUTTON", "+ Schreiben", WS_TABSTOP | BS_OWNERDRAW, 123, 508, 113, 30, ID_ADD_WRITE_FOLDER)
+  gAccess.removeFolder = _control("BUTTON", "Entfernen", WS_TABSTOP | BS_OWNERDRAW, 241, 508, 83, 30, ID_REMOVE_FOLDER)
+  gAccess.apply = _control("BUTTON", "Rechte speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_RIGHTS_SAVE)
+  gLayout.buildingPage = 7
+  _control("STATIC", "INSTALLIERTE MODULWERKZEUGE", 0, 22, 191, 302, 20, 0)
+  gAccess.moduleList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 217, 302, 240, 0)
+  gAccess.toggleModule = _control("BUTTON", "Freigabe umschalten", WS_TABSTOP | BS_OWNERDRAW, 22, 468, 302, 34, ID_MODULE_TOGGLE)
+  gAccess.install = _control("BUTTON", "MiniLang-Modul installieren", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_MODULE_INSTALL)
   gLayout.buildingPage = 0
   gLayout.buildingDrawer = false
   for i = 0 to len(gLayout.drawerItems) - 1
@@ -1139,6 +1209,8 @@ function _buildControls(hwnd)
   _populateHubCatalog()
   _refreshInstalled()
   _refreshSidebar()
+  _syncRightsControls()
+  _refreshModuleList()
   _updateSpeedLabel()
   SetWindowTextW(gNav.themeButton, _themeLabel())
   SetTimer(hwnd, 1, 40, 0)
@@ -1197,14 +1269,15 @@ function _showDrawerItems()
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
-    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton)) and (gLayout.drawerPage != 5 or not footer)
+    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton)) and (gLayout.drawerPage != 5 or not footer) and (gLayout.drawerPage != 6 or not footer) and (gLayout.drawerPage != 7 or not footer)
     if gLayout.drawerOpen and (item.page == gLayout.drawerPage or showCommon) then ShowWindow(item.hwnd, 5)
     else ShowWindow(gLayout.drawerItems[i].hwnd, 0) end if
+    if item.page == 0 then InvalidateRect(item.hwnd, 0, true) end if
   end for
 end function
 
 function _toggleDrawer()
-  global gLayout, gApp, gHub, gNav, gPrompt
+  global gLayout, gApp, gHub, gNav, gPrompt, gAccess
   gLayout.drawerOpen = not gLayout.drawerOpen
   _showDrawerItems()
   _layout()
@@ -1213,24 +1286,146 @@ function _toggleDrawer()
     else if gLayout.drawerPage == 2 then SetFocus(gApp.tuning.gpuLayers)
     else if gLayout.drawerPage == 4 then SetFocus(gNav.memoryEdit)
     else if gLayout.drawerPage == 5 then SetFocus(gPrompt.systemEdit)
+    else if gLayout.drawerPage == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
+    else if gLayout.drawerPage == 7 then _refreshModuleList() SetFocus(gAccess.moduleList)
     else SetFocus(gHub.installedCombo) end if
   else SetFocus(gApp.inputEdit) end if
 end function
 
 function _selectDrawerPage(page)
-  global gLayout, gApp, gHub, gNav, gWorkspace, gPrompt
+  global gLayout, gApp, gHub, gNav, gWorkspace, gPrompt, gAccess
   gLayout.drawerPage = page
   _showDrawerItems()
   InvalidateRect(gApp.hwnd, 0, false)
   if page == 1 then SetFocus(gApp.modelEdit)
   else if page == 2 then SetFocus(gApp.tuning.gpuLayers)
   else if page == 5 then SetFocus(gPrompt.systemEdit)
+  else if page == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
+  else if page == 7 then _refreshModuleList() SetFocus(gAccess.moduleList)
   else if page == 4 then
     memory = try(gWorkspace.readMemory(gWorkspace.activeProjectId))
     if typeof(memory) == "error" then _error(memory.message) return end if
     SetWindowTextW(gNav.memoryEdit, memory)
     SetFocus(gNav.memoryEdit)
   else _refreshInstalled() SetFocus(gHub.installedCombo) end if
+end function
+
+function _syncRightsControls()
+  global gAccess, gWorkspace, gApp
+  if gAccess.folderList == 0 then return end if
+  policy = gWorkspace.activePolicy()
+  demoEnabled = 0
+  if policy.allows("add_numbers") then demoEnabled = 1 end if
+  SendMessageW(gApp.demoCheck, BM_SETCHECK, demoEnabled, 0)
+  for i = 0 to len(gAccess.toggles) - 1
+    entry = gAccess.toggles[i]
+    checked = 0
+    if policy.allows(entry[0]) then checked = 1 end if
+    SendMessageW(entry[1], BM_SETCHECK, checked, 0)
+  end for
+  SendMessageW(gAccess.folderList, LB_RESETCONTENT, 0, 0)
+  if len(policy.folders) > 0 then
+    for i = 0 to len(policy.folders) - 1
+      folder = policy.folders[i]
+      label = str(i) + "  Lesen · " + folder.path
+      if folder.canWrite then label = str(i) + "  Lesen + Schreiben · " + folder.path end if
+      SendMessageTextW(gAccess.folderList, LB_ADDSTRING, 0, label)
+    end for
+  end if
+end function
+
+function _applyRightsControls()
+  global gAccess, gWorkspace
+  policy = gWorkspace.activePolicy()
+  for i = 0 to len(gAccess.toggles) - 1
+    entry = gAccess.toggles[i]
+    enabled = SendMessageW(entry[1], BM_GETCHECK, 0, 0) == 1
+    updated = try(policy.setTool(entry[0], enabled))
+    if typeof(updated) == "error" then return updated end if
+  end for
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then return saved end if
+  rebuilt = try(_rebuildTools())
+  if typeof(rebuilt) == "error" then return rebuilt end if
+  return true
+end function
+
+function _changeFolderGrant(writing)
+  global gWorkspace
+  applied = try(_applyRightsControls())
+  if typeof(applied) == "error" then return applied end if
+  folder = _chooseFolder()
+  if folder == "" then return true end if
+  policy = gWorkspace.activePolicy()
+  added = try(policy.addFolder(folder, true, writing))
+  if typeof(added) == "error" then return added end if
+  policy.setTool("list_allowed_files", true)
+  policy.setTool("read_allowed_file", true)
+  if writing then policy.setTool("write_allowed_file", true) end if
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then return saved end if
+  rebuilt = try(_rebuildTools())
+  if typeof(rebuilt) == "error" then return rebuilt end if
+  _syncRightsControls()
+  return true
+end function
+
+function _removeFolderGrant()
+  global gWorkspace, gAccess
+  index = SendMessageW(gAccess.folderList, LB_GETCURSEL, 0, 0)
+  if index < 0 then return error(1788, "Bitte einen Freigabeordner auswählen.") end if
+  policy = gWorkspace.activePolicy()
+  removed = try(policy.removeFolder(index))
+  if typeof(removed) == "error" then return removed end if
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then return saved end if
+  rebuilt = try(_rebuildTools())
+  if typeof(rebuilt) == "error" then return rebuilt end if
+  _syncRightsControls()
+  return true
+end function
+
+function _refreshModuleList()
+  global gAccess, gInstalledModules, gWorkspace
+  if gAccess.moduleList == 0 then return end if
+  SendMessageW(gAccess.moduleList, LB_RESETCONTENT, 0, 0)
+  gAccess.moduleEntries = []
+  policy = gWorkspace.activePolicy()
+  if len(gInstalledModules) > 0 then
+    for i = 0 to len(gInstalledModules) - 1
+      module = gInstalledModules[i]
+      for j = 0 to len(module.tools) - 1
+        tool = module.tools[j]
+        state = "Aus"
+        if policy.allowsModule(module.id) and policy.allows(tool.name) then state = "An" end if
+        SendMessageTextW(gAccess.moduleList, LB_ADDSTRING, 0, state + " · " + module.name + " / " + tool.name)
+        gAccess.moduleEntries = gAccess.moduleEntries + [[module.id, tool.name]]
+      end for
+    end for
+  end if
+  if len(gAccess.moduleEntries) == 0 then SendMessageTextW(gAccess.moduleList, LB_ADDSTRING, 0, "Noch keine Module installiert") end if
+  SetWindowTextW(gAccess.toggleModule, "Freigabe umschalten")
+  EnableWindow(gAccess.toggleModule, len(gAccess.moduleEntries) > 0)
+end function
+
+function _toggleModuleTool()
+  global gAccess, gWorkspace
+  index = SendMessageW(gAccess.moduleList, LB_GETCURSEL, 0, 0)
+  if index < 0 or index >= len(gAccess.moduleEntries) then return error(1789, "Bitte ein Modulwerkzeug auswählen.") end if
+  entry = gAccess.moduleEntries[index]
+  policy = gWorkspace.activePolicy()
+  enable = not (policy.allowsModule(entry[0]) and policy.allows(entry[1]))
+  setModule = try(policy.setModule(entry[0], true))
+  if typeof(setModule) == "error" then return setModule end if
+  setTool = try(policy.setTool(entry[1], enable))
+  if typeof(setTool) == "error" then return setTool end if
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then return saved end if
+  rebuilt = try(_rebuildTools())
+  if typeof(rebuilt) == "error" then return rebuilt end if
+  _refreshModuleList()
+  SendMessageW(gAccess.moduleList, LB_SETCURSEL, index, 0)
+  return true
 end function
 
 function _populateHubCatalog()
@@ -1434,49 +1629,178 @@ end function
 
 function _listProjectFiles(call)
   global gWorkspace
+  if not gWorkspace.activePolicy().allows("list_project_files") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   relative = call.get("directory")
   if relative is void then relative = "" end if
-  return gWorkspace.listProjectFiles(gWorkspace.activeProjectId, relative)
+  return gWorkspace.listProjectFiles(_currentProjectId(), relative)
 end function
 
 function _readProjectFile(call)
   global gWorkspace
-  return gWorkspace.readProjectFile(gWorkspace.activeProjectId, call.get("path"))
+  if not gWorkspace.activePolicy().allows("read_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.readProjectFile(_currentProjectId(), call.get("path"))
+end function
+
+function _writeProjectFile(call)
+  global gWorkspace
+  if not gWorkspace.activePolicy().allows("write_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.writeProjectFile(_currentProjectId(), call.get("path"), call.get("content"))
 end function
 
 function _searchProjectChats(call)
   global gWorkspace
-  return gWorkspace.searchChats(gWorkspace.activeProjectId, call.get("query"), gWorkspace.activeChatId)
+  if not gWorkspace.activePolicy().allows("search_project_chats") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.searchChats(_currentProjectId(), call.get("query"), gWorkspace.activeChatId)
 end function
 
 function _readProjectMemory(call)
   global gWorkspace
-  return gWorkspace.readMemory(gWorkspace.activeProjectId)
+  if not gWorkspace.activePolicy().allows("read_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.readMemory(_currentProjectId())
 end function
 
 function _writeProjectMemory(call)
   global gWorkspace
+  if not gWorkspace.activePolicy().allows("write_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   content = call.get("content")
-  saved = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, content))
+  saved = try(gWorkspace.writeMemory(_currentProjectId(), content))
   if typeof(saved) == "error" then return saved end if
   return "Projektgedächtnis gespeichert."
 end function
 
-function _installProjectTools(conversation)
-  toolsToAdd = [
+function _currentProjectId()
+  global gWorkspace
+  record = gWorkspace.findChat(gWorkspace.activeChatId)
+  if record is not void then return record.projectId end if
+  return gWorkspace.activeProjectId
+end function
+
+function _listAllowedFiles(call)
+  global gWorkspace
+  policy = gWorkspace.activePolicy()
+  if not policy.allows("list_allowed_files") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  relative = call.get("directory")
+  if relative is void then relative = "" end if
+  return policy.listFolder(toNumber(call.get("folder")), relative)
+end function
+
+function _readAllowedFile(call)
+  global gWorkspace
+  policy = gWorkspace.activePolicy()
+  if not policy.allows("read_allowed_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return policy.readFolderFile(toNumber(call.get("folder")), call.get("path"))
+end function
+
+function _writeAllowedFile(call)
+  global gWorkspace
+  policy = gWorkspace.activePolicy()
+  if not policy.allows("write_allowed_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return policy.writeFolderFile(toNumber(call.get("folder")), call.get("path"), call.get("content"))
+end function
+
+function _runModuleTool(call)
+  global gWorkspace, gInstalledModules
+  policy = gWorkspace.activePolicy()
+  if not policy.allows(call.name) then return error(1788, "Modulwerkzeug im Chat gesperrt.") end if
+  if len(gInstalledModules) > 0 then
+    for i = 0 to len(gInstalledModules) - 1
+      module = gInstalledModules[i]
+      definition = module.tool(call.name)
+      if definition is not void then
+        if not policy.allowsModule(module.id) then return error(1788, "Modul im Chat gesperrt.") end if
+        keys = []
+        values = []
+        if len(call.arguments) > 0 then
+          for j = 0 to len(call.arguments) - 1
+            argument = call.arguments[j]
+            value = json.string(argument.value)
+            if len(definition.parameters) > 0 then
+              for k = 0 to len(definition.parameters) - 1
+                parameter = definition.parameters[k]
+                if parameter.name == argument.name and parameter.type != "string" then
+                  parsed = try(json.parse(argument.value))
+                  if typeof(parsed) == "error" then return parsed end if
+                  value = parsed
+                end if
+              end for
+            end if
+            keys = keys + [argument.name]
+            values = values + [value]
+          end for
+        end if
+        arguments = try(json.stringify(json.object(keys, values)))
+        if typeof(arguments) == "error" then return arguments end if
+        return modules.run(module, call.name, arguments)
+      end if
+    end for
+  end if
+  return error(1789, "Modulwerkzeug nicht installiert.")
+end function
+
+function _rebuildTools()
+  global gApp, gWorkspace, gInstalledModules
+  if gApp.conversation is void then return true end if
+  conversation = gApp.conversation
+  conversation.tools.clear()
+  policy = gWorkspace.activePolicy()
+  toolsToAdd = []
+  if _currentProjectId() != "" then toolsToAdd = [
     ["list_project_files", "List files in the selected project folder. Use a relative directory path; empty lists the root.", [chat.TypedParameter("directory", "Relative directory, or empty for project root", false, "string")], _listProjectFiles],
     ["read_project_file", "Read a UTF-8 text file in the selected project folder, up to 64 KB. Only relative paths allowed.", [chat.TypedParameter("path", "Relative file path", true, "string")], _readProjectFile],
+    ["write_project_file", "Create or replace a UTF-8 text file in the selected project folder, up to 64 KB.", [chat.TypedParameter("path", "Relative file path", true, "string"), chat.TypedParameter("content", "Complete UTF-8 file content", true, "string")], _writeProjectFile],
     ["search_project_chats", "Search messages in other saved chats of the selected project.", [chat.TypedParameter("query", "Search text; empty returns recent excerpts", true, "string")], _searchProjectChats],
     ["read_project_memory", "Read persistent notes shared across all chats in the selected project.", [], _readProjectMemory],
     ["write_project_memory", "Replace persistent project notes with the given content, maximum 16 KB.", [chat.TypedParameter("content", "Complete new project notes", true, "string")], _writeProjectMemory]
-  ]
-  for i = 0 to len(toolsToAdd) - 1
-    spec = toolsToAdd[i]
-    tool = try(chat.Tool.create(spec[0], spec[1], spec[2], spec[3]))
-    if typeof(tool) == "error" then return tool end if
-    added = try(conversation.addTool(tool))
-    if typeof(added) == "error" then return added end if
-  end for
+  ] end if
+  if len(policy.folders) > 0 then
+    folderDescriptions = "Allowed folder numbers: "
+    for i = 0 to len(policy.folders) - 1
+      folderDescriptions = folderDescriptions + str(i) + "=" + policy.folders[i].path + "; "
+    end for
+    toolsToAdd = toolsToAdd + [
+      ["list_allowed_files", "List files in an allowed folder. " + folderDescriptions, [chat.TypedParameter("folder", "Allowed folder number", true, "integer"), chat.TypedParameter("directory", "Relative directory; empty lists the root", false, "string")], _listAllowedFiles],
+      ["read_allowed_file", "Read up to 64 KB of UTF-8 text from an allowed folder. " + folderDescriptions, [chat.TypedParameter("folder", "Allowed folder number", true, "integer"), chat.TypedParameter("path", "Relative file path", true, "string")], _readAllowedFile],
+      ["write_allowed_file", "Create or replace up to 64 KB of UTF-8 text in a writable allowed folder. " + folderDescriptions, [chat.TypedParameter("folder", "Allowed folder number", true, "integer"), chat.TypedParameter("path", "Relative file path", true, "string"), chat.TypedParameter("content", "Complete UTF-8 file content", true, "string")], _writeAllowedFile]
+    ]
+  end if
+  if len(toolsToAdd) > 0 then
+    for i = 0 to len(toolsToAdd) - 1
+      spec = toolsToAdd[i]
+      if policy.allows(spec[0]) then
+        tool = try(chat.Tool.create(spec[0], spec[1], spec[2], spec[3]))
+        if typeof(tool) == "error" then return tool end if
+        added = try(conversation.addTool(tool))
+        if typeof(added) == "error" then return added end if
+      end if
+    end for
+  end if
+  if len(gInstalledModules) > 0 then
+    for i = 0 to len(gInstalledModules) - 1
+      module = gInstalledModules[i]
+      if policy.allowsModule(module.id) then
+        for j = 0 to len(module.tools) - 1
+          spec = module.tools[j]
+          if policy.allows(spec.name) then
+            parameters = []
+            if len(spec.parameters) > 0 then
+              for k = 0 to len(spec.parameters) - 1
+                item = spec.parameters[k]
+                parameters = parameters + [chat.TypedParameter(item.name, item.description, item.required, item.type)]
+              end for
+            end if
+            tool = try(chat.Tool.create(spec.name, spec.description, parameters, _runModuleTool))
+            if typeof(tool) == "error" then return tool end if
+            added = try(conversation.addTool(tool))
+            if typeof(added) == "error" then return added end if
+          end if
+        end for
+      end if
+    end for
+  end if
+  if policy.allows("add_numbers") then
+    installed = try(_installDemoTool(conversation))
+    if typeof(installed) == "error" then return installed end if
+  end if
   return true
 end function
 
@@ -1565,7 +1889,7 @@ function _persistAppSettings()
 end function
 
 function _setBusy(busy)
-  global gApp, gNav, gWorkspace, gPrompt
+  global gApp, gNav, gWorkspace, gPrompt, gAccess
   gApp.busy = busy
   EnableWindow(gApp.sendButton, not busy)
   EnableWindow(gApp.modelLoad, not busy)
@@ -1593,6 +1917,15 @@ function _setBusy(busy)
   EnableWindow(gNav.saveMemoryButton, not busy)
   EnableWindow(gPrompt.systemEdit, not busy)
   EnableWindow(gPrompt.applyButton, not busy)
+  for i = 0 to len(gAccess.toggles) - 1
+    EnableWindow(gAccess.toggles[i][1], not busy)
+  end for
+  EnableWindow(gAccess.apply, not busy)
+  EnableWindow(gAccess.addRead, not busy)
+  EnableWindow(gAccess.addWrite, not busy)
+  EnableWindow(gAccess.removeFolder, not busy)
+  EnableWindow(gAccess.install, not busy)
+  EnableWindow(gAccess.toggleModule, not busy)
   if gApp.conversation is void then EnableWindow(gPrompt.reasoningCombo, not busy)
   else EnableWindow(gPrompt.reasoningCombo, not busy and gApp.conversation.profile == "qwen35") end if
   EnableWindow(gApp.tuning.gpuLayers, not busy)
@@ -1628,13 +1961,9 @@ function _loadModel()
   gApp.agent = void
   opened = try(chat.Chat.open(gApp.settings))
   if typeof(opened) == "error" then _error(opened.message) return end if
-  installedProjects = try(_installProjectTools(opened))
-  if typeof(installedProjects) == "error" then opened.close() _error(installedProjects.message) return end if
-  if SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1 then
-    installed = try(_installDemoTool(opened))
-    if typeof(installed) == "error" then opened.close() _error(installed.message) return end if
-  end if
   gApp.conversation = opened
+  installedProjects = try(_rebuildTools())
+  if typeof(installedProjects) == "error" then opened.close() gApp.conversation = void _error(installedProjects.message) return end if
   gApp.agent = chat.Agent.create(opened)
   EnableWindow(gPrompt.reasoningCombo, opened.profile == "qwen35")
   gApp.mediaPath = ""
@@ -1773,6 +2102,8 @@ function _send()
     created = try(gWorkspace.newChat(title))
     if typeof(created) == "error" then _error(created.message) return end if
     _refreshSidebar()
+    installed = try(_rebuildTools())
+    if typeof(installed) == "error" then _error(installed.message) return end if
   end if
   events = try(channels.Channel.new(256))
   if typeof(events) == "error" then _error(events.message) return end if
@@ -1949,7 +2280,7 @@ function _openChat(path)
 end function
 
 function _command(id)
-  global gApp, gHub, gNav, gWorkspace, gLayout
+  global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules
   if id == 0 then return end if
   if id == ID_STOP then
     if gApp.busy then gApp.worker.Stop() _status("Abbruch angefordert ...") end if
@@ -2000,7 +2331,40 @@ function _command(id)
   if id == ID_MODEL_TAB then _selectDrawerPage(1) return end if
   if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
   if id == ID_PROMPT_TAB then _selectDrawerPage(5) return end if
+  if id == ID_RIGHTS_TAB then _selectDrawerPage(6) return end if
+  if id == ID_MODULES_TAB then _selectDrawerPage(7) return end if
   if id == ID_HUB_TAB then _selectDrawerPage(3) return end if
+  if id == ID_RIGHTS_SAVE then
+    savedRights = try(_applyRightsControls())
+    if typeof(savedRights) == "error" then _error(savedRights.message) else _status("Werkzeugrechte gespeichert.") end if
+    return
+  end if
+  if id == ID_ADD_READ_FOLDER or id == ID_ADD_WRITE_FOLDER then
+    addedFolder = try(_changeFolderGrant(id == ID_ADD_WRITE_FOLDER))
+    if typeof(addedFolder) == "error" then _error(addedFolder.message) else _status("Ordnerfreigaben aktualisiert.") end if
+    return
+  end if
+  if id == ID_REMOVE_FOLDER then
+    removedFolder = try(_removeFolderGrant())
+    if typeof(removedFolder) == "error" then _error(removedFolder.message) else _status("Ordnerfreigabe entfernt.") end if
+    return
+  end if
+  if id == ID_MODULE_INSTALL then
+    manifestPath = _fileDialog(false, "MiniLang-Modul: module.json wählen")
+    if manifestPath == "" then return end if
+    installed = try(modules.install(manifestPath))
+    if typeof(installed) == "error" then _error(installed.message) return end if
+    gInstalledModules = try(modules.loadInstalled())
+    if typeof(gInstalledModules) == "error" then _error(gInstalledModules.message) return end if
+    _refreshModuleList()
+    _status("Modul installiert: " + installed.name + ". Werkzeug separat freigeben.")
+    return
+  end if
+  if id == ID_MODULE_TOGGLE then
+    changed = try(_toggleModuleTool())
+    if typeof(changed) == "error" then _error(changed.message) else _status("Modulrecht aktualisiert.") end if
+    return
+  end if
   if id == ID_APPLY_PROMPT then
     applied = try(_applyPromptControls())
     if typeof(applied) == "error" then _error(applied.message)
@@ -2027,7 +2391,21 @@ function _command(id)
     else SetWindowTextW(gApp.tuning.gpuLayers, "-1") end if
     return
   end if
-  if id == ID_DEMO then _status("Demo-Tool-Einstellung wird beim Laden des Modells angewendet.") return end if
+  if id == ID_DEMO then
+    enabled = SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1
+    policy = gWorkspace.activePolicy()
+    changed = try(policy.setTool("add_numbers", enabled))
+    if typeof(changed) == "error" then _error(changed.message) return end if
+    saved = try(gWorkspace.save())
+    if typeof(saved) == "error" then _error(saved.message) return end if
+    rebuilt = try(_rebuildTools())
+    if typeof(rebuilt) == "error" then _error(rebuilt.message) return end if
+    _syncRightsControls()
+    label = "deaktiviert"
+    if enabled then label = "aktiviert" end if
+    _status("Demo-Tool " + label + ".")
+    return
+  end if
   if id == ID_SEND then _send() return end if
   if id == ID_SETTINGS then
     path = _fileDialog(false, "JSON- oder XML-Settings laden")
@@ -2133,7 +2511,7 @@ function _wndproc(hwnd, message, wParam, lParam)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter
+  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -2177,9 +2555,10 @@ function main(args)
       settings.modelPath = args[1]
       smokeOutput = args[2]
     else if args[0] == "--smoke-layout" then
-      if len(args) != 2 then return 2 end if
+      if len(args) != 2 and len(args) != 3 then return 2 end if
       smokeMode = "--smoke-layout"
       smokeOutput = args[1]
+      if len(args) == 3 then smokeMediaPath = args[2] end if
     else if args[0] == "--smoke" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
       smokeMode = args[0]
       if (smokeMode == "--smoke-image" or smokeMode == "--smoke-audio") and len(args) != 5 then return 2 end if
@@ -2211,12 +2590,19 @@ function main(args)
   instance = GetModuleHandleW(0)
   gWorkspace = try(projects.Workspace.load())
   if typeof(gWorkspace) == "error" then MessageBoxW(0, gWorkspace.message, "MiniLLMGui", 0x10) return 2 end if
+  if smokeMode == "--smoke-layout" and smokeMediaPath != "" then
+    installedExample = try(modules.install(smokeMediaPath))
+    if typeof(installedExample) == "error" then return 2 end if
+  end if
+  gInstalledModules = try(modules.loadInstalled())
+  if typeof(gInstalledModules) == "error" then MessageBoxW(0, gInstalledModules.message, "MiniLLMGui", 0x10) return 2 end if
   gPalette = _palette(gWorkspace.theme)
   _createSkin()
   gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "")
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gPrompt = PromptControls(0, 0, 0, 0)
+  gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [])
   gSpeedLabel = 0
   gPendingLabel = 0
   gPendingPreview = 0
@@ -2306,6 +2692,8 @@ function main(args)
       initialTheme = gWorkspace.theme
       _command(ID_THEME)
       themeChanged = gWorkspace.theme != initialTheme
+      lightApplied = gWorkspace.theme == "light" and gPalette.canvas == 0x00FCFAF8
+      if initialTheme == "light" then lightApplied = gWorkspace.theme == "dark" and gPalette.canvas == COLOR_CANVAS end if
       _command(ID_THEME)
       themeRestored = gWorkspace.theme == initialTheme
       _command(ID_DRAWER)
@@ -2320,16 +2708,30 @@ function main(args)
       promptApplied = gApp.settings.systemPrompt == "Smoke system prompt" and gApp.settings.reasoningMode == "on"
       _command(ID_HUB_TAB)
       thirdPage = IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_RIGHTS_TAB)
+      rightsPage = IsWindowVisible(gAccess.folderList) and IsWindowVisible(gAccess.apply) and not IsWindowVisible(gHub.repoEdit)
+      defaultSafe = gWorkspace.defaultPolicy.allows("read_project_file") and not gWorkspace.defaultPolicy.allows("write_project_file")
+      SendMessageW(gAccess.toggles[2][1], BM_SETCHECK, 1, 0)
+      _command(ID_RIGHTS_SAVE)
+      rightsSaved = gWorkspace.defaultPolicy.allows("write_project_file")
+      _command(ID_MODULES_TAB)
+      modulesPage = IsWindowVisible(gAccess.moduleList) and IsWindowVisible(gAccess.install) and not IsWindowVisible(gAccess.folderList)
+      moduleGranted = smokeMediaPath == ""
+      if smokeMediaPath != "" and len(gAccess.moduleEntries) > 0 then
+        SendMessageW(gAccess.moduleList, LB_SETCURSEL, 0, 0)
+        _command(ID_MODULE_TOGGLE)
+        moduleGranted = gWorkspace.activePolicy().allowsModule("text_stats") and gWorkspace.activePolicy().allows("module_text_stats_analyze")
+      end if
       _command(ID_DRAWER)
-      closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit)
+      closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)
       result = "drawer failed"
-      if firstPage and secondPage and promptPage and promptApplied and thirdPage and closed and themeChanged and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if firstPage and secondPage and promptPage and promptApplied and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
     if smokeMode != "--smoke-hub" then
-      if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) end if
+      if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) _command(ID_DEMO) end if
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
       prompt = "Say only the word sunrise."

@@ -57,6 +57,29 @@ try {
 } finally {
   $env:APPDATA = $previousAppData
 }
+$accessTest = Join-Path $repo 'build/windows-x64/llm_access_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_access_smoke.ml') $accessTest -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang access smoke compilation failed.' }
+& $accessTest $fixture
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang access smoke test failed.' }
+$moduleFixture = Join-Path $repo 'build/windows-x64/module-example'
+[IO.Directory]::CreateDirectory($moduleFixture) | Out-Null
+$moduleExe = Join-Path $moduleFixture 'text_stats.exe'
+& $compiler (Join-Path $repo 'modules/text_stats/text_stats.ml') $moduleExe -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang example module compilation failed.' }
+Copy-Item -LiteralPath (Join-Path $repo 'modules/text_stats/module.json') -Destination (Join-Path $moduleFixture 'module.json') -Force
+$moduleTest = Join-Path $repo 'build/windows-x64/llm_modules_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_modules_smoke.ml') $moduleTest -I $imports --target windows-x64
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang module smoke compilation failed.' }
+$moduleAppData = Join-Path $repo ('build/windows-x64/module-appdata-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($moduleAppData) | Out-Null
+try {
+  $env:APPDATA = $moduleAppData
+  & $moduleTest (Join-Path $moduleFixture 'module.json')
+  if ($LASTEXITCODE -ne 0) { throw 'MiniLang module smoke test failed.' }
+} finally {
+  $env:APPDATA = $previousAppData
+}
 $context = Join-Path $repo 'build/windows-x64/llm_context.exe'
 & $compiler (Join-Path $repo 'tests/llm_context.ml') $context -I $imports --target windows-x64
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang context test compilation failed.' }
@@ -82,7 +105,15 @@ $gui = Join-Path $repo 'build/windows-x64/MiniLLMGui.exe'
 if ($LASTEXITCODE -ne 0) { throw 'MiniLLMGui compilation failed.' }
 $guiLayoutOutput = Join-Path $repo 'build/windows-x64/gui_layout_smoke_test.txt'
 Remove-Item -LiteralPath $guiLayoutOutput -ErrorAction SilentlyContinue
-$guiLayoutProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-layout', ('"' + $guiLayoutOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+$layoutAppData = Join-Path $repo ('build/windows-x64/layout-appdata-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($layoutAppData) | Out-Null
+$previousAppData = $env:APPDATA
+try {
+  $env:APPDATA = $layoutAppData
+  $guiLayoutProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-layout', ('"' + $guiLayoutOutput + '"'), ('"' + (Join-Path $moduleFixture 'module.json') + '"')) -Wait -PassThru -WindowStyle Hidden
+} finally {
+  $env:APPDATA = $previousAppData
+}
 if ($guiLayoutProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiLayoutOutput) -or
     -not ((Get-Content -LiteralPath $guiLayoutOutput -Raw).Contains('drawer ok'))) {
   throw 'MiniLLMGui drawer navigation smoke test failed.'

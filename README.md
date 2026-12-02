@@ -10,11 +10,12 @@ Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
 
 | Verzeichnis | Inhalt |
 | --- | --- |
-| `std/` | MiniLang-Module für Modelle, Chat/Agent, Projekte, Settings und Downloads |
+| `std/` | MiniLang-Module für Modelle, Chat/Agent, Rechte, Erweiterungen, Projekte, Settings und Downloads |
 | `native/` | C++-Bridge und C-ABI für `llama.cpp` |
 | `apps/` | Windows-GUI und Terminal-Chat in MiniLang |
 | `scripts/` | Build-, Start- und Testskripte für Windows und Linux |
 | `examples/` | Beispielkonfigurationen |
+| `modules/` | Beispiel für ein natives MiniLang-Agentenmodul |
 | `tests/` | LLM-spezifische Integrationstests |
 
 `std.llm` lädt GGUF-Gewichte über eine versionierte C-ABI direkt in den
@@ -32,7 +33,9 @@ Generierung läuft in einem MiniLang-Worker und liefert Text und Tool-Ereignisse
 laufend ins Fenster. `Settings` können als JSON oder XML geladen werden.
 Die Oberfläche nutzt die Fensterbreite für den Chat. Links stehen Projekte und
 gespeicherte Chats; unten rechts öffnet sich „Einstellungen“ mit Modell,
-Tuning, Prompt, Tag-/Nachtmodus und Downloads. Im Reiter „Prompt“ lassen sich
+Tuning, Prompt, Rechte, Module, Tag-/Nachtmodus und Downloads. Der Hellmodus
+hat eine eigene kontrastreiche Farbpalette und wird beim nächsten Start
+wiederhergestellt. Im Reiter „Prompt“ lassen sich
 der System-Prompt und für Qwen3.5 das Reasoning (Auto, Aus, An) einstellen.
 „Prompt anwenden“ speichert beide Werte für die nächste Antwort. Rechts oben
 im Chat bleibt die Tokenrate der letzten Antwort sichtbar; sie wird je Chat
@@ -50,13 +53,32 @@ für den Chat ausgewählt werden. Die GUI speichert die Modell- und Tuningwerte
 in `%APPDATA%\MiniLLM\settings.json` und lädt sie beim nächsten Start.
 Der Projekt- und Chatindex liegt in `%APPDATA%\MiniLLM\workspace.json`,
 Chatdateien in `Chats/` und das Projektgedächtnis in `Projects/<ID>/memory.md`.
-Ein Projekt verknüpft ein ausgewähltes Verzeichnis. Der Agent kann Dateien in
-diesem Verzeichnis auflisten und als Text lesen, das Projektgedächtnis lesen
-und schreiben sowie andere gespeicherte Chats desselben Projekts durchsuchen.
-Die MiniLang-Tools heißen `list_project_files`, `read_project_file`,
-`read_project_memory`, `write_project_memory` und `search_project_chats`.
-Dateizugriffe bleiben auf das ausgewählte Verzeichnis begrenzt; ein Dateiinhalt
-ist auf 64 KB und das Gedächtnis auf 16 KB begrenzt.
+Ein Projekt verknüpft ein ausgewähltes Verzeichnis. Im Reiter „Rechte“ werden
+Werkzeuge pro Chat freigegeben. Ohne aktiven Chat ändert der Reiter die
+Vorgaben für neue Chats. Standardmäßig darf der Agent Projektdateien
+auflisten und lesen, andere gespeicherte Projektchats durchsuchen und das
+Projektgedächtnis lesen. Schreiben ist zunächst gesperrt. Freigebbar sind
+`list_project_files`, `read_project_file`, `write_project_file`,
+`search_project_chats`, `read_project_memory` und `write_project_memory`.
+Zusätzliche Verzeichnisse außerhalb des Projekts werden einzeln mit Lese-
+oder Lese-/Schreibrecht aufgenommen; dazu gehören die Werkzeuge
+`list_allowed_files`, `read_allowed_file` und `write_allowed_file`. Das Modell
+erhält ausschließlich die im jeweiligen Chat freigegebenen Werkzeuge.
+Dateipfade werden kanonisiert und auf das ausgewählte Verzeichnis begrenzt;
+Dateien sind auf 64 KB, Verzeichnislisten auf 100 Einträge und das Gedächtnis
+auf 16 KB begrenzt.
+
+Im Reiter „Module“ lassen sich zusätzliche native MiniLang-Programme über
+eine `module.json` installieren. Das Manifest nennt eine EXE und ihre
+Werkzeuge. Ein installiertes Werkzeug bleibt bis zur Freigabe für den Chat
+deaktiviert. Das Host-Protokoll übergibt zwei Dateipfade an die EXE: ein
+JSON-Objekt `{"tool":"…","arguments":{…}}` als Anfrage und ein
+JSON-Objekt `{"result":"…"}` oder `{"error":"…"}` als Antwort. Der Host
+begrenzt Laufzeit und Antwortgröße. Das Beispiel
+[Textanalyse](modules/text_stats/) zeigt Manifest und MiniLang-Quelltext.
+Die EXE läuft mit den Windows-Rechten des Benutzers; die Chat-Rechte begrenzen
+die Freigabe an das Modell, sind aber keine Windows-Sandbox für Module.
+Installiere deshalb nur Module aus vertrauenswürdigen Quellen.
 Öffentliche, frei zugängliche Hugging-Face-Repositorys funktionieren direkt;
 geschützte Repositorys benötigen weiterhin eine Freigabe und werden ohne
 Anmeldung nicht heruntergeladen.
