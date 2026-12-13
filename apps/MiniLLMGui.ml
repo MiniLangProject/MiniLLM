@@ -2744,7 +2744,7 @@ function main(args)
       if smokeMode == "--smoke-cancel" then prompt = "Write a long story about the history of the world in many chapters." end if
       if smokeMode == "--smoke-image" or smokeMode == "--smoke-audio" then
         kind = "image"
-        prompt = "What event does the newspaper headline describe? Answer briefly."
+        prompt = "What color is the square? Answer with one word."
         if smokeMode == "--smoke-audio" then kind = "audio" prompt = "Transcribe this audio." end if
         attached = try(_attachMedia(kind, smokeMediaPath))
         if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if

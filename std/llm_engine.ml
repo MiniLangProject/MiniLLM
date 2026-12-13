@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+package std.llm_engine
+
+import std.llm_gguf as gguf
+import std.llm_llama_cpu as llama
+import std.llm_qwen35_cpu as qwen
+import std.ds.hashmap as map
+import std.ds.list as lists
+import std.sort as sorting
+import std.math as math
+import std.random as random
+import std.string as strings
+import std.time as clock
+#if defined(MLLM_MINILANG_VULKAN)
+import std.llm_vulkan as vk
+#endif
+#if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
+import std.llm_qwen_vision as vision
+import std.llm_qwen_audio as asr
+#endif
+
+function _load(file)
+  architecture = file.scalar("general.architecture", "")
+  if architecture == "llama" then return llama.readModel(file) end if
+  if architecture == "qwen35" then return qwen.readModel(file) end if
+  if architecture == "qwen3vl" and strings.contains(file.scalar("tokenizer.chat_template", ""), "<asr_text>") then
+    return qwen.readAsrModel(file)
+  end if
+  return error(1793, "unsupported MiniLang CPU architecture: " + architecture)
+end function
+
+function open(path)
+  file = gguf.open(path)
+  model = try(_load(file))
+  closed = try(file.close())
+  if typeof(model) == "error" then return model end if
+  if typeof(closed) == "error" then return closed end if
+  return model
+end function
+
+struct Engine
+  model
+  compute
+  device
+  gpuBytes
+  projector
+  mediaKind
+
+  function attachProjector(path)
+#if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
+    if this.compute is void or not (this.model is qwen.QwenModel) then
+      return error(1796, "media inference requires a compatible Qwen model and Vulkan")
+    end if
+    if this.projector is not void then return error(1796, "reopen the model before replacing its projector") end if
+    if this.model.audioDecoder then
+      this.projector = asr.open(path, this.compute, this.model.width)
+      this.mediaKind = "audio"
+    else
+      if len(this.model.ropeSections) < 3 then return error(1796, "Qwen model lacks image position metadata") end if
+      this.projector = vision.open(path, this.compute, this.model.width)
+      this.mediaKind = "image"
+    end if
+    this.gpuBytes = this.compute.residentBytes
+    return true
+#else
+    return error(1796, "multimodal inference requires the Windows Vulkan build")
+#endif
+  end function
+
+  function close()
+    if this.compute is not void then this.compute.close() end if
+    this.compute = void
+    this.model = void
+    this.projector = void
+  end function
+end struct
+
+function openEngine(path, requireGpu, gpuLayers)
+  gpuRequested = requireGpu or gpuLayers > 0
+#if defined(MLLM_MINILANG_VULKAN)
+  model = open(path)
+  if gpuRequested then
+    compute = vk.open()
+    uploaded = try(model.upload(compute, gpuLayers))
+    if typeof(uploaded) == "error" then
+      compute.close()
+      return uploaded
+    end if
+    return Engine(model, compute, "Vulkan · " + compute.name, compute.residentBytes, void, "")
+  end if
+#else
+  if gpuRequested then return error(1793, "this build provides MiniLang CPU inference only") end if
+  model = open(path)
+#endif
+  return Engine(model, void, "CPU", 0, void, "")
+end function
+
+struct MediaPrompt
+  tokens
+  rotary
+  nextPosition
+end struct
+
+function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
+  pieces = strings.split(prompt, "<__media__>")
+  if len(pieces) != len(paths) + 1 then return error(1796, "media placeholders do not match attached files") end if
+  startToken = "<|vision_start|>"
+  endToken = "<|vision_end|>"
+  if mediaKind == "audio" then
+    startToken = "<|audio_start|>"
+    endToken = "<|audio_end|>"
+  end if
+  values = lists.List.new()
+  rotary = lists.List.new()
+  position = 0
+  for i = 0 to len(pieces) - 1
+    segment = pieces[i]
+    if i != 0 then segment = endToken + segment end if
+    if i < len(paths) then segment = segment + startToken end if
+    tokenIds = vocab.tokenize(segment, true)
+    for each id in tokenIds
+      values.add(id)
+      rotary.add(position)
+      position = position + 1
+    end for
+    if i < len(paths) then
+      projection = projector.encode(paths[i])
+      if mediaKind == "audio" then
+        for each embedding in projection.states
+          values.add(embedding)
+          rotary.add(position)
+          position = position + 1
+        end for
+      else
+        for j = 0 to len(projection.states) - 1
+          values.add(projection.states[j])
+          rotary.add([position, position + (j div projection.columns), position + (j % projection.columns)])
+        end for
+        position = position + math.max(projection.rows, projection.columns)
+      end if
+    end if
+  end for
+  return MediaPrompt(values.toArray(), rotary.toArray(), position)
+end function
+
+function _better(a, b)
+  if a[1] == b[1] then return a[0] < b[0] end if
+  return a[1] > b[1]
+end function
+
+function _sample(logits, recent, temperature, topK, topP, penalty, rng)
+  if penalty != 1.0 then
+    seen = map.HashMap.new()
+    start = recent.len() - 64
+    if start < 0 then start = 0 end if
+    for i = start to recent.len() - 1
+      token = recent.get(i)
+      if token < len(logits) and not seen.has(token) then
+        seen.set(token, true)
+        if logits[token] < 0 then
+          logits[token] = logits[token] * penalty
+        else
+          logits[token] = logits[token] / penalty
+        end if
+      end if
+    end for
+  end if
+  if temperature == 0 then return llama.greedy(logits) end if
+  candidates = array(len(logits))
+  for i = 0 to len(logits) - 1
+    candidates[i] = [i, logits[i]]
+  end for
+  sorted = sorting.sortFastBy(candidates, _better)
+  count = len(sorted)
+  if topK > 0 and topK < count then count = topK end if
+  maximum = sorted[0][1]
+  weights = array(count)
+  sum = 0.0
+  for i = 0 to count - 1
+    value = math.exp((sorted[i][1] - maximum) / temperature)
+    weights[i] = value
+    sum = sum + value
+  end for
+  limit = topP * sum
+  retained = 0.0
+  keep = 0
+  while keep < count and retained < limit
+    retained = retained + weights[keep]
+    keep = keep + 1
+  end while
+  sample = rng.nextFloat() * retained
+  for i = 0 to keep - 1
+    sample = sample - weights[i]
+    if sample <= 0 then return sorted[i][0] end if
+  end for
+  return sorted[keep - 1][0]
+end function
+
+// Generated byte-level BPE tokens can end in the middle of a UTF-8 code point.
+function _completePrefix(data)
+  index = 0
+  while index < len(data)
+    first = data[index]
+    width = 1
+    if first >= 194 and first < 224 then width = 2
+    else if first >= 224 and first < 240 then width = 3
+    else if first >= 240 and first < 245 then width = 4
+    else if first >= 128 then return error(1793, "invalid UTF-8 in generated token") end if
+    if width > len(data) - index then return index end if
+    j = 1
+    while j < width
+      if (data[index + j] & 192) != 128 then return error(1793, "invalid UTF-8 in generated token") end if
+      j = j + 1
+    end while
+    index = index + width
+  end while
+  return index
+end function
+
+struct Generation
+  decoder
+  vocabulary
+  context
+  timeout
+  stops
+  prompt
+  history
+  position
+  nextToken
+  limit
+  temperature
+  topK
+  topP
+  penalty
+  rng
+  started
+  ended
+  first
+  count
+  pendingBytes
+  pendingText
+  result
+  reason
+  projector
+  mediaKind
+  mediaPaths
+  rotary
+  nextPosition
+  cached
+  checkpoints
+  reused
+
+  function close()
+    this.decoder.close()
+  end function
+
+  function clearMedia()
+    this.mediaPaths = []
+    return true
+  end function
+
+  function addMedia(path)
+    if this.projector is void then return error(1796, "attach a compatible projector first") end if
+    if len(this.mediaPaths) >= 16 then return error(1796, "too many media files in prompt") end if
+    this.mediaPaths = this.mediaPaths + [path]
+    return true
+  end function
+
+  function _resetCache()
+    this.decoder.reset()
+    this.cached = lists.List.new()
+    this.checkpoints = []
+    return 0
+  end function
+
+  function _reuse(ids)
+    if this.cached.len() == 0 then return this._resetCache() end if
+    limit = math.min(this.cached.len(), len(ids) - 1)
+    prefix = 0
+    while prefix < limit and ids[prefix] == this.cached.get(prefix)
+      prefix = prefix + 1
+    end while
+    if prefix == 0 then return this._resetCache() end if
+    if prefix == this.decoder.position then return prefix end if
+    if this.decoder.canRewind() then
+      moved = this.decoder.rewind(prefix, void)
+    else
+      selected = void
+      for each entry in this.checkpoints
+        if entry[0] <= prefix then selected = entry end if
+      end for
+      if selected is void then return this._resetCache() end if
+      prefix = selected[0]
+      moved = this.decoder.rewind(prefix, selected[1])
+    end if
+    retained = []
+    for each entry in this.checkpoints
+      if entry[0] <= prefix then retained = retained + [entry] end if
+    end for
+    this.checkpoints = retained
+    this.cached = lists.List.new()
+    for i = 0 to prefix - 1
+      this.cached.add(ids[i])
+    end for
+    return prefix
+  end function
+
+  function _record(token)
+    if len(this.rotary) != 0 then return true end if
+    this.cached.add(token)
+    position = this.cached.len()
+    if position % 32 == 0 and not this.decoder.canRewind() then
+      checkpoint = this.decoder.checkpoint()
+      if checkpoint is not void then
+        entries = this.checkpoints
+        if len(entries) >= 4 then entries = [entries[1], entries[2], entries[3]] end if
+        this.checkpoints = entries + [[position, checkpoint]]
+      end if
+    end if
+    return true
+  end function
+
+  function configure(timeout, stops)
+    this.timeout = timeout
+    this.stops = stops
+  end function
+
+  function begin(prompt, limit, temperature, topK, topP, seed, penalty)
+    started = clock.ticks()
+    ids = void
+    rotary = []
+    nextPosition = 0
+    if len(this.mediaPaths) == 0 then
+      ids = this.vocabulary.tokenize(prompt, true)
+    else
+      prepared = _mediaPrompt(this.vocabulary, this.projector, this.mediaKind, prompt, this.mediaPaths)
+      ids = prepared.tokens
+      rotary = prepared.rotary
+      nextPosition = prepared.nextPosition
+    end if
+    if len(ids) == 0 or len(ids) > this.context - limit then
+      return error(1793, "prompt and requested output exceed the context window or prompt is empty")
+    end if
+    reused = 0
+    if len(rotary) == 0 then reused = this._reuse(ids)
+    else reused = this._resetCache() end if
+    this.prompt = ids
+    this.rotary = rotary
+    this.nextPosition = nextPosition
+    this.history = lists.List.new()
+    if reused > 0 then
+      for i = 0 to reused - 1
+        this.history.add(ids[i])
+      end for
+    end if
+    this.reused = reused
+    this.position = reused
+    this.nextToken = -1
+    this.limit = limit
+    this.temperature = temperature
+    this.topK = topK
+    this.topP = topP
+    this.penalty = penalty
+    this.rng = random.seeded(seed)
+    this.started = started
+    this.ended = -1
+    this.first = -1
+    this.count = 0
+    this.pendingBytes = bytes(0)
+    this.pendingText = ""
+    this.result = ""
+    this.reason = "none"
+    return true
+  end function
+
+  function finish(reason)
+    this.reason = reason
+    this.ended = clock.ticks()
+  end function
+
+  function _timedOut()
+    if this.timeout == 0 then return false end if
+    if clock.ticks() - this.started < this.timeout then return false end if
+    this.finish("timeout")
+    return true
+  end function
+
+  function _takeText(flush)
+    text = this.pendingText
+    endAt = len(text)
+    stopFound = false
+    for each stop in this.stops
+      index = strings.indexOf(text, stop, 0)
+      if index >= 0 and index < endAt then
+        endAt = index
+        stopFound = true
+      end if
+    end for
+    if stopFound then
+      this.finish("stop")
+    else if not flush then
+      hold = 0
+      for each stop in this.stops
+        size = len(stop) - 1
+        if size > len(text) then size = len(text) end if
+        while size > hold
+          if strings.endsWith(text, strings.substr(stop, 0, size)) then
+            hold = size
+            break
+          end if
+          size = size - 1
+        end while
+      end for
+      endAt = endAt - hold
+    end if
+    piece = strings.substr(text, 0, endAt)
+    this.pendingText = ""
+    if this.reason == "none" then this.pendingText = strings.substr(text, endAt, len(text) - endAt) end if
+    if piece == "" then return end if
+    this.result = this.result + piece
+    return piece
+  end function
+
+  function next()
+    if this.ended >= 0 then return this._takeText(true) end if
+    while this.ended < 0
+      if this._timedOut() then break end if
+      logits = void
+      if this.position < len(this.prompt) then
+        token = this.prompt[this.position]
+        if typeof(token) == "int" then this.history.add(token) end if
+        this.position = this.position + 1
+        if len(this.rotary) != 0 then
+          logits = this.decoder.forwardAt(token, this.rotary[this.position - 1], this.position == len(this.prompt))
+        else
+          logits = this.decoder.forward(token, this.position == len(this.prompt))
+          recorded = this._record(token)
+        end if
+        if this.position < len(this.prompt) then continue end if
+      else
+        if len(this.rotary) != 0 then
+          logits = this.decoder.forwardAt(this.nextToken, this.nextPosition, true)
+          this.nextPosition = this.nextPosition + 1
+        else
+          logits = this.decoder.forward(this.nextToken, true)
+          recorded = this._record(this.nextToken)
+        end if
+      end if
+      if this.ended >= 0 or this._timedOut() then break end if
+      token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng)
+      if this.vocabulary.isEnding(token) then
+        this.finish("eog")
+        break
+      end if
+      if this.first < 0 then this.first = clock.ticks() - this.started end if
+      this.count = this.count + 1
+      this.nextToken = token
+      this.history.add(token)
+      raw = this.pendingBytes + this.vocabulary.piece(token)
+      complete = _completePrefix(raw)
+      this.pendingBytes = slice(raw, complete, len(raw) - complete)
+      if complete > 0 then this.pendingText = this.pendingText + decode(slice(raw, 0, complete)) end if
+      if this.count >= this.limit then this.finish("max_tokens") end if
+      piece = this._takeText(this.ended >= 0)
+      if piece is not void then return piece end if
+    end while
+    return this._takeText(true)
+  end function
+
+  function elapsed()
+    if this.started < 0 then return 0 end if
+    ending = this.ended
+    if ending < 0 then ending = clock.ticks() end if
+    return ending - this.started
+  end function
+end struct
+
+function newGeneration(engine, context)
+  decoder = engine.model.newSession(context)
+  return Generation(decoder, engine.model.vocabulary, context, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0)
+end function

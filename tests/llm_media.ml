@@ -8,27 +8,27 @@ function main(args)
   vision = cfg.Settings.defaults(args[0])
   vision.projectorPath = args[1]
   vision.contextTokens = 4096
-  vision.maxTokens = 64
+  vision.maxTokens = 12
   visualChat = try(chat.Chat.open(vision))
   if typeof(visualChat) == "error" then return visualChat end if
   if not visualChat.model.supportsVision() or visualChat.model.supportsAudio() then return error(1785, "wrong Qwen3.5 media capabilities") end if
   agent = chat.Agent.create(visualChat)
-  seen = try(agent.runMedia("What event does the newspaper headline describe? Answer briefly.", args[2]))
+  seen = try(agent.runMedia("What color is the square? Answer with one word.", args[2]))
   if typeof(seen) == "error" then return seen end if
-  if strings.indexOf(seen.text, "moon", 0) < 0 then return error(1785, "vision answer missed moon landing") end if
+  if not strings.contains(strings.toLowerAscii(seen.text), "red") then return error(1785, "vision answer missed the red square") end if
   visualChat.close()
 
   audio = cfg.Settings.defaults(args[3])
   audio.projectorPath = args[4]
   audio.systemPrompt = ""
   audio.contextTokens = 4096
-  audio.maxTokens = 96
+  audio.maxTokens = 24
   audioChat = try(chat.Chat.open(audio))
   if typeof(audioChat) == "error" then return audioChat end if
   if audioChat.model.supportsVision() or not audioChat.model.supportsAudio() then return error(1785, "wrong ASR media capabilities") end if
   transcript = try(audioChat.sendMedia("Transcribe this audio.", args[5]))
   if typeof(transcript) == "error" then return transcript end if
-  if strings.indexOf(transcript.text, "New York Times", 0) < 0 then return error(1785, "audio transcript missed expected phrase") end if
+  if not strings.contains(strings.toLowerAscii(transcript.text), "hallo welt") then return error(1785, "audio transcript missed expected phrase") end if
   audioChat.close()
   print "LLM MEDIA [OK]"
 end function

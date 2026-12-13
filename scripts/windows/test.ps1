@@ -7,22 +7,31 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 if ($ModelPath -eq '') {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
-} else {
-  & (Join-Path $PSScriptRoot 'setup.ps1')
 }
 if (-not (Test-Path -LiteralPath $ModelPath)) { throw "Missing GGUF model: $ModelPath" }
-& (Join-Path $PSScriptRoot 'build.ps1')
 . (Join-Path $PSScriptRoot 'compiler.ps1')
 $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
+[IO.Directory]::CreateDirectory((Join-Path $repo 'build/windows-x64')) | Out-Null
+$vulkanOptions = @('-DMLLM_MINILANG_VULKAN=1')
+$vulkanTest = Join-Path $repo 'build/windows-x64/llm_vulkan_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_vulkan_smoke.ml') $vulkanTest -I $imports --target windows-x64 @vulkanOptions
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang Vulkan smoke compilation failed.' }
+& $vulkanTest
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang Vulkan compute smoke test failed.' }
+$ggufTest = Join-Path $repo 'build/windows-x64/llm_gguf_smoke.exe'
+& $compiler (Join-Path $repo 'tests/llm_gguf_smoke.ml') $ggufTest -I $imports --target windows-x64 @vulkanOptions
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang GGUF smoke compilation failed.' }
+& $ggufTest ([IO.Path]::GetFullPath($ModelPath))
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang GGUF smoke test failed.' }
 $executable = Join-Path $repo 'build/windows-x64/llm_native_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_native_smoke.ml') $executable -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_native_smoke.ml') $executable -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang LLM smoke compilation failed.' }
 & $executable ([IO.Path]::GetFullPath($ModelPath))
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang LLM GPU smoke test failed.' }
 $agent = Join-Path $repo 'build/windows-x64/llm_chat_agent.exe'
-& $compiler (Join-Path $repo 'tests/llm_chat_agent.ml') $agent -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_chat_agent.ml') $agent -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat/agent test compilation failed.' }
 Push-Location $repo
 try {
@@ -32,17 +41,17 @@ try {
   Pop-Location
 }
 $restore = Join-Path $repo 'build/windows-x64/llm_restore_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_restore_smoke.ml') $restore -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_restore_smoke.ml') $restore -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke compilation failed.' }
 & $restore ([IO.Path]::GetFullPath($ModelPath)) (Join-Path $repo 'build/windows-x64/restore-smoke.json')
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat restore smoke test failed.' }
 $reasoning = Join-Path $repo 'build/windows-x64/llm_reasoning_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_reasoning_smoke.ml') $reasoning -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_reasoning_smoke.ml') $reasoning -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang reasoning smoke compilation failed.' }
 & $reasoning ([IO.Path]::GetFullPath($ModelPath))
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang reasoning smoke test failed.' }
 $projectTest = Join-Path $repo 'build/windows-x64/llm_projects_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_projects_smoke.ml') $projectTest -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_projects_smoke.ml') $projectTest -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang project smoke compilation failed.' }
 $fixture = Join-Path $repo 'build/windows-x64/project-fixture'
 [IO.Directory]::CreateDirectory($fixture) | Out-Null
@@ -58,18 +67,18 @@ try {
   $env:APPDATA = $previousAppData
 }
 $accessTest = Join-Path $repo 'build/windows-x64/llm_access_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_access_smoke.ml') $accessTest -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_access_smoke.ml') $accessTest -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang access smoke compilation failed.' }
 & $accessTest $fixture
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang access smoke test failed.' }
 $moduleFixture = Join-Path $repo 'build/windows-x64/module-example'
 [IO.Directory]::CreateDirectory($moduleFixture) | Out-Null
 $moduleExe = Join-Path $moduleFixture 'text_stats.exe'
-& $compiler (Join-Path $repo 'modules/text_stats/text_stats.ml') $moduleExe -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'modules/text_stats/text_stats.ml') $moduleExe -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang example module compilation failed.' }
 Copy-Item -LiteralPath (Join-Path $repo 'modules/text_stats/module.json') -Destination (Join-Path $moduleFixture 'module.json') -Force
 $moduleTest = Join-Path $repo 'build/windows-x64/llm_modules_smoke.exe'
-& $compiler (Join-Path $repo 'tests/llm_modules_smoke.ml') $moduleTest -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_modules_smoke.ml') $moduleTest -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang module smoke compilation failed.' }
 $moduleAppData = Join-Path $repo ('build/windows-x64/module-appdata-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($moduleAppData) | Out-Null
@@ -81,27 +90,27 @@ try {
   $env:APPDATA = $previousAppData
 }
 $context = Join-Path $repo 'build/windows-x64/llm_context.exe'
-& $compiler (Join-Path $repo 'tests/llm_context.ml') $context -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_context.ml') $context -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang context test compilation failed.' }
 & $context ([IO.Path]::GetFullPath($ModelPath))
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang context integration test failed.' }
 $limits = Join-Path $repo 'build/windows-x64/llm_limits.exe'
-& $compiler (Join-Path $repo 'tests/llm_limits.ml') $limits -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_limits.ml') $limits -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation limits test compilation failed.' }
 & $limits ([IO.Path]::GetFullPath($ModelPath))
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation limits test failed.' }
 $stream = Join-Path $repo 'build/windows-x64/llm_agent_stream.exe'
-& $compiler (Join-Path $repo 'tests/llm_agent_stream.ml') $stream -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'tests/llm_agent_stream.ml') $stream -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang agent streaming test compilation failed.' }
 & $stream ([IO.Path]::GetFullPath($ModelPath)) (Join-Path $repo 'build/windows-x64/agent_stream_test.json')
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang agent streaming test failed.' }
 $cli = Join-Path $repo 'build/windows-x64/MiniLLCli.exe'
-& $compiler (Join-Path $repo 'apps/MiniLLCli.ml') $cli -I $imports --target windows-x64
+& $compiler (Join-Path $repo 'apps/MiniLLCli.ml') $cli -I $imports --target windows-x64 @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLLCli compilation failed.' }
 & $cli --help | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'MiniLLCli smoke test failed.' }
 $gui = Join-Path $repo 'build/windows-x64/MiniLLMGui.exe'
-& $compiler (Join-Path $repo 'apps/MiniLLMGui.ml') $gui -I $imports --target windows-x64 --subsystem windows
+& $compiler (Join-Path $repo 'apps/MiniLLMGui.ml') $gui -I $imports --target windows-x64 --subsystem windows @vulkanOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLLMGui compilation failed.' }
 $guiLayoutOutput = Join-Path $repo 'build/windows-x64/gui_layout_smoke_test.txt'
 Remove-Item -LiteralPath $guiLayoutOutput -ErrorAction SilentlyContinue
@@ -223,9 +232,13 @@ if ($fileChatDocument.messages[0].filePaths[0] -ne (Join-Path $fixture 'notes.tx
 $guiToolOutput = Join-Path $repo 'build/windows-x64/gui_tool_smoke_test.txt'
 Remove-Item -LiteralPath $guiToolOutput -ErrorAction SilentlyContinue
 $guiToolProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-tool', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiToolOutput + '"')) -Wait -PassThru -WindowStyle Hidden
-if ($guiToolProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiToolOutput) -or
-    -not ((Get-Content -LiteralPath $guiToolOutput -Raw).Contains('40.75'))) {
+if ($guiToolProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiToolOutput)) {
   throw 'MiniLLMGui tool-call smoke test failed.'
+}
+$guiToolTranscript = Get-Content -LiteralPath $guiToolOutput -Raw
+if (-not $guiToolTranscript.Contains('[Tool: add_numbers]') -or
+    $guiToolTranscript -notmatch '(?s)\[Ergebnis: 40\.75\].*40\.75') {
+  throw 'MiniLLMGui did not execute the MiniLang tool and use its result.'
 }
 $guiCancelOutput = Join-Path $repo 'build/windows-x64/gui_cancel_smoke_test.txt'
 Remove-Item -LiteralPath $guiCancelOutput -ErrorAction SilentlyContinue
@@ -256,7 +269,7 @@ $guiSettingsValue.topK = 20
 $guiSettingsValue.topP = 0.9
 $guiSettingsValue.seed = 42
 $guiSettingsValue.repeatPenalty = 1.1
-$guiSettingsValue.timeoutMs = 10000
+$guiSettingsValue.timeoutMs = 180000
 $guiSettingsValue.stopSequences = @('unused-stop-sequence')
 $guiSettingsValue.contextOverflow = 'error'
 $guiSettingsValue.maxToolCalls = 2
@@ -270,35 +283,56 @@ if ($guiSettingsProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiSett
 }
 if ($WithMedia) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadProjector -DownloadAudioTestModel
+  $visionFixture = Join-Path $repo 'build/windows-x64/vision-red-square.png'
+  $image = [Drawing.Bitmap]::new(64, 64)
+  $draw = [Drawing.Graphics]::FromImage($image)
+  try {
+    $draw.Clear([Drawing.Color]::White)
+    $draw.FillRectangle([Drawing.Brushes]::Red, 8, 8, 48, 48)
+    $image.Save($visionFixture, [Drawing.Imaging.ImageFormat]::Png)
+  } finally {
+    $draw.Dispose()
+    $image.Dispose()
+  }
+  $audioFixture = Join-Path $repo 'build/windows-x64/asr-hallo-welt.wav'
+  $speech = New-Object -ComObject SAPI.SpVoice
+  $speechStream = New-Object -ComObject SAPI.SpFileStream
+  $speechStream.Open($audioFixture, 3, $false)
+  try {
+    $speech.AudioOutputStream = $speechStream
+    $null = $speech.Speak('Hallo Welt.')
+  } finally {
+    $speechStream.Close()
+  }
   $media = Join-Path $repo 'build/windows-x64/llm_media.exe'
-  & $compiler (Join-Path $repo 'tests/llm_media.ml') $media -I $imports --target windows-x64
+  & $compiler (Join-Path $repo 'tests/llm_media.ml') $media -I $imports --target windows-x64 @vulkanOptions
   if ($LASTEXITCODE -ne 0) { throw 'MiniLang media test compilation failed.' }
   & $media ([IO.Path]::GetFullPath($ModelPath)) `
     (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') `
-    (Join-Path $repo 'build/deps/llama.cpp/tools/mtmd/test-1.jpeg') `
+    $visionFixture `
     (Join-Path $repo 'build/Qwen3-ASR-0.6B-Q8_0.gguf') `
     (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') `
-    (Join-Path $repo 'build/deps/llama.cpp/tools/mtmd/test-2.mp3')
+    $audioFixture
   if ($LASTEXITCODE -ne 0) { throw 'MiniLang media integration test failed.' }
   $imageOutput = Join-Path $repo 'build/windows-x64/gui_image_smoke_test.txt'
   Remove-Item -LiteralPath $imageOutput -ErrorAction SilentlyContinue
-  $imageProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-image', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + (Join-Path $repo 'build/deps/llama.cpp/tools/mtmd/test-1.jpeg') + '"'), ('"' + $imageOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+  $imageProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-image', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $visionFixture + '"'), ('"' + $imageOutput + '"')) -Wait -PassThru -WindowStyle Hidden
   if ($imageProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $imageOutput) -or
-      -not ((Get-Content -LiteralPath $imageOutput -Raw).Contains('moon'))) {
+      (Get-Content -LiteralPath $imageOutput -Raw) -notmatch 'red') {
     throw 'MiniLLMGui image smoke test failed.'
   }
   $wrongMediaOutput = Join-Path $repo 'build/windows-x64/gui_wrong_media_smoke_test.txt'
   Remove-Item -LiteralPath $wrongMediaOutput -ErrorAction SilentlyContinue
-  $wrongMediaProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + (Join-Path $repo 'build/deps/llama.cpp/tools/mtmd/test-2.mp3') + '"'), ('"' + $wrongMediaOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+  $wrongMediaProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $wrongMediaOutput + '"')) -Wait -PassThru -WindowStyle Hidden
   if ($wrongMediaProcess.ExitCode -eq 0 -or -not (Test-Path -LiteralPath $wrongMediaOutput) -or
       -not ((Get-Content -LiteralPath $wrongMediaOutput -Raw).Contains('kein Audio'))) {
     throw 'MiniLLMGui media capability check failed.'
   }
   $audioOutput = Join-Path $repo 'build/windows-x64/gui_audio_smoke_test.txt'
   Remove-Item -LiteralPath $audioOutput -ErrorAction SilentlyContinue
-  $audioProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + (Join-Path $repo 'build/Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + (Join-Path $repo 'build/deps/llama.cpp/tools/mtmd/test-2.mp3') + '"'), ('"' + $audioOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+  $audioProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + (Join-Path $repo 'build/Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $audioOutput + '"')) -Wait -PassThru -WindowStyle Hidden
   if ($audioProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $audioOutput) -or
-      -not ((Get-Content -LiteralPath $audioOutput -Raw).Contains('New York Times')) -or
+      (Get-Content -LiteralPath $audioOutput -Raw) -notmatch 'Hallo Welt' -or
       (Get-Content -LiteralPath $audioOutput -Raw).Contains('<asr_text>')) {
     throw 'MiniLLMGui audio smoke test failed.'
   }

@@ -11,15 +11,17 @@ Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
 | Verzeichnis | Inhalt |
 | --- | --- |
 | `std/` | MiniLang-Module für Modelle, Chat/Agent, Rechte, Erweiterungen, Projekte, Settings und Downloads |
-| `native/` | C++-Bridge und C-ABI für `llama.cpp` |
 | `apps/` | Windows-GUI und Terminal-Chat in MiniLang |
 | `scripts/` | Build-, Start- und Testskripte für Windows und Linux |
 | `examples/` | Beispielkonfigurationen |
 | `modules/` | Beispiel für ein natives MiniLang-Agentenmodul |
 | `tests/` | LLM-spezifische Integrationstests |
 
-`std.llm` lädt GGUF-Gewichte über eine versionierte C-ABI direkt in den
-MiniLang-Prozess. Die Bridge verwendet `llama.cpp` b12870 und `libmtmd`.
+`std.llm` liest GGUF und führt Modelle direkt im MiniLang-Prozess aus.
+Tokenizer, CPU-Inferenz und Sampling sind in MiniLang implementiert. Die
+Vulkan-Kernels werden ebenfalls aus MiniLang als SPIR-V erzeugt. Unter
+Windows lesen Systemcodecs Bilder und Audio ein. Build und Laufzeit arbeiten
+ohne `llama.cpp`, GGML und `libmtmd`.
 `std.llm_chat` bietet Chat, Agenten und Tool Calls. Tool Handler und optionale
 Freigaben sind MiniLang-Funktionen. Es gibt keinen Python-Prozess und keinen
 Modellserver.
@@ -111,6 +113,10 @@ Das Fenster wird aus [MiniLLMGui.ml](apps/MiniLLMGui.ml) für das
 Windows-Subsystem gebaut. Ein passendes Modell wird über „Modell laden“ in den
 Prozess geladen. „Demo-Tool“ registriert das MiniLang-Beispiel `add_numbers`
 beim Laden des Modells. Die GUI ist derzeit Windows-spezifisch.
+Der Standardbuild nutzt den installierten Vulkan-Treiber. `-CpuOnly` baut
+die Anwendung für Systeme ohne Vulkan und unterstützt dort Textmodelle. Die
+CPU-GUI speichert ihre Modell- und Tuningwerte in `settings-cpu.json` im
+selben AppData-Ordner.
 Für die optionalen GPU- und Medientests: `scripts/windows/test.ps1 -WithMedia`.
 Der zusätzliche Live-Downloadtest mit einer kleinen öffentlichen GGUF-Datei
 wird über `scripts/windows/test.ps1 -WithHubDownload` aktiviert.
@@ -128,7 +134,7 @@ Unter Windows x64 mit Vulkan-GPU:
 ```
 
 Das Startskript lädt das Qwen3.5-2B-Q4_K_M-Testmodell bei Bedarf und baut
-die Bridge und `MiniLLCli.exe`. `-ModelPath` und `-ProjectorPath` erlauben eigene
+`MiniLLCli.exe`. `-ModelPath` und `-ProjectorPath` erlauben eigene
 GGUF-Dateien. Die CLI streamt Text standardmäßig. Im Chat: `/reset`, `/exit`,
 `/image DATEI | FRAGE`, `/audio DATEI | FRAGE`, `/save DATEI`, `/load DATEI`
 und `/stats`. Mit `/system TEXT` ändert man den System-Prompt für die nächste
@@ -140,16 +146,14 @@ der Agent streamt dann auch Tool-Aufrufe und Tool-Ergebnisse.
 Unter Linux x64 (CPU-Backend):
 
 ```bash
-bash scripts/linux/build.sh
-MINILANG_HOME=/pfad/zu/MiniLangCompilerML bash scripts/linux/build_cli.sh
-LD_LIBRARY_PATH=build/linux-x64 build/linux-x64/MiniLLCli \
+MINILANG_HOME=/pfad/zu/MiniLangCompilerML bash scripts/linux/build.sh
+build/linux-x64/MiniLLCli \
   --model build/Qwen_Qwen3.5-2B-Q4_K_M.gguf --cpu
 ```
 
-Für Linux-GPU-Builds `MLLM_BACKEND=vulkan` oder `MLLM_BACKEND=cuda` vor
-`build.sh` setzen. Das Ausgabeverzeichnis heißt dann `linux-x64-vulkan` bzw.
-`linux-x64-cuda`. Vulkan benötigt Vulkan-Headers und `glslc`, CUDA das CUDA
-Toolkit. Das passende Backend-Plugin wird mit dem Paket ausgeliefert.
+Für Linux-GPU-Builds `MLLM_BACKEND=vulkan` vor `build.sh` setzen. Das
+Ausgabeverzeichnis heißt dann `linux-x64-vulkan`. Zur Laufzeit werden der
+Vulkan-Loader und ein kompatibler GPU-Treiber benötigt.
 `requireGpu=true` meldet einen Fehler, wenn keine geeignete GPU sichtbar ist;
 `--cpu` erzwingt einen CPU-Lauf.
 
@@ -235,11 +239,11 @@ ein String-Array.
 
 | Einstellung | Standard | Wirkung |
 | --- | ---: | --- |
-| `requireGpu` | `true` | GPU verlangen |
+| `requireGpu` | `true` bei Vulkan-Builds | GPU verlangen |
 | `gpuLayers` | `-1` | Alle unterstützten Layer auslagern; `0` = CPU |
 | `contextTokens` | `4096` | Maximaler Kontext |
-| `batchTokens` | `512` | Größe der Prompt-Batches |
-| `threads` | `0` | Native Voreinstellung |
+| `batchTokens` | `512` | Kompatibles Settings-Feld für Prompt-Batches |
+| `threads` | `0` | Kompatibles Settings-Feld für die Worker-Anzahl |
 | `maxTokens` | `256` | Maximale Antwortlänge |
 | `timeoutMs` | `0` | Zeitgrenze pro Generierung; `0` = aus |
 | `stopSequences` | `[]` | Bis zu 16 Stop-Sequenzen, die nicht ausgegeben werden |
@@ -264,16 +268,16 @@ Die Tokenrate misst die Dekodierung nach dem ersten Token; sie zieht dessen
 Vorlaufzeit von der Gesamtzeit ab. Bei nur einem Ausgabetoken wird die gesamte
 Antwortzeit verwendet.
 
-Bei reinen Textturns wird ein gemeinsames Prompt-Präfix im nativen KV-Zustand
-wiederverwendet. Bild- und Audioverläufe werden zurzeit vollständig erneut
+Bei reinen Textturns verwendet MiniLLM passende Präfixe im KV-Zustand erneut.
+Bei Qwen3.5 auf Vulkan speichert die Engine zusätzlich bis zu vier
+Wiederaufsetzpunkte für den rekurrenten Zustand. Bild- und Audioverläufe werden vollständig erneut
 evaluiert. Die Kontextstrategie entfernt alte Turns erst, wenn der neue
 Prompt nicht mehr passt. Tool-Parameter können `string`, `number`, `integer`,
 `boolean`, `object` oder `array` sein. Namen, Typen, Pflichtparameter,
 Duplikate und Größen werden vor dem Handler geprüft. Tool-Ergebnisse dürfen
-keine Strukturmarker enthalten. Tool Calls werden mit `qwen35`, `qwen25`,
-`llama3` und `chatml` unterstützt. Das kleine Qwen2.5-Testmodell lässt bei
-gültigem JSON gelegentlich den schließenden `</tool_call>`-Tag weg; der Parser
-akzeptiert diesen konkreten Fall. Modellbefolgung hängt vom Modell und Prompt ab.
+keine Strukturmarker enthalten. Die Tool-Call-Parser unterstützen `qwen35`,
+`qwen25`, `llama3` und `chatml`. Ob ein geladenes Modell einen Tool Call
+erzeugt, hängt vom Modell und Prompt ab.
 
 ## Modelle und Tests
 
@@ -293,23 +297,24 @@ System-Prompt, Qwen3.5-Reasoning, JSON/XML, KV-Wiederverwendung und
 Kontextkürzung. `-WithMedia` lädt zusätzlich den
 [Qwen3.5-Bildprojektor](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/mmproj-Qwen_Qwen3.5-2B-bf16.gguf)
 und [Qwen3-ASR-0.6B mit Audioprojektor](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF).
-Die Modelle liegen nur im ignorierten `build/`-Verzeichnis. Das
-Llama-3-Profil wurde zusätzlich mit
-[Llama-3.2-1B-Instruct-Q4_K_M](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf)
-auf Windows und Linux geprüft.
-Die Linux-CLI verarbeitete außerdem die Bild- und Audio-Testdateien auf der CPU;
-der Bildlauf dauerte dort deutlich länger als mit der Windows-GPU.
+Das Testskript erzeugt das Bild eines roten Quadrats und eine kurze
+Sprachdatei. Heruntergeladene Modelle und erzeugte Testdateien liegen im
+ignorierten `build/`-Verzeichnis.
 
-Die Windows-Bridge nutzt das Vulkan-Release von
-[llama.cpp b12870](https://github.com/ggml-org/llama.cpp/releases/tag/b12870).
-Auf einer RTX 5080 meldete der Qwen-Test rund 1,324 GB zusätzliche
-GPU-Belegung für Modellgewichte. Dieser Wert ist eine Backend-Schätzung;
-Kontext und Projektor benötigen zusätzlichen Speicher. Linux baut
-standardmäßig ein portables CPU-Backend; Vulkan und CUDA sind auswählbar.
-Mehrere Sessions pro Modell können auf verschiedenen Threads laufen. Native
-Modelloperationen werden serialisiert. Ein Session-Handle braucht genau einen
-aktiven Aufrufer; Handles während anderer Aufrufe zu schließen ist nicht
-unterstützt.
+Die Engine unterstützt Llama 3 mit GPT-2-BPE, Qwen3.5 und Qwen3-ASR. Der
+GGUF-Loader liest Float32, Float16, BFloat16, Q4_0, Q8_0, Q4_K, Q5_K und
+Q6_K. Der Bildpfad erwartet den Qwen3.5-Projektor, die Transkription den
+Qwen3-ASR-Projektor. Diese beiden Medienpfade sind unter Windows mit Vulkan
+verfügbar. Der Bildencoder skaliert auf maximal 192 Pixel Kantenlänge.
+Der Audiodecoder verarbeitet bis zu 30 Sekunden pro Datei und nutzt die
+verfügbaren Windows-Codecs, beispielsweise für WAV und MP3.
+
+Das Vulkan-Backend hält die quantisierten Matrizen in für den Host
+abbildbarem Gerätespeicher. Auf diskreten GPUs kann dafür Resizable BAR
+erforderlich sein. KV-Cache, Temporärpuffer und Projektor brauchen
+zusätzlichen Speicher. Die CPU-Inferenz ist eine skalare Referenz. Batch-
+und Thread-Einstellungen werden weiterhin eingelesen, der Decoder verarbeitet
+Tokens sequenziell. Ein Session-Handle braucht genau einen aktiven Aufrufer.
 
 ## Pakete
 
@@ -324,13 +329,11 @@ bash scripts/linux/package.sh                 # CPU-Build
 MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan-Build
 ```
 
-Die Archive unter `build/packages/` enthalten CLI, Bridge, benötigte Shared
-Libraries sowie die Lizenzen von MiniLLM und `llama.cpp`. GGUF-Modelle und
-Projektoren sind wegen Größe und eigener Modelllizenzen nicht enthalten.
+Die Archive unter `build/packages/` enthalten die jeweiligen Programme und
+die MiniLLM-Lizenz. GGUF-Modelle und Projektoren werden separat bezogen.
 
 Aktuelle Grenzen: Bild und Audio werden nur aus Dateien eingelesen;
 Video, Audioausgabe und Bildgenerierung fehlen. Text-KV-Wiederverwendung
 gilt nicht für multimodale Turns. Automatische Modell-Template-Erkennung
 unterstützt die oben genannten Profile; andere Modelle benötigen ein
-explizit passendes Profil. Die `libmtmd`-Schnittstelle bleibt durch die
-gepinnte `llama.cpp`-Version gekapselt.
+explizit passendes Profil und eine von der Engine unterstützte Architektur.

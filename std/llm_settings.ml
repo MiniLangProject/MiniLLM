@@ -38,7 +38,11 @@ struct Settings
   reasoningMode
 
   static function defaults(modelPath = "")
+#if defined(MLLM_MINILANG_VULKAN)
     return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto")
+#else
+    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto")
+#endif
   end function
 
   function toJson()

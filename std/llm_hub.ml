@@ -59,7 +59,11 @@ end function
 function settingsPath()
   base = try(appDirectory())
   if typeof(base) == "error" then return base end if
+#if defined(MLLM_CPU_GUI)
+  return path.join(base, "settings-cpu.json")
+#else
   return path.join(base, "settings.json")
+#endif
 end function
 
 function ensureDirectories()

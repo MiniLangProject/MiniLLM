@@ -6,6 +6,7 @@ param(
   [string]$SettingsPath = '',
   [string]$CompilerRoot = '',
   [switch]$DemoTools,
+  [switch]$CpuOnly,
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$ChatOptions
 )
@@ -20,22 +21,17 @@ if ($ModelPath -eq '' -and $SettingsPath -eq '') {
   $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
 } elseif ($ModelPath -eq '' -and $usingExampleSettings) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
-} else {
-  & (Join-Path $PSScriptRoot 'setup.ps1')
 }
-& (Join-Path $PSScriptRoot 'build.ps1')
-. (Join-Path $PSScriptRoot 'compiler.ps1')
-$compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
-$compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
-$imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
-$executable = Join-Path $repo 'build/windows-x64/MiniLLCli.exe'
-& $compiler (Join-Path $repo 'apps/MiniLLCli.ml') $executable -I $imports --target windows-x64
-if ($LASTEXITCODE -ne 0) { throw 'MiniLang chat CLI compilation failed.' }
+& (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -CpuOnly:$CpuOnly
+$outputFolder = 'build/windows-x64'
+if ($CpuOnly) { $outputFolder = 'build/windows-x64-cpu' }
+$executable = Join-Path $repo "$outputFolder/MiniLLCli.exe"
 $arguments = @()
 if ($SettingsPath -ne '') { $arguments += @('--settings', [IO.Path]::GetFullPath($SettingsPath)) }
 if ($ModelPath -ne '') { $arguments += @('--model', [IO.Path]::GetFullPath($ModelPath)) }
 if ($ProjectorPath -ne '') { $arguments += @('--projector', [IO.Path]::GetFullPath($ProjectorPath)) }
 if ($DemoTools) { $arguments += '--demo-tools' }
+if ($CpuOnly) { $arguments += '--cpu' }
 if ($ChatOptions) { $arguments += $ChatOptions }
 Push-Location $repo
 try {

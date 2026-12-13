@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: Apache-2.0
+package std.llm_qwen35_cpu
+
+import std.array as arrays
+import std.llm_gguf as gguf
+import std.llm_tensor as tensor
+import std.llm_tokenizer as tokenizer
+import std.llm_llama_cpu as cpu
+import std.math as math
+
+const QWEN_ERROR = 1794
+
+struct DenseAttention
+  gated
+  queryGate
+  key
+  value
+  queryNorm
+  keyNorm
+  output
+end struct
+
+struct DeltaAttention
+  convWidth
+  keyHeads
+  valueHeads
+  headWidth
+  qkv
+  gate
+  alpha
+  beta
+  dt
+  decay
+  convolution
+  norm
+  output
+  compute
+end struct
+
+struct Layer
+  linear
+  attentionNorm
+  attention
+  feedForwardNorm
+  gate
+  up
+  down
+end struct
+
+struct DeltaCache
+  history
+  weights
+  accelerator
+end struct
+
+struct DeltaCheckpoint
+  history
+  recurrent
+end struct
+
+struct QwenModel
+  audioDecoder
+  vocabulary
+  template
+  width
+  headWidth
+  headCount
+  kvHeadCount
+  contextLimit
+  epsilon
+  rope
+  ropeSections
+  layers
+  embedding
+  finalNorm
+  output
+
+  function upload(compute, gpuLayers)
+    start = len(this.layers) - gpuLayers
+    if gpuLayers < 0 or start < 0 then start = 0 end if
+    for i = start to len(this.layers) - 1
+      layer = this.layers[i]
+      attention = layer.attention
+      matrices = [layer.gate, layer.up, layer.down, attention.output]
+      if layer.linear then
+        matrices = matrices + [attention.qkv, attention.gate, attention.alpha, attention.beta]
+        attention.compute = compute
+      else
+        matrices = matrices + [attention.queryGate, attention.key, attention.value]
+      end if
+      for each weights in matrices
+        uploaded = weights.upload(compute, false)
+      end for
+    end for
+    if start == 0 then
+      uploaded = this.output.upload(compute, true)
+    end if
+    return true
+  end function
+
+  function newSession(context)
+    if typeof(context) != "int" or context < 1 or context > this.contextLimit then
+      return error(QWEN_ERROR, "invalid Qwen context size")
+    end if
+    states = array(len(this.layers))
+    for i = 0 to len(states) - 1
+      layer = this.layers[i]
+      if layer.linear then
+        delta = layer.attention
+        accelerator = void
+        weights = void
+        if delta.compute is not void then
+          accelerator = try(delta.compute.prepareDelta(delta.headWidth, delta.valueHeads))
+          if typeof(accelerator) == "error" then
+            _closeState(this.layers, states)
+            return accelerator
+          end if
+        else
+          weights = array(delta.valueHeads * delta.headWidth * delta.headWidth, 0.0)
+        end if
+        states[i] = DeltaCache(array(delta.convWidth - 1), weights, accelerator)
+      else
+        states[i] = cpu.LayerCache(array(context), array(context))
+      end if
+    end for
+    return QwenSession(this, states, context, 0)
+  end function
+end struct
+
+struct QwenSession
+  model
+  states
+  capacity
+  position
+
+  function forward(token, wantLogits)
+    return this.forwardAt(token, this.position, wantLogits)
+  end function
+
+  function forwardAt(input, rotary, wantLogits)
+    if this.position >= this.capacity then return error(QWEN_ERROR, "Qwen context is full") end if
+    model = this.model
+    hidden = void
+    if typeof(input) == "array" then
+      if len(input) != model.width then return error(QWEN_ERROR, "invalid image embedding width") end if
+      hidden = arrays.slice(input, 0, len(input))
+    else
+      hidden = model.embedding.row(input)
+    end if
+    for i = 0 to len(model.layers) - 1
+      layer = model.layers[i]
+      input = tensor.rmsNorm(hidden, layer.attentionNorm, model.epsilon)
+      projected = void
+      if layer.linear then
+        projected = _delta(layer.attention, this.states[i], input, this.position, model.epsilon)
+      else
+        projected = _dense(model, layer.attention, this.states[i], input, this.position, rotary)
+      end if
+      cpu.addResidual(hidden, projected)
+      cpu.feedForward(layer, hidden, model.epsilon)
+    end for
+    if wantLogits then
+      normalized = tensor.rmsNorm(hidden, model.finalNorm, model.epsilon)
+      logits = model.output.multiply(normalized)
+      this.position = this.position + 1
+      return logits
+    end if
+    this.position = this.position + 1
+    return true
+  end function
+
+  function reset()
+    // At position zero the causal convolution and recurrent matrix start empty.
+    this.position = 0
+    return true
+  end function
+
+  function canRewind()
+    return this.model.audioDecoder
+  end function
+
+  function checkpoint()
+    copied = array(len(this.states))
+    for i = 0 to len(this.states) - 1
+      if this.model.layers[i].linear then
+        state = this.states[i]
+        if state.accelerator is void then return end if
+        history = arrays.slice(state.history, 0, len(state.history))
+        copied[i] = DeltaCheckpoint(history, state.accelerator.snapshot())
+      end if
+    end for
+    return copied
+  end function
+
+  function rewind(position, checkpoint)
+    if not this.canRewind() then
+      for i = 0 to len(this.states) - 1
+        if this.model.layers[i].linear then
+          state = this.states[i]
+          saved = checkpoint[i]
+          restored = state.accelerator.restore(saved.recurrent)
+          state.history = arrays.slice(saved.history, 0, len(saved.history))
+        end if
+      end for
+    end if
+    this.position = position
+    return true
+  end function
+
+  function close()
+    _closeState(this.model.layers, this.states)
+    this.states = []
+  end function
+end struct
+
+function _closeState(layers, states)
+  for i = 0 to len(layers) - 1
+    state = states[i]
+    if layers[i].linear and state is not void and state.accelerator is not void then
+      state.accelerator.close()
+    end if
+  end for
+end function
+
+function _sigmoid(value)
+  if value < -80.0 then return 0.0 end if
+  return 1.0 / (1.0 + math.exp(-value))
+end function
+
+function _softplus(value)
+  if value > 20.0 then return value end if
+  return math.ln1p(math.exp(value))
+end function
+
+function _normHeads(data, heads, width, weight, epsilon)
+  for head = 0 to heads - 1
+    offset = head * width
+    row = arrays.slice(data, offset, width)
+    normalized = tensor.rmsNorm(row, weight, epsilon)
+    for i = 0 to width - 1
+      data[offset + i] = normalized[i]
+    end for
+  end for
+end function
+
+function _rope2d(values, heads, width, frequencies, sections, coordinates)
+  half = len(frequencies)
+  for i = 0 to half - 1
+    axis = i % 3
+    coordinate = 0
+    if i < 3 * sections[axis] then coordinate = coordinates[axis] end if
+    angle = coordinate * frequencies[i]
+    c = math.cos(angle)
+    s = math.sin(angle)
+    for head = 0 to heads - 1
+      start = head * width + i
+      a = values[start]
+      b = values[start + half]
+      values[start] = a * c - b * s
+      values[start + half] = a * s + b * c
+    end for
+  end for
+end function
+
+function _dense(model, layer, cache, input, position, rotary)
+  width = model.headWidth
+  queryGate = layer.queryGate.multiply(input)
+  query = queryGate
+  gate = void
+  if layer.gated then
+    query = array(width * model.headCount)
+    gate = array(len(query))
+    for head = 0 to model.headCount - 1
+      for i = 0 to width - 1
+        query[head * width + i] = queryGate[head * width * 2 + i]
+        gate[head * width + i] = queryGate[head * width * 2 + width + i]
+      end for
+    end for
+  end if
+  key = layer.key.multiply(input)
+  value = layer.value.multiply(input)
+  _normHeads(query, model.headCount, width, layer.queryNorm, model.epsilon)
+  _normHeads(key, model.kvHeadCount, width, layer.keyNorm, model.epsilon)
+  if typeof(rotary) == "array" then
+    _rope2d(query, model.headCount, width, model.rope, model.ropeSections, rotary)
+    _rope2d(key, model.kvHeadCount, width, model.rope, model.ropeSections, rotary)
+  else
+    cpu.rotate(query, model.headCount, width, model.rope, rotary, true)
+    cpu.rotate(key, model.kvHeadCount, width, model.rope, rotary, true)
+  end if
+  cache.keys[position] = key
+  cache.values[position] = value
+  attended = cpu.attention(model, query, cache, position + 1)
+  if layer.gated then
+    for i = 0 to len(attended) - 1
+      attended[i] = attended[i] * _sigmoid(gate[i])
+    end for
+  end if
+  return layer.output.multiply(attended)
+end function
+
+function _convolve(layer, cache, mixed, position)
+  channels = len(mixed)
+  result = array(channels)
+  lag = layer.convWidth - 1
+  stored = cache.history
+  kernel = layer.convolution
+  for i = 0 to channels - 1
+    offset = i * layer.convWidth
+    sum = mixed[i] * kernel[offset + lag]
+    for tap = 0 to lag - 1
+      time = position - lag + tap
+      if time >= 0 then sum = sum + stored[time % lag][i] * kernel[offset + tap] end if
+    end for
+    result[i] = cpu.silu(sum)
+  end for
+  stored[position % lag] = mixed
+  return result
+end function
+
+function _l2(data, offset, width, epsilon)
+  squares = 0.0
+  for i = 0 to width - 1
+    squares = squares + data[offset + i] * data[offset + i]
+  end for
+  scale = 1.0 / math.sqrt(squares + epsilon)
+  for i = 0 to width - 1
+    data[offset + i] = data[offset + i] * scale
+  end for
+end function
+
+function _delta(layer, cache, input, position, epsilon)
+  mixed = layer.qkv.multiply(input)
+  gate = layer.gate.multiply(input)
+  alpha = layer.alpha.multiply(input)
+  beta = layer.beta.multiply(input)
+  data = _convolve(layer, cache, mixed, position)
+  width = layer.headWidth
+  keySize = layer.keyHeads * width
+  for head = 0 to layer.keyHeads - 1
+    _l2(data, head * width, width, epsilon)
+    _l2(data, keySize + head * width, width, epsilon)
+  end for
+  attended = void
+  if cache.accelerator is not void then
+    attended = _gpuDelta(layer, cache.accelerator, data, alpha, beta, position)
+  else
+    attended = _cpuDelta(layer, cache.weights, data, alpha, beta, position)
+  end if
+  _normHeads(attended, layer.valueHeads, width, layer.norm, epsilon)
+  for i = 0 to len(attended) - 1
+    attended[i] = attended[i] * cpu.silu(gate[i])
+  end for
+  return layer.output.multiply(attended)
+end function
+
+function _cpuDelta(layer, weights, data, alpha, beta, position)
+  width = layer.headWidth
+  keySize = layer.keyHeads * width
+  attended = array(layer.valueHeads * width)
+  scale = 1.0 / math.sqrt(width)
+  for head = 0 to layer.valueHeads - 1
+    qOffset = (head % layer.keyHeads) * width
+    kOffset = qOffset + keySize
+    vOffset = head * width
+    decay = math.exp(layer.decay[head] * _softplus(alpha[head] + layer.dt[head]))
+    rate = _sigmoid(beta[head])
+    for channel = 0 to width - 1
+      row = (vOffset + channel) * width
+      predicted = 0.0
+      if position != 0 then
+        for i = 0 to width - 1
+          weights[row + i] = decay * weights[row + i]
+          predicted = predicted + data[kOffset + i] * weights[row + i]
+        end for
+      end if
+      residual = rate * (data[keySize * 2 + vOffset + channel] - predicted)
+      response = 0.0
+      for i = 0 to width - 1
+        updated = residual * data[kOffset + i]
+        if position != 0 then updated = updated + weights[row + i] end if
+        weights[row + i] = updated
+        response = response + updated * data[qOffset + i]
+      end for
+      attended[vOffset + channel] = response * scale
+    end for
+  end for
+  return attended
+end function
+
+function _gpuDelta(layer, accelerator, data, alpha, beta, position)
+  width = layer.headWidth
+  valueSize = width * layer.valueHeads
+  keySize = width * layer.keyHeads
+  input = array(valueSize * 3 + layer.valueHeads * 2)
+  for head = 0 to layer.valueHeads - 1
+    source = (head % layer.keyHeads) * width
+    target = head * width
+    for i = 0 to width - 1
+      input[target + i] = data[source + i]
+      input[valueSize + target + i] = data[keySize + source + i]
+      input[valueSize * 2 + target + i] = data[keySize * 2 + target + i]
+    end for
+    decay = 0.0
+    if position != 0 then decay = math.exp(layer.decay[head] * _softplus(alpha[head] + layer.dt[head])) end if
+    input[3 * valueSize + head] = decay
+    input[3 * valueSize + layer.valueHeads + head] = _sigmoid(beta[head])
+  end for
+  bytesIn = tensor.packFloat32(input)
+  result = accelerator.multiplyBytes(bytesIn)
+  attended = tensor.unpackFloat32(result)
+  scale = 1.0 / math.sqrt(width)
+  for i = 0 to len(attended) - 1
+    attended[i] = attended[i] * scale
+  end for
+  return attended
+end function
+
+function _loadDelta(file, prefix, width, dimensions)
+  convWidth = dimensions[0]
+  keyHeads = dimensions[1]
+  valueHeads = dimensions[2]
+  stateWidth = dimensions[3]
+  valueWidth = stateWidth * valueHeads
+  channels = stateWidth * keyHeads * 2 + valueWidth
+  convolution = tensor.load(file, prefix + "ssm_conv1d.weight", convWidth, channels)
+  taps = array(convWidth * channels)
+  for i = 0 to channels - 1
+    row = convolution.row(i)
+    for j = 0 to convWidth - 1
+      taps[i * convWidth + j] = row[j]
+    end for
+  end for
+  qkv = tensor.load(file, prefix + "attn_qkv.weight", width, channels)
+  gate = tensor.load(file, prefix + "attn_gate.weight", width, valueWidth)
+  alpha = tensor.load(file, prefix + "ssm_alpha.weight", width, valueHeads)
+  beta = tensor.load(file, prefix + "ssm_beta.weight", width, valueHeads)
+  dt = tensor.vector(file, prefix + "ssm_dt.bias", valueHeads)
+  decay = tensor.vector(file, prefix + "ssm_a", valueHeads)
+  norm = tensor.vector(file, prefix + "ssm_norm.weight", stateWidth)
+  deltaOutput = tensor.load(file, prefix + "ssm_out.weight", valueWidth, width)
+  return DeltaAttention(convWidth, keyHeads, valueHeads, stateWidth, qkv, gate, alpha, beta, dt, decay, taps, norm, deltaOutput, void)
+end function
+
+function _loadDense(file, prefix, width, headWidth, heads, kvHeads, gated)
+  queryWidth = headWidth * heads
+  if gated then queryWidth = queryWidth * 2 end if
+  query = tensor.load(file, prefix + "attn_q.weight", width, queryWidth)
+  key = tensor.load(file, prefix + "attn_k.weight", width, headWidth * kvHeads)
+  value = tensor.load(file, prefix + "attn_v.weight", width, headWidth * kvHeads)
+  queryNorm = tensor.vector(file, prefix + "attn_q_norm.weight", headWidth)
+  keyNorm = tensor.vector(file, prefix + "attn_k_norm.weight", headWidth)
+  denseOutput = tensor.load(file, prefix + "attn_output.weight", headWidth * heads, width)
+  return DenseAttention(gated, query, key, value, queryNorm, keyNorm, denseOutput)
+end function
+
+function readModel(file)
+  vocab = tokenizer.load(file)
+  template = file.scalar("tokenizer.chat_template", "")
+  width = cpu.positiveInteger(file, "qwen35.embedding_length", 16384, 0)
+  heads = cpu.positiveInteger(file, "qwen35.attention.head_count", 256, 0)
+  kvHeads = cpu.positiveInteger(file, "qwen35.attention.head_count_kv", heads, 0)
+  headWidth = cpu.positiveInteger(file, "qwen35.attention.key_length", 512, 0)
+  if heads % kvHeads != 0 or file.scalar("qwen35.attention.value_length", headWidth) != headWidth then
+    return error(QWEN_ERROR, "unsupported Qwen attention head shape")
+  end if
+  ffn = cpu.positiveInteger(file, "qwen35.feed_forward_length", 131072, 0)
+  blocks = cpu.positiveInteger(file, "qwen35.block_count", 256, 0)
+  draftLayers = file.scalar("qwen35.nextn_predict_layers", 0)
+  if typeof(draftLayers) != "int" or draftLayers < 0 or draftLayers >= blocks then
+    return error(QWEN_ERROR, "invalid Qwen draft layer count")
+  end if
+  interval = cpu.positiveInteger(file, "qwen35.full_attention_interval", blocks, 4)
+  context = cpu.positiveInteger(file, "qwen35.context_length", 1048576, 0)
+  rotaryWidth = cpu.positiveInteger(file, "qwen35.rope.dimension_count", headWidth, 0)
+  base = file.scalar("qwen35.rope.freq_base", 10000000.0)
+  epsilon = file.scalar("qwen35.attention.layer_norm_rms_epsilon", 0.000001)
+  if rotaryWidth % 2 != 0 or base <= 0 or epsilon <= 0 then return error(QWEN_ERROR, "invalid Qwen rotary or normalization metadata") end if
+  rope = array(rotaryWidth div 2)
+  for i = 0 to len(rope) - 1
+    rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
+  end for
+  sections = []
+  if file.metadata.has("qwen35.rope.dimension_sections") then
+    sections = file.values("qwen35.rope.dimension_sections")
+  end if
+  convWidth = cpu.positiveInteger(file, "qwen35.ssm.conv_kernel", 32, 0)
+  keyHeads = cpu.positiveInteger(file, "qwen35.ssm.group_count", 128, 0)
+  valueHeads = cpu.positiveInteger(file, "qwen35.ssm.time_step_rank", 128, 0)
+  stateWidth = cpu.positiveInteger(file, "qwen35.ssm.state_size", 256, 0)
+  inner = cpu.positiveInteger(file, "qwen35.ssm.inner_size", 32768, 0)
+  if convWidth < 2 or valueHeads % keyHeads != 0 or inner != stateWidth * valueHeads then
+    return error(QWEN_ERROR, "unsupported Qwen recurrent head shape")
+  end if
+  dimensions = [convWidth, keyHeads, valueHeads, stateWidth]
+  embedding = tensor.load(file, "token_embd.weight", width, len(vocab.tokens))
+  output = embedding
+  if file.tensors.has("output.weight") then output = tensor.load(file, "output.weight", width, len(vocab.tokens)) end if
+  finalNorm = tensor.vector(file, "output_norm.weight", width)
+  layers = array(blocks - draftLayers)
+  for i = 0 to len(layers) - 1
+    prefix = "blk." + str(i) + "."
+    linear = (i + 1) % interval != 0
+    implementation = void
+    if linear then
+      implementation = _loadDelta(file, prefix, width, dimensions)
+    else
+      implementation = _loadDense(file, prefix, width, headWidth, heads, kvHeads, true)
+    end if
+    norm = tensor.vector(file, prefix + "attn_norm.weight", width)
+    ffnNorm = tensor.vector(file, prefix + "post_attention_norm.weight", width)
+    gate = tensor.load(file, prefix + "ffn_gate.weight", width, ffn)
+    up = tensor.load(file, prefix + "ffn_up.weight", width, ffn)
+    down = tensor.load(file, prefix + "ffn_down.weight", ffn, width)
+    layers[i] = Layer(linear, norm, implementation, ffnNorm, gate, up, down)
+  end for
+  return QwenModel(false, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, sections, layers, embedding, finalNorm, output)
+end function
+
+function readAsrModel(file)
+  if file.scalar("qwen3vl.n_deepstack_layers", 0) != 0 then return error(QWEN_ERROR, "unsupported Qwen ASR decoder architecture") end if
+  vocab = tokenizer.load(file)
+  template = file.scalar("tokenizer.chat_template", "")
+  width = cpu.positiveInteger(file, "qwen3vl.embedding_length", 16384, 0)
+  heads = cpu.positiveInteger(file, "qwen3vl.attention.head_count", 256, 0)
+  kvHeads = cpu.positiveInteger(file, "qwen3vl.attention.head_count_kv", heads, 0)
+  headWidth = cpu.positiveInteger(file, "qwen3vl.attention.key_length", 512, 0)
+  if heads % kvHeads != 0 or file.scalar("qwen3vl.attention.value_length", headWidth) != headWidth then
+    return error(QWEN_ERROR, "unsupported Qwen ASR attention head shape")
+  end if
+  ffn = cpu.positiveInteger(file, "qwen3vl.feed_forward_length", 131072, 0)
+  blocks = cpu.positiveInteger(file, "qwen3vl.block_count", 256, 0)
+  context = cpu.positiveInteger(file, "qwen3vl.context_length", 1048576, 0)
+  rotaryWidth = cpu.positiveInteger(file, "qwen3vl.rope.dimension_count", headWidth, headWidth)
+  base = file.scalar("qwen3vl.rope.freq_base", 1000000.0)
+  epsilon = file.scalar("qwen3vl.attention.layer_norm_rms_epsilon", 0.000001)
+  if rotaryWidth % 2 != 0 or base <= 0 or epsilon <= 0 then return error(QWEN_ERROR, "invalid Qwen ASR rotary or normalization metadata") end if
+  rope = array(rotaryWidth div 2)
+  for i = 0 to len(rope) - 1
+    rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
+  end for
+  embedding = tensor.load(file, "token_embd.weight", width, len(vocab.tokens))
+  output = embedding
+  if file.tensors.has("output.weight") then
+    descriptor = file.tensor("output.weight")
+    output = tensor.load(file, "output.weight", width, descriptor.dimensions[1])
+  end if
+  finalNorm = tensor.vector(file, "output_norm.weight", width)
+  layers = array(blocks)
+  for i = 0 to blocks - 1
+    prefix = "blk." + str(i) + "."
+    attention = _loadDense(file, prefix, width, headWidth, heads, kvHeads, false)
+    norm = tensor.vector(file, prefix + "attn_norm.weight", width)
+    ffnNorm = tensor.vector(file, prefix + "ffn_norm.weight", width)
+    gate = tensor.load(file, prefix + "ffn_gate.weight", width, ffn)
+    up = tensor.load(file, prefix + "ffn_up.weight", width, ffn)
+    down = tensor.load(file, prefix + "ffn_down.weight", ffn, width)
+    layers[i] = Layer(false, norm, attention, ffnNorm, gate, up, down)
+  end for
+  return QwenModel(true, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, [], layers, embedding, finalNorm, output)
+end function

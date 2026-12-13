@@ -10,9 +10,18 @@ compiler="$compiler_root/build/mlc_linux_x64"
   exit 1
 }
 imports="$repo/build/imports/std"
-mkdir -p "$imports" "$repo/build/linux-x64"
+options=()
+case "${MLLM_BACKEND:-cpu}" in
+  cpu) output="$repo/build/linux-x64" ;;
+  vulkan)
+    output="$repo/build/linux-x64-vulkan"
+    options+=(-DMLLM_MINILANG_VULKAN=1)
+    ;;
+  *) echo "MLLM_BACKEND must be cpu or vulkan." >&2; exit 1 ;;
+esac
+mkdir -p "$imports" "$output"
 cp -R "$compiler_root/std/." "$imports/"
 cp "$repo/std/"*.ml "$imports/"
-"$compiler" "$repo/apps/MiniLLCli.ml" "$repo/build/linux-x64/MiniLLCli" \
-  -I "$repo/build/imports" --target linux-x64
-echo "Wrote: $repo/build/linux-x64/MiniLLCli"
+"$compiler" "$repo/apps/MiniLLCli.ml" "$output/MiniLLCli" \
+  -I "$repo/build/imports" --target linux-x64 "${options[@]}"
+echo "Wrote: $output/MiniLLCli"
