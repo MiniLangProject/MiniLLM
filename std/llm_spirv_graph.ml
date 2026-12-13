@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPIR-V for a Vulkan-resident decoder. Buffer 0 is an optional weight or
+// state buffer, and buffer 1 is a shared activation arena. Offsets are words.
+package std.llm_spirv_graph
+
+import std.ds.list as lists
+import std.llm_gguf as gguf
+import std.llm_spirv as baseSpv
+
+const PROJECT = 1000 // add the GGUF element type
+const RMS = 1100
+const L2 = 1101
+const ROTARY = 1102
+const RESIDUAL = 1103
+const FEED_GATE = 1104
+const CONVOLUTION = 1105
+const DELTA = 1106
+const DELTA_GATE = 1107
+const KV_APPEND = 1108
+const SCORES = 1109
+const SOFTMAX = 1110
+const VALUES = 1111
+const BEST_TOKEN = 1112
+const QUANT_INPUT = 1113
+const BEST_TOKEN_PART = 1114
+const LOGITS_TILE = 1024
+const BATCH_PROJECT = 1200
+const DOT_PROJECT = 1300
+const DOT_BATCH_PROJECT = 1400
+const EMBEDDING = 1500
+const BATCH_TILE = 4
+const PUSH_WORDS = 16
+
+// Float and integer operations use the same type IDs as the GGUF decoder
+// in std.llm_spirv so the quantized weight readers can be shared.
+struct Shader
+  kernel
+  words
+
+  function emit(op, operands)
+    baseSpv._emit(this.words, op, operands)
+  end function
+
+  function id()
+    id = this.kernel.nextId
+    this.kernel.nextId = id + 1
+    return id
+  end function
+
+  function label(id)
+    this.emit(248, [id])
+  end function
+
+  function u(op, a, b)
+    return this.kernel.value(op, 5, [a, b])
+  end function
+
+  function f(op, a, b)
+    return this.kernel.value(op, 6, [a, b])
+  end function
+
+  function add(a, b) return this.u(128, a, b) end function
+  function sub(a, b) return this.u(130, a, b) end function
+  function mul(a, b) return this.u(132, a, b) end function
+  function divu(a, b) return this.u(134, a, b) end function
+  function mod(a, b) return this.u(137, a, b) end function
+  function shr(a, b) return this.u(194, a, b) end function
+  function shl(a, b) return this.u(196, a, b) end function
+  function bitOr(a, b) return this.u(197, a, b) end function
+  function bitXor(a, b) return this.u(198, a, b) end function
+  function bitAnd(a, b) return this.u(199, a, b) end function
+  function plus(a, b) return this.f(129, a, b) end function
+  function minus(a, b) return this.f(131, a, b) end function
+  function times(a, b) return this.f(133, a, b) end function
+  function divide(a, b) return this.f(136, a, b) end function
+
+  function less(a, b) return this.kernel.value(176, 19, [a, b]) end function
+  function equal(a, b) return this.kernel.value(170, 19, [a, b]) end function
+  function greater(a, b) return this.kernel.value(186, 19, [a, b]) end function
+  function selectF(test, a, b) return this.kernel.value(169, 6, [test, a, b]) end function
+  function selectU(test, a, b) return this.kernel.value(169, 5, [test, a, b]) end function
+  function toFloat(a) return this.kernel.value(112, 6, [a]) end function
+  function signedFloat(a) return this.kernel.value(111, 6, [a]) end function
+  function asFloat(a) return this.kernel.value(124, 6, [a]) end function
+  function asUint(a) return this.kernel.value(124, 5, [a]) end function
+  function ext(op, args) return this.kernel.value(12, 6, [56, op] + args) end function
+  function loadF(ptr) return this.kernel.value(61, 6, [ptr]) end function
+  function loadU(ptr) return this.kernel.value(61, 5, [ptr]) end function
+
+  function param(index)
+    ptr = this.kernel.value(65, 18, [25, baseSpv._uint(index)])
+    return this.loadU(ptr)
+  end function
+
+  function at(offset) return this.kernel.value(65, 12, [14, 22, offset]) end function
+  function stateAt(offset) return this.kernel.value(65, 60, [13, 22, offset]) end function
+  function get(offset) return this.loadF(this.at(offset)) end function
+  function getState(offset) return this.asFloat(this.loadU(this.stateAt(offset))) end function
+  function set(offset, value) this.emit(62, [this.at(offset), value]) end function
+  function setState(offset, value) this.emit(62, [this.stateAt(offset), this.asUint(value)]) end function
+
+  function coordinate(component)
+    return this.coordinateOf(2, component)
+  end function
+
+  function coordinateOf(builtin, component)
+    ids = this.kernel.value(61, 7, [builtin])
+    return this.kernel.value(81, 5, [ids, component])
+  end function
+
+  function beginIf(condition)
+    yes = this.id()
+    merge = this.id()
+    this.emit(247, [merge, 0])
+    this.emit(250, [condition, yes, merge])
+    this.label(yes)
+    return merge
+  end function
+
+  function endIf(merge)
+    this.emit(249, [merge])
+    this.label(merge)
+  end function
+
+  function loopFrom(variable, first, limit, stride)
+    header = this.id()
+    body = this.id()
+    advance = this.id()
+    finished = this.id()
+    this.emit(62, [variable, first])
+    this.emit(249, [header])
+    this.label(header)
+    index = this.loadU(variable)
+    condition = this.less(index, limit)
+    this.emit(246, [finished, advance, 0])
+    this.emit(250, [condition, body, finished])
+    this.label(body)
+    return [header, advance, finished, index, stride, variable]
+  end function
+
+  function endLoop(cycle)
+    this.emit(249, [cycle[1]])
+    this.label(cycle[1])
+    this.emit(62, [cycle[5], this.add(cycle[3], cycle[4])])
+    this.emit(249, [cycle[0]])
+    this.label(cycle[2])
+  end function
+
+  function shared(index) return this.kernel.value(65, 42, [43, index]) end function
+  function barrier() this.emit(224, [baseSpv._uint(2), baseSpv._uint(2), 44]) end function
+
+  function reduce(sum, lane, scratch, width)
+    here = this.shared(scratch)
+    this.emit(62, [here, sum])
+    this.barrier()
+    step = width div 2
+    while step > 0
+      active = this.beginIf(this.less(lane, baseSpv._uint(step)))
+      there = this.shared(this.add(scratch, baseSpv._uint(step)))
+      partial = this.plus(this.loadF(here), this.loadF(there))
+      this.emit(62, [here, partial])
+      this.endIf(active)
+      this.barrier()
+      step = step div 2
+    end while
+  end function
+
+  function sigmoid(value)
+    negative = this.minus(24, value)
+    return this.divide(45, this.plus(45, this.ext(27, [negative])))
+  end function
+
+  function silu(value) return this.times(value, this.sigmoid(value)) end function
+end struct
+
+function code(operation, subgroup32)
+  words = lists.List.new()
+  kernel = baseSpv.Kernel(words, 512)
+  shader = Shader(kernel, words)
+  x = 64
+  y = 1
+  projection = operation >= PROJECT and operation < RMS or operation >= BATCH_PROJECT and operation < EMBEDDING
+  if projection then x = 32 y = 4 end if
+  if operation == QUANT_INPUT then x = 32 end if
+  subgroup = projection and subgroup32 or operation == QUANT_INPUT
+  packed = operation >= DOT_PROJECT and operation < EMBEDDING
+  _header(shader, x, y, subgroup, packed)
+  if operation >= EMBEDDING then
+    _embedding(shader, operation - EMBEDDING)
+  else if projection then
+    if operation >= DOT_BATCH_PROJECT then
+      _projectSubgroup(shader, operation - DOT_BATCH_PROJECT, BATCH_TILE, true)
+    else if operation >= DOT_PROJECT then
+      _projectSubgroup(shader, operation - DOT_PROJECT, 1, true)
+    else if operation >= BATCH_PROJECT then
+      _projectSubgroup(shader, operation - BATCH_PROJECT, BATCH_TILE, false)
+    else if subgroup then
+      _projectSubgroup(shader, operation - PROJECT, 1, false)
+    else
+      _projection(shader, operation - PROJECT)
+    end if
+  else if operation == RMS or operation == L2 then
+    _normalize(shader, operation == L2)
+  else if operation == ROTARY then
+    _rotate(shader)
+  else if operation == RESIDUAL or operation == FEED_GATE or operation == DELTA_GATE then
+    _elementwise(shader, operation)
+  else if operation == CONVOLUTION then
+    _convolution(shader)
+  else if operation == DELTA then
+    _delta(shader)
+  else if operation == BEST_TOKEN or operation == BEST_TOKEN_PART then
+    _bestToken(shader, operation == BEST_TOKEN_PART)
+  else if operation == QUANT_INPUT then
+    _quantInput(shader)
+  else
+    _attention(shader, operation)
+  end if
+  shader.emit(253, [])
+  shader.emit(56, [])
+  return baseSpv._serialize(kernel)
+end function
+
+function _header(s, x, y, subgroup, packed)
+  version = 0x00010000
+  builtins = [2]
+  if subgroup then version = 0x00010300 builtins = builtins + [400, 401, 402] end if
+  s.words.addAll([0x07230203, version, 0, 0, 0])
+  s.emit(17, [1])
+  if subgroup then
+    s.emit(17, [61]) // GroupNonUniform
+    s.emit(17, [63]) // GroupNonUniformArithmetic
+  end if
+  if packed then
+    s.emit(17, [6018]) // DotProductInput4x8BitPacked
+    s.emit(17, [6019]) // DotProduct
+    s.emit(10, [0x5f565053, 0x5f52484b, 0x65746e69, 0x5f726567, 0x5f746f64, 0x646f7270, 0x746375]) // SPV_KHR_integer_dot_product
+  end if
+  s.emit(11, [56, 0x4c534c47, 0x6474732e, 0x3035342e, 0])
+  s.emit(14, [0, 1])
+  s.emit(15, [5, 1, 0x6e69616d, 0] + builtins)
+  s.emit(16, [1, 17, x, y, 1])
+  s.emit(71, [2, 11, 28]) // GlobalInvocationId
+  if subgroup then
+    s.emit(71, [400, 11, 26]) // WorkgroupId
+    s.emit(71, [401, 11, 40]) // SubgroupId
+    s.emit(71, [402, 11, 41]) // SubgroupLocalInvocationId
+  end if
+  for each layout in [[9, 10], [57, 58]]
+    s.emit(71, [layout[0], 6, 4])
+    s.emit(72, [layout[1], 0, 35, 0])
+    s.emit(71, [layout[1], 3])
+  end for
+  for binding = 0 to 1
+    s.emit(71, [13 + binding, 34, 0])
+    s.emit(71, [13 + binding, 33, binding])
+  end for
+  s.emit(71, [16, 2])
+  members = [16]
+  for i = 0 to PUSH_WORDS - 1
+    s.emit(72, [16, i, 35, i * 4])
+    members = members + [5]
+  end for
+  s.emit(19, [3])
+  s.emit(33, [4, 3])
+  s.emit(21, [5, 32, 0])
+  s.emit(22, [6, 32])
+  s.emit(23, [7, 5, 3])
+  s.emit(32, [8, 1, 7])
+  if subgroup then s.emit(32, [403, 1, 5]) end if
+  s.emit(29, [9, 6])
+  s.emit(30, [10, 9])
+  s.emit(32, [11, 2, 10])
+  s.emit(32, [12, 2, 6])
+  s.emit(29, [57, 5])
+  s.emit(30, [58, 57])
+  s.emit(32, [59, 2, 58])
+  s.emit(32, [60, 2, 5])
+  s.emit(23, [61, 6, 2])
+  s.emit(21, [62, 32, 1])
+  s.emit(30, members)
+  s.emit(32, [17, 9, 16])
+  s.emit(32, [18, 9, 5])
+  s.emit(20, [19])
+  s.emit(32, [20, 7, 5])
+  s.emit(32, [21, 7, 6])
+  s.emit(43, [5, 22, 0])
+  s.emit(43, [6, 24, 0])
+  s.emit(43, [5, 44, 0x108]) // AcquireRelease | WorkgroupMemory
+  s.emit(43, [6, 45, 0x3f800000])
+  s.emit(43, [6, 46, 0xff800000]) // initial maximum: -infinity
+  for i = 0 to 31
+    s.emit(43, [5, baseSpv._uint(i), i])
+  end for
+  for each value in [32, 34, 48, 64, 128, 144, 160, 176, 192, 208, 210, 255, 256]
+    s.emit(43, [5, baseSpv._uint(value), value])
+  end for
+  s.emit(43, [5, 413, LOGITS_TILE])
+  if subgroup then
+    s.emit(43, [6, 408, 0x42fe0000]) // 127.0
+  end if
+  if packed then
+    s.emit(43, [5, 409, 0x0f0f0f0f])
+    s.emit(43, [5, 410, 0x01010101])
+    s.emit(43, [5, 411, 0x03030303])
+    s.emit(43, [5, 412, 0x20202020])
+  end if
+  s.emit(28, [40, 6, baseSpv._uint(128)])
+  s.emit(32, [41, 4, 40])
+  s.emit(32, [42, 4, 6])
+  s.emit(59, [41, 43, 4])
+  s.emit(59, [8, 2, 1])
+  if subgroup then
+    s.emit(59, [8, 400, 1])
+    s.emit(59, [403, 401, 1])
+    s.emit(59, [403, 402, 1])
+  end if
+  s.emit(59, [59, 13, 2])
+  s.emit(59, [11, 14, 2])
+  s.emit(59, [17, 25, 9])
+  s.emit(54, [3, 1, 0, 4])
+  s.label(26)
+  for each variable in [27, 29, 33]
+    s.emit(59, [20, variable, 7])
+  end for
+  for each variable in [28, 30, 31]
+    s.emit(59, [21, variable, 7])
+  end for
+  if subgroup then
+    for i = 0 to BATCH_TILE - 1
+      s.emit(59, [21, 404 + i, 7])
+    end for
+  end if
+end function
+
+function _tokenCount(s) return s.asUint(s.get(baseSpv._uint(1))) end function
+function _basePosition(s) return s.asUint(s.get(22)) end function
+
+// For tied embeddings, each weight buffer contributes only the token IDs
+// falling in its row range. No copy of the vocabulary matrix is required.
+function _embedding(s, kind)
+  token = s.coordinate(2)
+  column = s.coordinate(0)
+  width = s.param(2)
+  active = s.beginIf(s.kernel.value(167, 19, [s.less(token, _tokenCount(s)), s.less(column, width)]))
+  row = s.sub(s.asUint(s.get(s.add(s.param(0), token))), s.param(3))
+  ownsRow = s.beginIf(s.less(row, s.param(4)))
+  weight = s.kernel.decoded(kind, s.add(s.mul(row, width), column))
+  destination = s.add(s.param(1), s.add(s.mul(token, width), column))
+  s.set(destination, weight)
+  s.endIf(ownsRow)
+  s.endIf(active)
+end function
+
+function _projection(s, kind)
+  lane = s.coordinate(0)
+  row = s.coordinate(1)
+  token = s.coordinate(2)
+  width = s.param(2)
+  rows = s.param(3)
+  localRow = s.mod(row, baseSpv._uint(4))
+  localBase = s.mul(localRow, baseSpv._uint(32))
+  scratch = s.add(localBase, lane)
+  // The token guard is uniform throughout the workgroup.
+  enabled = s.beginIf(s.less(token, _tokenCount(s)))
+  active = s.less(row, rows)
+  s.emit(62, [28, 24])
+  liveRow = s.beginIf(active)
+  weightBase = s.mul(row, width)
+  input = s.add(s.param(0), s.mul(token, s.param(5)))
+  cycle = s.loopFrom(27, lane, width, baseSpv._uint(32))
+  col = cycle[3]
+  weight = s.kernel.decoded(kind, s.add(weightBase, col))
+  value = s.get(s.add(input, col))
+  sum = s.ext(50, [weight, value, s.loadF(28)]) // Fma
+  s.emit(62, [28, sum])
+  s.endLoop(cycle)
+  s.endIf(liveRow)
+  s.reduce(s.loadF(28), lane, scratch, 32)
+  leader = s.beginIf(s.kernel.value(167, 19, [active, s.equal(lane, 22)]))
+  output = s.add(s.param(1), s.add(s.mul(token, s.param(4)), row))
+  s.set(output, s.loadF(s.shared(localBase)))
+  s.endIf(leader)
+  s.endIf(enabled)
+end function
+
+// Each subgroup owns one output row. For prefill, keep several token dot
+// products in registers so every decoded weight serves the whole tile.
+function _projectSubgroup(s, kind, tile, packed)
+  lane = s.loadU(402)
+  row = s.add(s.mul(s.coordinateOf(400, 1), baseSpv._uint(4)), s.loadU(401))
+  first = s.mul(s.coordinate(2), baseSpv._uint(tile))
+  count = _tokenCount(s)
+  enabled = s.beginIf(s.kernel.value(167, 19, [s.less(first, count), s.less(row, s.param(3))]))
+  width = s.param(2)
+  weightBase = s.mul(row, width)
+  tokens = []
+  inputs = []
+  for i = 0 to tile - 1
+    token = s.add(first, baseSpv._uint(i))
+    tokens = tokens + [token]
+    source = s.selectU(s.less(token, count), token, first)
+    input = s.add(s.param(0), s.mul(source, s.param(5)))
+    if packed then input = s.add(s.param(6), s.mul(source, s.param(7))) end if
+    inputs = inputs + [input]
+    s.emit(62, [404 + i, 24])
+  end for
+  if packed then
+    _packedProject(s, kind, inputs, lane, row, width)
+  else
+    cycle = s.loopFrom(27, lane, width, baseSpv._uint(32))
+    column = cycle[3]
+    weight = s.kernel.decoded(kind, s.add(weightBase, column))
+    for i = 0 to tile - 1
+      value = s.get(s.add(inputs[i], column))
+      s.emit(62, [404 + i, s.ext(50, [weight, value, s.loadF(404 + i)])])
+    end for
+    s.endLoop(cycle)
+  end if
+  results = []
+  for i = 0 to tile - 1
+    results = results + [s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.loadF(404 + i)])]
+  end for
+  leader = s.beginIf(s.equal(lane, 22))
+  for i = 0 to tile - 1
+    valid = s.beginIf(s.less(tokens[i], count))
+    output = s.add(s.param(1), s.add(s.mul(tokens[i], s.param(4)), row))
+    s.set(output, results[i])
+    s.endIf(valid)
+  end for
+  s.endIf(leader)
+  s.endIf(enabled)
+end function
+
+// Each 32-value activation group stores eight packed int8 words, its
+// dequantization scale and the original float sum for affine K weights.
+function _quantInput(s)
+  lane = s.loadU(402)
+  token = s.coordinate(2)
+  group = s.coordinate(1)
+  active = s.beginIf(s.less(token, _tokenCount(s)))
+  word = s.mod(lane, baseSpv._uint(8))
+  first = s.add(s.param(0), s.add(s.mul(token, s.param(1)), s.add(s.mul(group, baseSpv._uint(32)), s.mul(word, baseSpv._uint(4)))))
+  values = []
+  maximum = 24
+  sum = 24
+  for i = 0 to 3
+    value = s.get(s.add(first, baseSpv._uint(i)))
+    values = values + [value]
+    maximum = s.ext(40, [maximum, s.ext(4, [value])])
+    sum = s.plus(sum, value)
+  end for
+  maximum = s.kernel.value(358, 6, [baseSpv._uint(3), 0, maximum]) // FMax
+  sum = s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.selectF(s.less(lane, baseSpv._uint(8)), sum, 24)])
+  scale = s.divide(maximum, 408)
+  denominator = s.selectF(s.greater(maximum, 24), maximum, 45)
+  inverse = s.divide(408, denominator)
+  output = s.add(s.param(2), s.add(s.mul(token, s.param(3)), s.mul(group, baseSpv._uint(10))))
+  enabled = s.beginIf(s.less(lane, baseSpv._uint(8)))
+  packed = 22
+  for i = 0 to 3
+    integer = s.kernel.value(110, 62, [s.ext(2, [s.times(values[i], inverse)])])
+    unsigned = s.kernel.value(124, 5, [integer])
+    byte = s.bitAnd(unsigned, baseSpv._uint(255))
+    packed = s.bitOr(packed, s.shl(byte, baseSpv._uint(i * 8)))
+  end for
+  s.set(s.add(output, word), s.asFloat(packed))
+  leader = s.beginIf(s.equal(lane, 22))
+  s.set(s.add(output, baseSpv._uint(8)), scale)
+  s.set(s.add(output, baseSpv._uint(9)), sum)
+  s.endIf(leader)
+  s.endIf(enabled)
+  s.endIf(active)
+end function
+
+function packedKind(kind)
+  return kind == gguf.TYPE_Q4_K or kind == gguf.TYPE_Q5_K or kind == gguf.TYPE_Q6_K
+end function
+
+function _packedProject(s, kind, inputs, lane, row, width)
+  blockCount = s.divu(width, baseSpv._uint(256))
+  word = s.mod(lane, baseSpv._uint(8))
+  byte = s.mul(word, baseSpv._uint(4))
+  pair = s.divu(lane, baseSpv._uint(8))
+  start = s.mul(row, blockCount)
+  cycle = s.loopFrom(27, 22, blockCount, baseSpv._uint(1))
+  block = cycle[3]
+  index = s.add(start, block)
+  if kind == gguf.TYPE_Q6_K then
+    _packedQ6(s, index, block, inputs, word, byte, pair)
+  else
+    _packedQ4Q5(s, index, block, inputs, word, byte, pair, kind == gguf.TYPE_Q5_K)
+  end if
+  s.endLoop(cycle)
+end function
+
+function _packedQ4Q5(s, index, block, inputs, word, byte, pair, fiveBit)
+  blockBytes = 144
+  payload = 16
+  if fiveBit then blockBytes = 176 payload = 48 end if
+  base = s.mul(index, baseSpv._uint(blockBytes))
+  wordBase = s.shr(base, baseSpv._uint(2))
+  first = s.kernel.word(wordBase)
+  scales = s.kernel.value(12, 61, [56, 62, first])
+  d = s.kernel.value(81, 6, [scales, 0])
+  dmin = s.kernel.value(81, 6, [scales, 1])
+  address = s.add(base, s.add(baseSpv._uint(payload), s.add(s.mul(pair, baseSpv._uint(32)), byte)))
+  packed = s.kernel.word(s.shr(address, baseSpv._uint(2)))
+  high = 22
+  if fiveBit then high = s.kernel.word(s.shr(s.add(base, s.add(baseSpv._uint(16), byte)), baseSpv._uint(2))) end if
+  scaleLow = s.kernel.word(s.add(wordBase, baseSpv._uint(1)))
+  minLow = s.kernel.word(s.add(wordBase, baseSpv._uint(2)))
+  scaleMinHigh = s.kernel.word(s.add(wordBase, baseSpv._uint(3)))
+  groupBase = s.mul(pair, baseSpv._uint(2))
+  for phase = 0 to 1
+    group = s.add(groupBase, baseSpv._uint(phase))
+    quant = s.bitAnd(s.shr(packed, baseSpv._uint(phase * 4)), 409)
+    if fiveBit then quant = s.bitOr(quant, s.shl(s.bitAnd(s.shr(high, group), 410), baseSpv._uint(4))) end if
+    shift = s.mul(s.mod(group, baseSpv._uint(4)), baseSpv._uint(8))
+    a = s.bitAnd(s.shr(scaleLow, shift), baseSpv._uint(255))
+    b = s.bitAnd(s.shr(minLow, shift), baseSpv._uint(255))
+    upper = s.bitAnd(s.shr(scaleMinHigh, shift), baseSpv._uint(255))
+    lowerGroup = s.less(group, baseSpv._uint(4))
+    mask = s.sub(s.shl(baseSpv._uint(1), baseSpv._uint(6)), baseSpv._uint(1))
+    scaleHi = s.bitOr(s.bitAnd(upper, baseSpv._uint(15)), s.shl(s.shr(a, baseSpv._uint(6)), baseSpv._uint(4)))
+    minHi = s.bitOr(s.shr(upper, baseSpv._uint(4)), s.shl(s.shr(b, baseSpv._uint(6)), baseSpv._uint(4)))
+    scale = s.times(d, s.toFloat(s.selectU(lowerGroup, s.bitAnd(a, mask), scaleHi)))
+    minimum = s.times(dmin, s.toFloat(s.selectU(lowerGroup, s.bitAnd(b, mask), minHi)))
+    _dotAccumulate(s, inputs, block, group, word, quant, scale, minimum, false)
+  end for
+end function
+
+function _unalignedWord(s, address)
+  // Q6_K stores 210 bytes per block, alternating 32- and 16-bit alignment.
+  index = s.shr(address, baseSpv._uint(2))
+  first = s.kernel.word(index)
+  second = s.kernel.word(s.add(index, baseSpv._uint(1)))
+  even = s.equal(s.bitAnd(address, baseSpv._uint(2)), 22)
+  return s.selectU(even, first, s.bitOr(s.shr(first, baseSpv._uint(16)), s.shl(second, baseSpv._uint(16))))
+end function
+
+function _packedQ6(s, index, block, inputs, word, byte, pair)
+  base = s.mul(index, baseSpv._uint(210))
+  d = s.kernel.half(s.add(base, baseSpv._uint(208)))
+  lowShift = s.mul(s.divu(pair, baseSpv._uint(2)), baseSpv._uint(4))
+  highShift = s.mul(pair, baseSpv._uint(2))
+  start = s.add(base, byte)
+  lowIndex = s.add(start, s.mul(s.mod(pair, baseSpv._uint(2)), baseSpv._uint(32)))
+  for half = 0 to 1
+    group = s.add(pair, baseSpv._uint(half * 4))
+    low = _unalignedWord(s, s.add(lowIndex, baseSpv._uint(half * 64)))
+    high = _unalignedWord(s, s.add(start, baseSpv._uint(128 + half * 32)))
+    bottom = s.bitAnd(s.shr(low, lowShift), 409)
+    top = s.shl(s.bitAnd(s.shr(high, highShift), 411), baseSpv._uint(4))
+    biasAdjusted = s.bitXor(s.bitOr(bottom, top), 412)
+    sign = s.bitAnd(biasAdjusted, 412)
+    quant = s.bitOr(biasAdjusted, s.bitOr(s.shl(sign, baseSpv._uint(1)), s.shl(sign, baseSpv._uint(2))))
+    scaleIndex = s.add(s.mul(group, baseSpv._uint(2)), s.divu(word, baseSpv._uint(4)))
+    scaleCode = s.kernel.byte(s.add(base, s.add(baseSpv._uint(192), scaleIndex)))
+    scale = s.times(d, s.kernel.signedByte(scaleCode))
+    _dotAccumulate(s, inputs, block, group, word, quant, scale, 24, true)
+  end for
+end function
+
+function _dotAccumulate(s, inputs, block, group, word, quant, scale, minimum, centered)
+  groupIndex = s.add(s.mul(block, baseSpv._uint(8)), group)
+  groupOffset = s.mul(groupIndex, baseSpv._uint(10))
+  dot = 4452 // signed activations, unsigned affine weights
+  if centered then dot = 4450 end if
+  for i = 0 to len(inputs) - 1
+    input = s.add(inputs[i], groupOffset)
+    signal = s.asUint(s.get(s.add(input, word)))
+    product = s.kernel.value(dot, 62, [signal, quant, 0])
+    gain = s.times(scale, s.get(s.add(input, baseSpv._uint(8))))
+    sum = s.loadF(404 + i)
+    if not centered then
+      groupSum = s.get(s.add(input, baseSpv._uint(9)))
+      correction = s.times(minimum, s.selectF(s.equal(word, 22), groupSum, 24))
+      sum = s.minus(sum, correction)
+    end if
+    s.emit(62, [404 + i, s.ext(50, [s.signedFloat(product), gain, sum])])
+  end for
+end function
+
+function _normalize(s, l2)
+  lane = s.coordinate(0)
+  head = s.coordinate(1)
+  token = s.coordinate(2)
+  enabled = s.beginIf(s.less(token, _tokenCount(s)))
+  width = s.param(2)
+  input = s.add(s.param(0), s.add(s.mul(token, s.param(4)), s.mul(head, s.param(3))))
+  output = s.add(s.param(1), s.add(s.mul(token, s.param(5)), s.mul(head, width)))
+  s.emit(62, [28, 24])
+  cycle = s.loopFrom(27, lane, width, baseSpv._uint(64))
+  value = s.get(s.add(input, cycle[3]))
+  s.emit(62, [28, s.ext(50, [value, value, s.loadF(28)])])
+  s.endLoop(cycle)
+  s.reduce(s.loadF(28), lane, lane, 64)
+  squares = s.loadF(s.shared(22))
+  if not l2 then squares = s.divide(squares, s.toFloat(width)) end if
+  inverse = s.ext(32, [s.plus(squares, s.asFloat(s.param(7)))])
+  cycle = s.loopFrom(27, lane, width, baseSpv._uint(64))
+  col = cycle[3]
+  value = s.times(s.get(s.add(input, col)), inverse)
+  if not l2 then value = s.times(value, s.get(s.add(s.param(6), col))) end if
+  s.set(s.add(output, col), value)
+  s.endLoop(cycle)
+  s.endIf(enabled)
+end function
+
+function _rotate(s)
+  index = s.coordinate(0)
+  token = s.coordinate(2)
+  pairs = s.param(2)
+  active = s.kernel.value(167, 19, [s.less(index, s.param(3)), s.less(token, _tokenCount(s))])
+  enabled = s.beginIf(active)
+  pair = s.mod(index, pairs)
+  head = s.divu(index, pairs)
+  width = s.param(4)
+  destination = s.add(s.param(0), s.add(s.mul(token, s.param(5)), s.add(s.mul(head, width), pair)))
+  right = s.add(destination, pairs)
+  first = s.get(destination)
+  second = s.get(right)
+  angle = s.times(s.toFloat(s.add(_basePosition(s), token)), s.get(s.add(s.param(1), pair)))
+  sine = s.ext(13, [angle])
+  cosine = s.ext(14, [angle])
+  s.set(destination, s.minus(s.times(first, cosine), s.times(second, sine)))
+  s.set(right, s.plus(s.times(first, sine), s.times(second, cosine)))
+  s.endIf(enabled)
+end function
+
+function _elementwise(s, operation)
+  index = s.coordinate(0)
+  token = s.coordinate(2)
+  width = s.param(2)
+  active = s.kernel.value(167, 19, [s.less(index, width), s.less(token, _tokenCount(s))])
+  enabled = s.beginIf(active)
+  lane = s.add(s.mul(token, width), index)
+  left = s.get(s.add(s.param(0), lane))
+  right = s.get(s.add(s.param(1), lane))
+  result = void
+  if operation == RESIDUAL then result = s.plus(left, right)
+  else if operation == FEED_GATE then result = s.times(s.silu(left), right)
+  else result = s.times(left, s.silu(right)) end if
+  s.set(s.add(s.param(3), lane), result)
+  s.endIf(enabled)
+end function
+
+function _convolution(s)
+  channel = s.coordinate(0)
+  width = s.param(2)
+  lag = s.sub(s.param(3), baseSpv._uint(1))
+  enabled = s.beginIf(s.less(channel, width))
+  weights = s.add(s.param(4), s.mul(channel, s.param(3)))
+  first = _basePosition(s)
+  sequence = s.loopFrom(29, 22, _tokenCount(s), baseSpv._uint(1))
+  position = s.add(first, sequence[3])
+  address = s.add(s.mul(sequence[3], width), channel)
+  current = s.get(s.add(s.param(0), address))
+  s.emit(62, [28, s.times(current, s.get(s.add(weights, lag)))])
+
+  taps = s.loopFrom(27, 22, lag, baseSpv._uint(1))
+  time = s.add(position, taps[3])
+  valid = s.beginIf(s.less(lag, s.add(time, baseSpv._uint(1))))
+  history = s.mod(s.sub(time, lag), lag)
+  past = s.getState(s.add(s.mul(history, width), channel))
+  weight = s.get(s.add(weights, taps[3]))
+  s.emit(62, [28, s.ext(50, [past, weight, s.loadF(28)])])
+  s.endIf(valid)
+  s.endLoop(taps)
+
+  s.set(s.add(s.param(1), address), s.silu(s.loadF(28)))
+  slot = s.mod(position, lag)
+  s.setState(s.add(s.mul(slot, width), channel), current)
+  s.endLoop(sequence)
+  s.endIf(enabled)
+end function
+
+function _delta(s)
+  row = s.coordinate(0)
+  rows = s.param(7)
+  enabled = s.beginIf(s.less(row, rows))
+  width = s.param(5)
+  keyHeads = s.param(6)
+  head = s.divu(row, width)
+  heads = s.divu(rows, width)
+  keyWidth = s.mul(width, keyHeads)
+  queryWidth = s.mul(keyWidth, baseSpv._uint(2))
+  channel = s.mul(s.mod(head, keyHeads), width)
+  dt = s.get(s.add(s.param(10), head))
+  baseDecay = s.get(s.add(s.param(9), head))
+  matrixBase = s.add(s.param(8), row)
+  scale = s.asFloat(s.param(12))
+  sequence = s.loopFrom(29, 22, _tokenCount(s), baseSpv._uint(1))
+  token = sequence[3]
+  position = s.add(_basePosition(s), token)
+  headIndex = s.add(s.mul(token, heads), head)
+  rate = s.sigmoid(s.get(s.add(s.param(3), headIndex)))
+  alpha = s.plus(s.get(s.add(s.param(2), headIndex)), dt)
+  capped = s.selectF(s.greater(alpha, s.asFloat(s.param(13))), s.asFloat(s.param(13)), alpha)
+  softplus = s.ext(28, [s.plus(45, s.ext(27, [capped]))])
+  softplus = s.selectF(s.greater(alpha, s.asFloat(s.param(13))), alpha, softplus)
+  decay = s.ext(27, [s.times(baseDecay, softplus)])
+  decay = s.selectF(s.equal(position, 22), 24, decay)
+  query = s.add(s.param(0), s.add(s.mul(token, queryWidth), channel))
+  key = s.add(query, keyWidth)
+  value = s.get(s.add(s.param(1), s.add(s.mul(token, s.param(11)), s.add(queryWidth, row))))
+
+  s.emit(62, [28, 24])
+  predict = s.loopFrom(27, 22, width, baseSpv._uint(1))
+  col = predict[3]
+  state = s.getState(s.add(matrixBase, s.mul(col, rows)))
+  k = s.get(s.add(key, col))
+  s.emit(62, [28, s.ext(50, [s.times(decay, state), k, s.loadF(28)])])
+  s.endLoop(predict)
+
+  residual = s.times(rate, s.minus(value, s.loadF(28)))
+  s.emit(62, [28, 24])
+  update = s.loopFrom(27, 22, width, baseSpv._uint(1))
+  col = update[3]
+  address = s.add(matrixBase, s.mul(col, rows))
+  state = s.getState(address)
+  k = s.get(s.add(key, col))
+  q = s.get(s.add(query, col))
+  updated = s.ext(50, [residual, k, s.times(decay, state)])
+  s.setState(address, updated)
+  s.emit(62, [28, s.ext(50, [q, updated, s.loadF(28)])])
+  s.endLoop(update)
+  output = s.add(s.param(4), s.add(s.mul(token, rows), row))
+  s.set(output, s.times(scale, s.loadF(28)))
+  s.endLoop(sequence)
+  s.endIf(enabled)
+end function
+
+function _attention(s, operation)
+  index = s.coordinate(0)
+  token = s.coordinate(2)
+  enabled = s.beginIf(s.less(token, _tokenCount(s)))
+  position = s.add(_basePosition(s), token)
+  count = s.add(position, baseSpv._uint(1))
+  width = s.param(6)
+  heads = s.param(7)
+  kvHeads = s.param(8)
+  queryWidth = s.mul(heads, width)
+  kvWidth = s.mul(kvHeads, width)
+  stride = s.mul(kvWidth, baseSpv._uint(2))
+  scoreStride = s.add(s.param(9), baseSpv._uint(1))
+  if operation == KV_APPEND then
+    active = s.beginIf(s.less(index, kvWidth))
+    offset = s.add(s.mul(token, kvWidth), index)
+    key = s.get(s.add(s.param(1), offset))
+    value = s.get(s.add(s.param(2), offset))
+    cache = s.add(s.mul(position, stride), index)
+    s.setState(cache, key)
+    s.setState(s.add(cache, kvWidth), value)
+    s.endIf(active)
+  else if operation == SCORES then
+    active = s.beginIf(s.less(index, count))
+    head = s.coordinate(1)
+    kvHead = s.divu(head, s.divu(heads, kvHeads))
+    query = s.add(s.param(0), s.add(s.mul(token, queryWidth), s.mul(head, width)))
+    key = s.add(s.mul(index, stride), s.mul(kvHead, width))
+    score = s.add(s.param(3), s.mul(s.add(s.mul(token, heads), head), scoreStride))
+    s.emit(62, [28, 24])
+    cycle = s.loopFrom(27, 22, width, baseSpv._uint(1))
+    col = cycle[3]
+    q = s.get(s.add(query, col))
+    k = s.getState(s.add(key, col))
+    s.emit(62, [28, s.ext(50, [q, k, s.loadF(28)])])
+    s.endLoop(cycle)
+    s.set(s.add(score, index), s.times(s.loadF(28), s.asFloat(s.param(10))))
+    s.endIf(active)
+  else if operation == SOFTMAX then
+    active = s.beginIf(s.less(index, heads))
+    score = s.add(s.param(3), s.mul(s.add(s.mul(token, heads), index), scoreStride))
+    s.emit(62, [28, 46])
+    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    value = s.get(s.add(score, cycle[3]))
+    s.emit(62, [28, s.ext(40, [value, s.loadF(28)])])
+    s.endLoop(cycle)
+    maximum = s.loadF(28)
+    s.emit(62, [28, 24])
+    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    address = s.add(score, cycle[3])
+    weight = s.ext(27, [s.minus(s.get(address), maximum)])
+    s.set(address, weight)
+    s.emit(62, [28, s.plus(s.loadF(28), weight)])
+    s.endLoop(cycle)
+    s.set(s.add(score, s.param(9)), s.loadF(28))
+    s.endIf(active)
+  else
+    active = s.beginIf(s.less(index, queryWidth))
+    head = s.divu(index, width)
+    channel = s.mod(index, width)
+    kvHead = s.divu(head, s.divu(heads, kvHeads))
+    value = s.add(kvWidth, s.add(s.mul(kvHead, width), channel))
+    score = s.add(s.param(3), s.mul(s.add(s.mul(token, heads), head), scoreStride))
+    s.emit(62, [28, 24])
+    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    past = cycle[3]
+    weight = s.get(s.add(score, past))
+    cached = s.getState(s.add(s.mul(past, stride), value))
+    s.emit(62, [28, s.ext(50, [cached, weight, s.loadF(28)])])
+    s.endLoop(cycle)
+    gateRow = s.add(s.param(5), s.mul(s.add(s.mul(token, heads), head), s.mul(width, baseSpv._uint(2))))
+    gate = s.get(s.add(gateRow, s.add(width, channel)))
+    output = s.add(s.param(4), s.add(s.mul(token, queryWidth), index))
+    averaged = s.divide(s.loadF(28), s.get(s.add(score, s.param(9))))
+    s.set(output, s.times(averaged, s.sigmoid(gate)))
+    s.endIf(active)
+  end if
+  s.endIf(enabled)
+end function
+
+function _bestToken(s, partial)
+  invocation = s.coordinate(0)
+  lane = s.mod(invocation, baseSpv._uint(64))
+  group = s.divu(invocation, baseSpv._uint(64))
+  start = lane
+  limit = s.param(1)
+  if partial then
+    offset = s.mul(group, 413)
+    start = s.add(offset, lane)
+    last = s.add(offset, 413)
+    limit = s.selectU(s.less(limit, last), limit, last)
+  end if
+  s.emit(62, [28, 46])
+  s.emit(62, [33, 22])
+  cycle = s.loopFrom(27, start, limit, baseSpv._uint(64))
+  index = cycle[3]
+  if not partial then index = s.asUint(s.get(s.add(s.param(3), index))) end if
+  score = s.get(s.add(s.param(0), index))
+  previous = s.loadF(28)
+  better = s.greater(score, previous)
+  s.emit(62, [28, s.selectF(better, score, previous)])
+  s.emit(62, [33, s.selectU(better, index, s.loadU(33))])
+  s.endLoop(cycle)
+  s.emit(62, [s.shared(lane), s.loadF(28)])
+  s.emit(62, [s.shared(s.add(lane, baseSpv._uint(64))), s.asFloat(s.loadU(33))])
+  s.barrier()
+  leader = s.beginIf(s.equal(lane, 22))
+  s.emit(62, [28, 46])
+  s.emit(62, [33, 22])
+  cycle = s.loopFrom(27, 22, baseSpv._uint(64), baseSpv._uint(1))
+  score = s.loadF(s.shared(cycle[3]))
+  index = s.asUint(s.loadF(s.shared(s.add(cycle[3], baseSpv._uint(64)))))
+  previous = s.loadF(28)
+  winner = s.loadU(33)
+  equalScore = s.kernel.value(180, 19, [score, previous])
+  lowerIndex = s.less(index, winner)
+  tie = s.kernel.value(167, 19, [equalScore, lowerIndex])
+  better = s.kernel.value(166, 19, [s.greater(score, previous), tie])
+  s.emit(62, [28, s.selectF(better, score, previous)])
+  s.emit(62, [33, s.selectU(better, index, winner)])
+  s.endLoop(cycle)
+  s.set(s.add(s.param(2), group), s.asFloat(s.loadU(33)))
+  s.endIf(leader)
+end function

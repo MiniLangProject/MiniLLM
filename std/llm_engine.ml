@@ -14,6 +14,7 @@ import std.string as strings
 import std.time as clock
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_vulkan as vk
+import std.llm_qwen_gpu as qwenGpu
 #endif
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_qwen_vision as vision
@@ -254,6 +255,9 @@ struct Generation
   reused
 
   function close()
+#if defined(MLLM_MINILANG_VULKAN)
+    if this.decoder is qwenGpu.Session then return this.decoder.close() end if
+#endif
     if this.decoder.pool is not void then this.decoder.pool.close() end if
     this.decoder.close()
   end function
@@ -366,6 +370,9 @@ struct Generation
     this.topK = topK
     this.topP = topP
     this.penalty = penalty
+#if defined(MLLM_MINILANG_VULKAN)
+    if this.decoder is qwenGpu.Session then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
+#endif
     this.rng = random.seeded(seed)
     this.started = started
     this.ended = -1
@@ -460,6 +467,11 @@ struct Generation
       if this.position < len(this.prompt) then
         if this.batchTokens > 1 and len(this.rotary) == 0 then
           count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
+#if defined(MLLM_MINILANG_VULKAN)
+          // Recurrent checkpoints must describe the boundary at which the
+          // batched decoder actually stopped, never a token inside the batch.
+          if this.decoder is qwenGpu.Session then count = math.min(count, 32 - this.position % 32) end if
+#endif
           if count > 1 then
             ready = this._prefill(count)
             if not ready then break end if
@@ -486,7 +498,8 @@ struct Generation
         end if
       end if
       if this.ended >= 0 or this._interrupted() then break end if
-      token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng)
+      token = logits
+      if typeof(logits) != "int" then token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng) end if
       if this.vocabulary.isEnding(token) then
         this.finish("eog")
         break
@@ -515,13 +528,24 @@ struct Generation
 end struct
 
 function newGeneration(engine, context, batchTokens, threads)
-  decoder = engine.model.newSession(context)
-  if threads > 1 then
+  decoder = void
+  batch = 1
+#if defined(MLLM_MINILANG_VULKAN)
+  if engine.compute is not void and engine.projector is void and engine.model is qwen.QwenModel and engine.model.recurrent and engine.model.output.accelerator is not void then
+    accelerated = try(qwenGpu.open(engine.model, engine.compute, context, batchTokens))
+    if accelerated is qwenGpu.Session then
+      decoder = accelerated
+      batch = decoder.batch
+    end if
+  end if
+#endif
+  reference = decoder is void
+  if reference then decoder = engine.model.newSession(context) end if
+  if reference and threads > 1 then
     pool = try(workers.ThreadPool.new(threads))
     if typeof(pool) == "error" then decoder.close() return pool end if
     decoder.pool = pool
   end if
-  batch = 1
   if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
   return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0)
 end function

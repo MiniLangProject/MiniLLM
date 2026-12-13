@@ -1,5 +1,7 @@
 // Opt-in native GPU inference smoke test for Qwen3.5-2B Q4_K_M.
 import std.llm as llm
+import std.llm_llama_cpu as llama
+import std.llm_qwen_gpu as gpu
 import std.string as strings
 
 function checkRewind(model)
@@ -21,6 +23,30 @@ function checkRewind(model)
     end for
   end for
   decoder.close()
+  return true
+end function
+
+function checkGraph(engine)
+  decoder = gpu.open(engine.model, engine.compute, 128, 32)
+  tokens = array(32)
+  for i = 0 to 31
+    tokens[i] = 31 + i
+  end for
+  prepared = decoder.prefill(tokens, 0, len(tokens), 0)
+  saved = decoder.checkpoint()
+  logits = decoder.forward(63, true)
+  expected = llama.greedy(logits)
+  decoder.greedy = true
+  extra = decoder.forward(64, false)
+  rewound = decoder.rewind(32, saved)
+  replay = decoder.forward(63, true)
+  reset = decoder.reset()
+  for each token in tokens
+    ignored = decoder.forward(token, false)
+  end for
+  individual = decoder.forward(63, true)
+  decoder.close()
+  if expected != replay or expected != individual then return error(1783, "GPU prefill, greedy selection or checkpoint replay changed the next token") end if
   return true
 end function
 
@@ -50,6 +76,7 @@ function main(args)
   try(session.close())
   try(session.close())
   verified = checkRewind(model)
+  graph = checkGraph(model.handle)
   try(model.close())
   try(model.close())
   cpuModel = try(llm.Model.open(args[0], false, 0))

@@ -6,6 +6,7 @@ import std.bytes as raw
 import std.ds.hashmap as map
 import std.llm_gguf as gguf
 import std.llm_spirv as spirv
+import std.llm_spirv_graph as graphSpv
 import std.process as process
 import std.threading as threads
 
@@ -15,6 +16,8 @@ extern function _destroyInstance(instance as ptr, allocator as ptr) from "vulkan
 extern function _devices(instance as ptr, count as bytes, devices as bytes) from "vulkan-1.dll" symbol "vkEnumeratePhysicalDevices" returns i32
 extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
 extern function _properties(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceProperties" returns void
+extern function _properties2(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceProperties2" returns void
+extern function _features2(physical as ptr, features as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceFeatures2" returns void
 extern function _memoryProperties(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
 extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "vulkan-1.dll" symbol "vkCreateDevice" returns i32
 extern function _destroyDevice(device as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyDevice" returns void
@@ -50,6 +53,7 @@ extern function _push(command as ptr, layout as ptr, stages as u32, offset as u3
 extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "vulkan-1.dll" symbol "vkCmdDispatch" returns void
 extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "vulkan-1.dll" symbol "vkCmdDispatchIndirect" returns void
 extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "vulkan-1.dll" symbol "vkCmdCopyBuffer" returns void
+extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "vulkan-1.dll" symbol "vkCmdFillBuffer" returns void
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "vulkan-1.dll" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "vulkan-1.dll" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
@@ -61,6 +65,8 @@ extern function _destroyInstance(instance as ptr, allocator as ptr) from "libvul
 extern function _devices(instance as ptr, count as bytes, devices as bytes) from "libvulkan.so.1" symbol "vkEnumeratePhysicalDevices" returns i32
 extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
 extern function _properties(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceProperties" returns void
+extern function _properties2(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceProperties2" returns void
+extern function _features2(physical as ptr, features as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceFeatures2" returns void
 extern function _memoryProperties(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
 extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "libvulkan.so.1" symbol "vkCreateDevice" returns i32
 extern function _destroyDevice(device as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyDevice" returns void
@@ -96,6 +102,7 @@ extern function _push(command as ptr, layout as ptr, stages as u32, offset as u3
 extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "libvulkan.so.1" symbol "vkCmdDispatch" returns void
 extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "libvulkan.so.1" symbol "vkCmdDispatchIndirect" returns void
 extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "libvulkan.so.1" symbol "vkCmdCopyBuffer" returns void
+extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "libvulkan.so.1" symbol "vkCmdFillBuffer" returns void
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "libvulkan.so.1" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "libvulkan.so.1" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "libvulkan.so.1" symbol "vkQueueWaitIdle" returns i32
@@ -111,6 +118,13 @@ const STORAGE_USAGE = 0x20
 const INDIRECT_USAGE = 0x100
 const TRANSFER_SRC_USAGE = 1
 const TRANSFER_DST_USAGE = 2
+const GRAPH_CHECKPOINTS = 4
+const GRAPH_FIRST_SAVE = 3
+const GRAPH_FIRST_RESTORE = GRAPH_FIRST_SAVE + GRAPH_CHECKPOINTS
+const GRAPH_INITIALIZE = GRAPH_FIRST_RESTORE + GRAPH_CHECKPOINTS
+const VULKAN_1_0 = 0x00400000
+const VULKAN_1_1 = 0x00401000
+const VULKAN_1_3 = 0x00403000
 
 function _structure(size, kind)
   data = bytes(size)
@@ -155,6 +169,8 @@ struct Compute
   programs
   mutex
   residentBytes
+  subgroup32
+  packedDot
 
   function close()
     if this.device != 0 then
@@ -218,6 +234,14 @@ struct Compute
     prepared = try(_prepareAttention(this, width, heads, kvHeads, context, scale, cacheBytes, scratchBytes))
     this.mutex.release()
     return prepared
+  end function
+
+  function prepareGraph(plan)
+    if this.device == 0 then return error(VULKAN_ERROR, "Vulkan compute is closed") end if
+    if not this.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    result = try(_prepareGraph(this, plan))
+    this.mutex.release()
+    return result
   end function
 end struct
 
@@ -336,7 +360,7 @@ function _selectDevice(instance, allowSoftware)
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
       if rank > highest and (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         highest = rank
-        selected = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256))]
+        selected = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0)]
       end if
     end for
   end for
@@ -347,10 +371,33 @@ function _selectDevice(instance, allowSoftware)
   return selected
 end function
 
-function _openDevice(instance, allowSoftware)
+function _supportsSubgroup32(physical)
+  subgroup = _structure(32, 1000094000)
+  props = _structure(1040, 1000059001)
+  _put(props, 8, nativeBytesPtr(subgroup))
+  _properties2(physical, props)
+  return raw.readU32LE(subgroup, 16) == 32 and (raw.readU32LE(subgroup, 20) & COMPUTE_STAGE) != 0 and (raw.readU32LE(subgroup, 24) & 5) == 5
+end function
+
+function _packedDotFeature(physical)
+  dotProperties = _structure(160, 1000280001)
+  props = _structure(1040, 1000059001)
+  _put(props, 8, nativeBytesPtr(dotProperties))
+  _properties2(physical, props)
+  // Both signed and mixed-sign 4x8 packed instructions must be accelerated.
+  if raw.readU32LE(dotProperties, 32) == 0 or raw.readU32LE(dotProperties, 36) == 0 then return end if
+  feature = _structure(24, 1000280000)
+  features = _structure(256, 1000059000)
+  _put(features, 8, nativeBytesPtr(feature))
+  _features2(physical, features)
+  if raw.readU32LE(feature, 16) != 0 then return feature end if
+end function
+
+function _openDevice(instance, allowSoftware, api)
   selected = _selectDevice(instance, allowSoftware)
   physical = selected[0]
   family = selected[1]
+  subgroup32 = api >= VULKAN_1_1 and selected[3] >= VULKAN_1_1 and _supportsSubgroup32(physical)
   priority = bytes(4)
   raw.writeU32LE(priority, 0, 0x3f800000) // 1.0f
   queueInfo = _structure(40, 2)
@@ -358,6 +405,11 @@ function _openDevice(instance, allowSoftware)
   raw.writeU32LE(queueInfo, 24, 1)
   _put(queueInfo, 32, nativeBytesPtr(priority))
   info = _structure(72, 3)
+  dotFeature = void
+  if subgroup32 and api >= VULKAN_1_3 and selected[3] >= VULKAN_1_3 then
+    dotFeature = _packedDotFeature(physical)
+    if not (dotFeature is void) then _put(info, 8, nativeBytesPtr(dotFeature)) end if
+  end if
   raw.writeU32LE(info, 20, 1)
   _put(info, 24, nativeBytesPtr(queueInfo))
   slot = bytes(8)
@@ -371,15 +423,31 @@ function _openDevice(instance, allowSoftware)
     _destroyDevice(device, 0)
     return mutex
   end if
-  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0)
+  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0, subgroup32, not (dotFeature is void))
 end function
 
 function open()
   slot = bytes(8)
-  checked = _check(_createInstance(_structure(64, 1), 0, slot), "vkCreateInstance")
+  application = _structure(48, 0)
+  info = _structure(64, 1)
+  _put(info, 24, nativeBytesPtr(application))
+  api = VULKAN_1_3
+  raw.writeU32LE(application, 44, api)
+  status = _createInstance(info, 0, slot)
+  if status == -9 then // VK_ERROR_INCOMPATIBLE_DRIVER
+    api = VULKAN_1_1
+    raw.writeU32LE(application, 44, api)
+    status = _createInstance(info, 0, slot)
+  end if
+  if status == -9 then
+    api = VULKAN_1_0
+    raw.writeU32LE(application, 44, api)
+    status = _createInstance(info, 0, slot)
+  end if
+  checked = _check(status, "vkCreateInstance")
   instance = _get(slot, 0)
   allowSoftware = process.environment("MLLM_VULKAN_ALLOW_SOFTWARE") == "1"
-  result = try(_openDevice(instance, allowSoftware))
+  result = try(_openDevice(instance, allowSoftware, api))
   if typeof(result) == "error" then _destroyInstance(instance, 0) end if
   return result
 end function
@@ -475,19 +543,28 @@ function _bindings(program, slot)
   program.descriptors = _get(slot, 0)
 end function
 
-function _sets(job, descriptors, slot)
+function _descriptorPoolFor(job, capacity, slot)
   device = job.device
-  layoutSlot = bytes(8)
-  _put(layoutSlot, 0, descriptors)
   poolSize = bytes(8)
   raw.writeU32LE(poolSize, 0, STORAGE_BUFFER)
-  raw.writeU32LE(poolSize, 4, 3)
+  raw.writeU32LE(poolSize, 4, 3 * capacity)
   poolInfo = _structure(40, 33)
-  raw.writeU32LE(poolInfo, 20, 1)
+  raw.writeU32LE(poolInfo, 20, capacity)
   raw.writeU32LE(poolInfo, 24, 1)
   _put(poolInfo, 32, nativeBytesPtr(poolSize))
   checked = _check(_descriptorPool(device, poolInfo, 0, slot), "vkCreateDescriptorPool")
   job.descriptorPool = _get(slot, 0)
+end function
+
+function _sets(job, descriptors, slot)
+  _descriptorPoolFor(job, 1, slot)
+  return _allocateSet(job, descriptors, job.buffers)
+end function
+
+function _allocateSet(job, descriptors, buffers)
+  device = job.device
+  layoutSlot = bytes(8)
+  _put(layoutSlot, 0, descriptors)
   alloc = _structure(40, 34)
   _put(alloc, 16, job.descriptorPool)
   raw.writeU32LE(alloc, 24, 1)
@@ -497,7 +574,7 @@ function _sets(job, descriptors, slot)
   infos = bytes(72)
   writes = bytes(192)
   for i = 0 to 2
-    buffer = job.buffers[i]
+    buffer = buffers[i]
     _put(infos, i * 24, buffer.handle)
     _put(infos, i * 24 + 16, buffer.size)
     base = i * 64
@@ -512,12 +589,14 @@ function _sets(job, descriptors, slot)
   return setSlot
 end function
 
-function _pipeline(program, slot, kind)
+function _pipeline(program, slot, kind, subgroup32)
   device = program.device
   _bindings(program, slot)
   range = bytes(12)
   raw.writeU32LE(range, 0, COMPUTE_STAGE)
-  raw.writeU32LE(range, 8, 8)
+  pushBytes = 8
+  if kind >= graphSpv.PROJECT then pushBytes = graphSpv.PUSH_WORDS * 4 end if
+  raw.writeU32LE(range, 8, pushBytes)
   layoutSlot = bytes(8)
   _put(layoutSlot, 0, program.descriptors)
   info = _structure(48, 30)
@@ -529,7 +608,8 @@ function _pipeline(program, slot, kind)
   program.layout = _get(slot, 0)
 
   code = void
-  if kind <= spirv.ATTENTION_SCORES then code = spirv.attention(kind)
+  if kind >= graphSpv.PROJECT then code = graphSpv.code(kind, subgroup32)
+  else if kind <= spirv.ATTENTION_SCORES then code = spirv.attention(kind)
   else code = spirv.matrixVector(kind) end if
   moduleInfo = _structure(40, 16)
   _put(moduleInfo, 24, len(code))
@@ -549,16 +629,25 @@ function _pipeline(program, slot, kind)
 end function
 
 function _startCommand(compute, job, slot)
+  _commandBuffers(compute, job, slot, 1)
+  return _beginAt(slot, 0)
+end function
+
+function _commandBuffers(compute, job, slots, count)
   device = job.device
   info = _structure(24, 39)
   raw.writeU32LE(info, 20, compute.family)
-  checked = _check(_commandPool(device, info, 0, slot), "vkCreateCommandPool")
-  job.commands = _get(slot, 0)
+  pool = bytes(8)
+  checked = _check(_commandPool(device, info, 0, pool), "vkCreateCommandPool")
+  job.commands = _get(pool, 0)
   alloc = _structure(32, 40)
   _put(alloc, 16, job.commands)
-  raw.writeU32LE(alloc, 28, 1)
-  checked = _check(_allocateCommand(device, alloc, slot), "vkAllocateCommandBuffers")
-  command = _get(slot, 0)
+  raw.writeU32LE(alloc, 28, count)
+  checked = _check(_allocateCommand(device, alloc, slots), "vkAllocateCommandBuffers")
+end function
+
+function _beginAt(slots, index)
+  command = _get(slots, index * 8)
   begin = _structure(32, 42)
   checked = _check(_beginCommand(command, begin), "vkBeginCommandBuffer")
   return command
@@ -632,7 +721,7 @@ function _program(compute, kind)
   program = compute.programs.get(kind)
   if program is void then
     program = Program(compute.device, 0, 0, 0, 0)
-    created = try(_pipeline(program, bytes(8), kind))
+    created = try(_pipeline(program, bytes(8), kind, compute.subgroup32))
     if typeof(created) == "error" then program.close() return created end if
     compute.programs.set(kind, program)
   end if
@@ -696,6 +785,243 @@ function _runJob(compute, job)
   _put(job.submission, 48, nativeBytesPtr(job.commandSlot))
   checked = _check(_submit(compute.queue, 1, job.submission, 0), "vkQueueSubmit")
   return _check(_wait(compute.queue), "vkQueueWaitIdle")
+end function
+
+// Reusable dispatch lists retain borrowed weight buffers through the model.
+// Only the arena, the per-layer state and the recorded commands are session-owned.
+struct GraphDispatch
+  operation
+  backing
+  parameters
+  groupsX
+  groupsY
+  perToken
+  waitBefore
+end struct
+
+struct GraphPlan
+  arenaWords
+  states
+  initialization
+  body
+  head
+  heads
+  batch
+  input
+  logits
+  vocabularySize
+  best
+end struct
+
+struct GraphState
+  words
+  recurrent
+end struct
+
+struct CheckpointBuffer
+  buffer
+  bytesPerState
+end struct
+
+struct Graph
+  compute
+  job
+  arena
+  states
+  recurrentBuffers
+  commands
+  inputs
+  submission
+  header
+  plan
+  savedPositions
+
+  function run(position, count, input, wantLogits, greedy)
+    if this.job is void or this.compute.device == 0 then return error(VULKAN_ERROR, "Vulkan graph is closed") end if
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    result = try(_runGraph(this, position, count, input, wantLogits, greedy))
+    this.compute.mutex.release()
+    return result
+  end function
+
+  function snapshot(position)
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    slot = (position div 32) % GRAPH_CHECKPOINTS
+    saved = try(_submitGraph(this, GRAPH_FIRST_SAVE + slot, false))
+    if typeof(saved) != "error" then this.savedPositions[slot] = position end if
+    this.compute.mutex.release()
+    if typeof(saved) == "error" then return saved end if
+    return position
+  end function
+
+  function restore(position)
+    slot = (position div 32) % GRAPH_CHECKPOINTS
+    if this.savedPositions[slot] != position then return error(VULKAN_ERROR, "expired Vulkan graph checkpoint") end if
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    restored = try(_submitGraph(this, GRAPH_FIRST_RESTORE + slot, false))
+    this.compute.mutex.release()
+    return restored
+  end function
+
+  function close()
+    if this.job is void or this.compute.device == 0 then return true end if
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    _freeJobs(this.compute, [this.job])
+    this.job = void
+    this.compute.mutex.release()
+    return true
+  end function
+end struct
+
+function _prepareGraph(compute, plan)
+  job = Job(compute.device, [], 0, 0, void, void, void)
+  result = try(_initializeGraph(compute, job, plan))
+  if typeof(result) == "error" then job.close() return result end if
+  compute.jobs = compute.jobs + [job]
+  return result
+end function
+
+function _initializeGraph(compute, job, plan)
+  arena = _buffer(compute, job, plan.arenaWords * 4, false, STORAGE_USAGE | INDIRECT_USAGE, true)
+  states = []
+  recurrent = []
+  for each spec in plan.states
+    size = spec.words * 4
+    usage = STORAGE_USAGE
+    if spec.recurrent then
+      size = size * (GRAPH_CHECKPOINTS + 1)
+      usage = usage | TRANSFER_SRC_USAGE | TRANSFER_DST_USAGE
+    end if
+    state = _buffer(compute, job, size, true, usage, false)
+    if spec.recurrent then recurrent = recurrent + [CheckpointBuffer(state, spec.words * 4)] end if
+    states = states + [state]
+  end for
+  for each initial in plan.initialization
+    _copyTo(arena.address + initial[0] * 4, initial[1], len(initial[1]))
+  end for
+
+  commands = bytes((GRAPH_INITIALIZE + 1) * 8)
+  inputs = bytes(16)
+  header = bytes(20)
+  submission = _structure(72, 4)
+  graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(GRAPH_CHECKPOINTS, -1))
+  _descriptorPoolFor(job, len(plan.body) + len(plan.head), bytes(8))
+  _commandBuffers(compute, job, commands, GRAPH_INITIALIZE + 1)
+  sets = map.HashMap.new()
+  _recordGraph(graph, 0, plan.body, 1, sets)
+  _recordGraph(graph, 1, plan.body, plan.batch, sets)
+  _recordGraph(graph, 2, plan.head, 1, sets)
+  for i = 0 to GRAPH_CHECKPOINTS - 1
+    _recordCheckpoint(graph, GRAPH_FIRST_SAVE + i, i, false)
+    _recordCheckpoint(graph, GRAPH_FIRST_RESTORE + i, i, true)
+  end for
+  command = _beginAt(commands, GRAPH_INITIALIZE)
+  for each state in recurrent
+    _fillBuffer(command, state.buffer.handle, 0, state.bytesPerState, 0)
+  end for
+  _transferBarrier(command, 0x800, 0x60)
+  checked = _check(_endCommand(command), "vkEndCommandBuffer")
+  checked = _submitGraph(graph, GRAPH_INITIALIZE, false)
+  return graph
+end function
+
+function _transferBarrier(command, stages, access)
+  memory = _structure(24, 46)
+  raw.writeU32LE(memory, 16, 0x1000) // transfer write
+  raw.writeU32LE(memory, 20, access)
+  _barrier(command, 0x1000, stages, 0, 1, memory, 0, 0, 0, 0)
+end function
+
+function _recordCheckpoint(graph, index, slot, restore)
+  command = _beginAt(graph.commands, index)
+  _shaderBarrier(command, 0x1000, 0x1800) // transfer reads and writes
+  region = bytes(24)
+  for each state in graph.recurrentBuffers
+    offset = (slot + 1) * state.bytesPerState
+    if restore then
+      _put(region, 0, offset)
+      _put(region, 8, 0)
+    else
+      _put(region, 0, 0)
+      _put(region, 8, offset)
+    end if
+    _put(region, 16, state.bytesPerState)
+    _copyBuffer(command, state.buffer.handle, state.buffer.handle, 1, region)
+  end for
+  _transferBarrier(command, 0x1800, 0x1860) // transfer and compute reads and writes
+  return _check(_endCommand(command), "vkEndCommandBuffer")
+end function
+
+function _recordGraph(graph, index, dispatches, batch, sets)
+  command = _beginAt(graph.commands, index)
+  first = true
+  for each dispatch in dispatches
+    if not first and dispatch.waitBefore then _shaderBarrier(command, 0x800, 0x60) end if
+    first = false
+    operation = dispatch.operation
+    projectionTile = 1
+    if batch > 1 and graph.compute.subgroup32 and operation >= graphSpv.PROJECT and operation < graphSpv.RMS then
+      operation = graphSpv.BATCH_PROJECT + operation - graphSpv.PROJECT
+      projectionTile = graphSpv.BATCH_TILE
+    end if
+    if batch > 1 and operation >= graphSpv.DOT_PROJECT and operation < graphSpv.DOT_BATCH_PROJECT then
+      operation = graphSpv.DOT_BATCH_PROJECT + operation - graphSpv.DOT_PROJECT
+      projectionTile = graphSpv.BATCH_TILE
+    end if
+    program = _program(graph.compute, operation)
+    backing = dispatch.backing
+    if backing is void then backing = graph.arena
+    else if typeof(backing) == "int" then backing = graph.states[backing] end if
+    slot = sets.get(backing.handle)
+    if slot is void then
+      slot = _allocateSet(graph.job, program.descriptors, [backing, graph.arena, graph.arena])
+      sets.set(backing.handle, slot)
+    end if
+    _bindProgram(command, program, slot)
+    _push(command, program.layout, COMPUTE_STAGE, 0, len(dispatch.parameters), dispatch.parameters)
+    if dispatch.groupsX == 0 then
+      _dispatchIndirect(command, graph.arena.handle, 8)
+    else
+      tokens = 1
+      if dispatch.perToken then tokens = (batch + projectionTile - 1) div projectionTile end if
+      _dispatch(command, dispatch.groupsX, dispatch.groupsY, tokens)
+    end if
+  end for
+  _shaderBarrier(command, 0x4800, 0x2060)
+  return _check(_endCommand(command), "vkEndCommandBuffer")
+end function
+
+function _runGraph(graph, position, count, input, wantLogits, greedy)
+  raw.writeU32LE(graph.header, 0, position)
+  raw.writeU32LE(graph.header, 4, count)
+  raw.writeU32LE(graph.header, 8, (position + count + 63) div 64)
+  raw.writeU32LE(graph.header, 12, graph.plan.heads)
+  raw.writeU32LE(graph.header, 16, count)
+  _copyTo(graph.arena.address, graph.header, len(graph.header))
+  _copyTo(graph.arena.address + graph.plan.input * 4, input, len(input))
+  index = 0
+  if count > 1 then index = 1 end if
+  checked = _submitGraph(graph, index, wantLogits)
+  if not wantLogits then return true end if
+  if greedy then
+    best = bytes(4)
+    _copyFrom(best, graph.arena.address + graph.plan.best * 4, 4)
+    return raw.readU32LE(best, 0)
+  end if
+  logits = bytes(graph.plan.vocabularySize * 4)
+  _copyFrom(logits, graph.arena.address + graph.plan.logits * 4, len(logits))
+  return logits
+end function
+
+function _submitGraph(graph, index, withHead)
+  _put(graph.inputs, 0, _get(graph.commands, index * 8))
+  _put(graph.inputs, 8, _get(graph.commands, 16))
+  commandCount = 1
+  if withHead then commandCount = 2 end if
+  raw.writeU32LE(graph.submission, 40, commandCount)
+  _put(graph.submission, 48, nativeBytesPtr(graph.inputs))
+  checked = _check(_submit(graph.compute.queue, 1, graph.submission, 0), "vkQueueSubmit graph")
+  return _check(_wait(graph.compute.queue), "vkQueueWaitIdle graph")
 end function
 
 function _multiply(matrix, input)
