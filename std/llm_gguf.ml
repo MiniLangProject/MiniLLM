@@ -12,6 +12,9 @@ const MAX_TENSOR_BYTES = 536870912
 const TYPE_F32 = 0
 const TYPE_F16 = 1
 const TYPE_Q4_0 = 2
+const TYPE_Q4_1 = 3
+const TYPE_Q5_0 = 6
+const TYPE_Q5_1 = 7
 const TYPE_Q8_0 = 8
 const TYPE_Q4_K = 12
 const TYPE_Q5_K = 13
@@ -142,6 +145,9 @@ function tensorLayout(kind)
   if kind == TYPE_F32 then return [1, 4] end if
   if kind == TYPE_F16 or kind == TYPE_BF16 then return [1, 2] end if
   if kind == TYPE_Q4_0 then return [32, 18] end if
+  if kind == TYPE_Q4_1 then return [32, 20] end if
+  if kind == TYPE_Q5_0 then return [32, 22] end if
+  if kind == TYPE_Q5_1 then return [32, 24] end if
   if kind == TYPE_Q8_0 then return [32, 34] end if
   if kind == TYPE_Q4_K then return [256, 144] end if
   if kind == TYPE_Q5_K then return [256, 176] end if

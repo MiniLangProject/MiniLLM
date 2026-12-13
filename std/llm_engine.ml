@@ -6,6 +6,7 @@ import std.llm_llama_cpu as llama
 import std.llm_qwen35_cpu as qwen
 import std.ds.hashmap as map
 import std.ds.list as lists
+import std.concurrent.thread_pool as workers
 import std.sort as sorting
 import std.math as math
 import std.random as random
@@ -14,7 +15,7 @@ import std.time as clock
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_vulkan as vk
 #endif
-#if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
+#if defined(MLLM_MINILANG_VULKAN)
 import std.llm_qwen_vision as vision
 import std.llm_qwen_audio as asr
 #endif
@@ -23,8 +24,9 @@ function _load(file)
   architecture = file.scalar("general.architecture", "")
   if architecture == "llama" then return llama.readModel(file) end if
   if architecture == "qwen35" then return qwen.readModel(file) end if
+  if architecture == "qwen3" then return qwen.readDenseModel(file, architecture, false) end if
   if architecture == "qwen3vl" and strings.contains(file.scalar("tokenizer.chat_template", ""), "<asr_text>") then
-    return qwen.readAsrModel(file)
+    return qwen.readDenseModel(file, architecture, true)
   end if
   return error(1793, "unsupported MiniLang CPU architecture: " + architecture)
 end function
@@ -47,7 +49,7 @@ struct Engine
   mediaKind
 
   function attachProjector(path)
-#if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
+#if defined(MLLM_MINILANG_VULKAN)
     if this.compute is void or not (this.model is qwen.QwenModel) then
       return error(1796, "media inference requires a compatible Qwen model and Vulkan")
     end if
@@ -63,7 +65,7 @@ struct Engine
     this.gpuBytes = this.compute.residentBytes
     return true
 #else
-    return error(1796, "multimodal inference requires the Windows Vulkan build")
+    return error(1796, "multimodal inference requires a Vulkan build")
 #endif
   end function
 
@@ -221,6 +223,7 @@ struct Generation
   decoder
   vocabulary
   context
+  batchTokens
   timeout
   stops
   prompt
@@ -251,6 +254,7 @@ struct Generation
   reused
 
   function close()
+    if this.decoder.pool is not void then this.decoder.pool.close() end if
     this.decoder.close()
   end function
 
@@ -338,8 +342,9 @@ struct Generation
       rotary = prepared.rotary
       nextPosition = prepared.nextPosition
     end if
-    if len(ids) == 0 or len(ids) > this.context - limit then
-      return error(1793, "prompt and requested output exceed the context window or prompt is empty")
+    if len(ids) == 0 then return error(1793, "prompt is empty") end if
+    if len(ids) > this.context - limit then
+      return error(1793, "prompt and requested output exceed the session context")
     end if
     reused = 0
     if len(rotary) == 0 then reused = this._reuse(ids)
@@ -378,10 +383,36 @@ struct Generation
     this.ended = clock.ticks()
   end function
 
-  function _timedOut()
+  function _interrupted()
+    if threadStopRequested() then
+      this.finish("cancel")
+      return true
+    end if
     if this.timeout == 0 then return false end if
     if clock.ticks() - this.started < this.timeout then return false end if
     this.finish("timeout")
+    return true
+  end function
+
+  function _prefill(count)
+    deadline = 0
+    if this.timeout > 0 then deadline = this.started + this.timeout end if
+    ready = try(this.decoder.prefill(this.prompt, this.position, count, deadline))
+    if typeof(ready) == "error" then
+      invalidated = this._resetCache()
+      return ready
+    end if
+    if not ready then
+      invalidated = this._resetCache()
+      interrupted = this._interrupted()
+      return false
+    end if
+    for i = this.position to this.position + count - 1
+      token = this.prompt[i]
+      this.history.add(token)
+      recorded = this._record(token)
+    end for
+    this.position = this.position + count
     return true
   end function
 
@@ -424,9 +455,17 @@ struct Generation
   function next()
     if this.ended >= 0 then return this._takeText(true) end if
     while this.ended < 0
-      if this._timedOut() then break end if
+      if this._interrupted() then break end if
       logits = void
       if this.position < len(this.prompt) then
+        if this.batchTokens > 1 and len(this.rotary) == 0 then
+          count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
+          if count > 1 then
+            ready = this._prefill(count)
+            if not ready then break end if
+            continue
+          end if
+        end if
         token = this.prompt[this.position]
         if typeof(token) == "int" then this.history.add(token) end if
         this.position = this.position + 1
@@ -446,7 +485,7 @@ struct Generation
           recorded = this._record(this.nextToken)
         end if
       end if
-      if this.ended >= 0 or this._timedOut() then break end if
+      if this.ended >= 0 or this._interrupted() then break end if
       token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng)
       if this.vocabulary.isEnding(token) then
         this.finish("eog")
@@ -475,7 +514,14 @@ struct Generation
   end function
 end struct
 
-function newGeneration(engine, context)
+function newGeneration(engine, context, batchTokens, threads)
   decoder = engine.model.newSession(context)
-  return Generation(decoder, engine.model.vocabulary, context, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0)
+  if threads > 1 then
+    pool = try(workers.ThreadPool.new(threads))
+    if typeof(pool) == "error" then decoder.close() return pool end if
+    decoder.pool = pool
+  end if
+  batch = 1
+  if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
+  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0)
 end function

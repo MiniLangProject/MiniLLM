@@ -1,6 +1,6 @@
 # Fetch pinned GGUF smoke-test models and projectors on request.
 [CmdletBinding()]
-param([switch]$DownloadTestModel, [switch]$DownloadProjector, [switch]$DownloadAudioTestModel)
+param([switch]$DownloadTestModel, [switch]$DownloadProjector, [switch]$DownloadAudioTestModel, [switch]$DownloadQwen3TestModel)
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -19,6 +19,17 @@ if ($DownloadTestModel) {
   $actual = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash
   if ($actual -ne '57A1085840F497D764A7FC5D346922DBDE961EFB54CC792EA81D694FD846A1D8') { throw 'Test GGUF checksum mismatch.' }
   Write-Host "Test model: $model"
+}
+if ($DownloadQwen3TestModel) {
+  $textModel = Join-Path $root 'Qwen3-0.6B-Q5_0.gguf'
+  if (-not (Test-Path -LiteralPath $textModel)) {
+    & curl.exe -L --fail --retry 3 --continue-at - -o $textModel 'https://huggingface.co/second-state/Qwen3-0.6B-GGUF/resolve/9c1e90ceb7ee4dfe02235b861aa08f0640f89459/Qwen3-0.6B-Q5_0.gguf?download=true'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not download the Qwen3 test model.' }
+  }
+  if ((Get-FileHash -LiteralPath $textModel -Algorithm SHA256).Hash -ne 'D1297E04EB8E6DA8F4EF8569C6BBE4F2B1C5712F545B683408BB2238CD4A6C2D') {
+    throw 'Qwen3 test model checksum mismatch.'
+  }
+  Write-Host "Qwen3 test model: $textModel"
 }
 if ($DownloadProjector) {
   if (-not (Test-Path -LiteralPath $projector)) {

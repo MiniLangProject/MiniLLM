@@ -6,6 +6,25 @@ import std.llm_gguf as gguf
 import std.math as math
 
 const TENSOR_ERROR = 1791
+const CPU_TILE_VALUES = 1048576
+const CPU_GC_HEADROOM = 268435456
+
+#if TARGET_OS == "windows"
+extern function _copyFloatBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+#else
+extern function _copyFloatBytes(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
+#endif
+
+binary struct Float32Lane
+  a as f32
+  b as f32
+  c as f32
+  d as f32
+end struct
+
+binary struct Float64Slot
+  value as f64
+end struct
 
 // GGUF stores dimension 0 contiguously, followed by dimension 1. Each row
 // starts on a quantization block boundary.
@@ -43,23 +62,150 @@ struct Matrix
       result = this.accelerator.multiplyBytes(packed)
       return unpackFloat32(result)
     end if
-    output = array(this.rows)
-    scratch = array(this.width)
-    data = this.data
-    kind = this.kind
-    rowBytes = this.rowBytes
-    width = this.width
-    for row = 0 to this.rows - 1
-      decoded = _decodeRow(data, kind, row * rowBytes, width, scratch)
-      total = 0.0
-      for i = 0 to width - 1
-        total = total + scratch[i] * input[i]
-      end for
-      output[row] = total
+    output = _singleTile(this, [input])
+    return output[0]
+  end function
+
+  function multiplyWithPool(input, pool)
+    if pool is void or this.accelerator is not void then return this.multiply(input) end if
+    output = this.multiplyBatch([input], pool)
+    return output[0]
+  end function
+
+  function multiplyBatch(inputs, pool)
+    if typeof(inputs) != "array" or len(inputs) == 0 then return error(TENSOR_ERROR, "empty matrix batch") end if
+    for each input in inputs
+      if typeof(input) != "array" or len(input) != this.width then return error(TENSOR_ERROR, "invalid vector width") end if
     end for
-    return output
+    if this.accelerator is not void then
+      output = array(len(inputs))
+      for i = 0 to len(inputs) - 1
+        output[i] = this.multiply(inputs[i])
+      end for
+      return output
+    end if
+    parts = 1
+    if pool is not void then parts = math.min(pool.workerCount(), (this.rows + 63) div 64) end if
+    if parts == 1 then return _singleTile(this, inputs) end if
+    return _parallelRows(this, inputs, pool, parts)
   end function
 end struct
+
+struct RowWork
+  matrix
+  inputs
+  start
+  endRow
+end struct
+
+function _multiplyRows(work)
+  matrix = work.matrix
+  width = matrix.width
+  data = matrix.data
+  kind = matrix.kind
+  rowBytes = matrix.rowBytes
+  inputs = work.inputs
+  output = array(len(inputs))
+  pointers = array(len(inputs))
+  for i = 0 to len(inputs) - 1
+    output[i] = bytes((work.endRow - work.start) * 8)
+    pointers[i] = nativeBytesPtr(output[i])
+  end for
+  // Persist the results as raw doubles so temporary boxed floats can be
+  // reclaimed as contiguous regions, even when projections use many workers.
+  slot = Float64Slot(0.0)
+  pointer = nativeBinaryPtr(slot)
+  scratch = array(width)
+  for row = work.start to work.endRow - 1
+    decoded = _decodeRow(data, kind, row * rowBytes, width, scratch)
+    for token = 0 to len(inputs) - 1
+      input = inputs[token]
+      sum = 0.0
+      for col = 0 to width - 1
+        sum = sum + scratch[col] * input[col]
+      end for
+      slot.value = sum
+      _copyFloatBytes(pointers[token] + (row - work.start) * 8, pointer, 8)
+    end for
+  end for
+  return output
+end function
+
+function _writeRows(output, payloads, offset)
+  slot = Float64Slot(0.0)
+  pointer = nativeBinaryPtr(slot)
+  for token = 0 to len(payloads) - 1
+    data = payloads[token]
+    input = nativeBytesPtr(data)
+    rowCount = len(data) div 8
+    values = output[token]
+    for row = 0 to rowCount - 1
+      _copyFloatBytes(pointer, input + row * 8, 8)
+      values[offset + row] = slot.value
+    end for
+  end for
+end function
+
+function _singleTile(matrix, inputs)
+  output = array(len(inputs))
+  for i = 0 to len(inputs) - 1
+    output[i] = array(matrix.rows)
+  end for
+  payloads = _multiplyRows(RowWork(matrix, inputs, 0, matrix.rows))
+  _writeRows(output, payloads, 0)
+  return output
+end function
+
+function _parallelRows(matrix, inputs, pool, parts)
+  output = array(len(inputs))
+  for i = 0 to len(inputs) - 1
+    output[i] = array(matrix.rows)
+  end for
+  // Keep the live row jobs bounded. The caller collects between tiles when
+  // idle workers no longer own transient activation and dequantization data.
+  tileRows = math.max(1, CPU_TILE_VALUES div (matrix.width * (len(inputs) + 1)))
+  position = 0
+  ceiling = heap_bytes_reserved() - CPU_GC_HEADROOM
+  collectAt = math.min(ceiling, heap_bytes_used() + CPU_GC_HEADROOM)
+  while position < matrix.rows
+    count = math.min(tileRows, matrix.rows - position)
+    completed = _runRowTile(matrix, inputs, pool, output, position, count, math.min(parts, count))
+    position = position + count
+    if heap_bytes_used() >= collectAt then
+      gc_collect()
+      collectAt = math.min(ceiling, heap_bytes_used() + CPU_GC_HEADROOM)
+    end if
+  end while
+  return output
+end function
+
+function _runRowTile(matrix, inputs, pool, output, first, count, parts)
+  jobs = array(parts)
+  work = array(parts)
+  for i = 0 to parts - 1
+    work[i] = RowWork(matrix, inputs, first + (i * count) div parts, first + ((i + 1) * count) div parts)
+    jobs[i] = try(pool.submit(_multiplyRows, work[i]))
+  end for
+  failure = void
+  for i = 0 to parts - 1
+    job = jobs[i]
+    rows = void
+    if job is void then
+      rows = try(_multiplyRows(work[i]))
+    else if typeof(job) == "error" then
+      rows = job
+    else
+      if job.wait() then rows = try(job.getResult())
+      else rows = error(TENSOR_ERROR, "CPU projection worker did not finish") end if
+      closed = job.close()
+    end if
+    if typeof(rows) == "error" then failure = rows
+    else if rows is void then failure = error(TENSOR_ERROR, "CPU projection worker returned no rows")
+    else _writeRows(output, rows, work[i].start) end if
+  end for
+  if failure is not void then return failure end if
+  return true
+end function
 
 function load(model, name, width, rows)
   tensor = model.tensor(name)
@@ -122,18 +268,52 @@ end function
 
 function packFloat32(values)
   packed = bytes(len(values) * 4)
-  for i = 0 to len(values) - 1
+  complete = (len(values) div 4) * 4
+  if complete > 0 then
+    output = nativeBytesPtr(packed)
+    lane = Float32Lane(0, 0, 0, 0)
+    pointer = nativeBinaryPtr(lane)
+    i = 0
+    while i < complete
+      lane.a = values[i]
+      lane.b = values[i + 1]
+      lane.c = values[i + 2]
+      lane.d = values[i + 3]
+      _copyFloatBytes(output + i * 4, pointer, 16)
+      i = i + 4
+    end while
+  end if
+  i = complete
+  while i < len(values)
     bits = _f32Bits(values[i])
     raw.writeU32LE(packed, i * 4, bits)
-  end for
+    i = i + 1
+  end while
   return packed
 end function
 
 function unpackFloat32(data)
   values = array(len(data) div 4)
-  for i = 0 to len(values) - 1
+  complete = (len(values) div 4) * 4
+  if complete > 0 then
+    input = nativeBytesPtr(data)
+    lane = Float32Lane(0, 0, 0, 0)
+    pointer = nativeBinaryPtr(lane)
+    i = 0
+    while i < complete
+      _copyFloatBytes(pointer, input + i * 4, 16)
+      values[i] = lane.a
+      values[i + 1] = lane.b
+      values[i + 2] = lane.c
+      values[i + 3] = lane.d
+      i = i + 4
+    end while
+  end if
+  i = complete
+  while i < len(values)
     values[i] = gguf.float32(raw.readU32LE(data, i * 4))
-  end for
+    i = i + 1
+  end while
   return values
 end function
 
@@ -183,6 +363,40 @@ function _signedK(data, offset, output, start)
   end for
 end function
 
+function _decodeLegacy(data, kind, offset, output, start)
+  scale = gguf.float16(raw.readU16LE(data, offset))
+  if kind == gguf.TYPE_Q8_0 then
+    for i = 0 to 31
+      output[start + i] = scale * _i8(data[offset + 2 + i])
+    end for
+    return true
+  end if
+  fiveBits = kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1
+  affine = kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_1
+  center = 8
+  if fiveBits then center = 16 end if
+  minimum = 0.0
+  payload = offset + 2
+  if affine then
+    center = 0
+    minimum = gguf.float16(raw.readU16LE(data, payload))
+    payload = payload + 2
+  end if
+  high = 0
+  if fiveBits then
+    high = raw.readU32LE(data, payload)
+    payload = payload + 4
+  end if
+  for i = 0 to 15
+    packed = data[payload + i]
+    left = (packed & 15) | (((high >> i) & 1) << 4)
+    right = (packed >> 4) | (((high >> (i + 16)) & 1) << 4)
+    output[start + i] = scale * (left - center) + minimum
+    output[start + i + 16] = scale * (right - center) + minimum
+  end for
+  return true
+end function
+
 function _decodeRow(data, kind, offset, width, output)
   if kind == gguf.TYPE_F32 then
     for i = 0 to width - 1
@@ -197,23 +411,11 @@ function _decodeRow(data, kind, offset, width, output)
         output[i] = gguf.float32(bits << 16)
       end if
     end for
-  else if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q8_0 then
+  else if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1 or kind == gguf.TYPE_Q8_0 then
+    layout = gguf.tensorLayout(kind)
     for block = 0 to (width div 32) - 1
-      scale = gguf.float16(raw.readU16LE(data, offset))
-      start = block * 32
-      if kind == gguf.TYPE_Q4_0 then
-        for i = 0 to 15
-          packed = data[offset + 2 + i]
-          output[start + i] = scale * ((packed & 15) - 8)
-          output[start + i + 16] = scale * ((packed >> 4) - 8)
-        end for
-        offset = offset + 18
-      else
-        for i = 0 to 31
-          output[start + i] = scale * _i8(data[offset + 2 + i])
-        end for
-        offset = offset + 34
-      end if
+      read = _decodeLegacy(data, kind, offset, output, block * 32)
+      offset = offset + layout[1]
     end for
   else
     for block = 0 to (width div 256) - 1

@@ -60,6 +60,7 @@ end struct
 
 struct QwenModel
   audioDecoder
+  recurrent
   vocabulary
   template
   width
@@ -112,7 +113,7 @@ struct QwenModel
         if delta.compute is not void then
           accelerator = try(delta.compute.prepareDelta(delta.headWidth, delta.valueHeads))
           if typeof(accelerator) == "error" then
-            _closeState(this.layers, states)
+            _closeState(states)
             return accelerator
           end if
         else
@@ -120,10 +121,15 @@ struct QwenModel
         end if
         states[i] = DeltaCache(array(delta.convWidth - 1), weights, accelerator)
       else
-        states[i] = cpu.LayerCache(array(context), array(context))
+        state = try(cpu.newLayerCache(this, layer.attention.queryGate.accelerator, context))
+        if typeof(state) == "error" then
+          _closeState(states)
+          return state
+        end if
+        states[i] = state
       end if
     end for
-    return QwenSession(this, states, context, 0)
+    return QwenSession(this, states, context, 0, void)
   end function
 end struct
 
@@ -132,6 +138,7 @@ struct QwenSession
   states
   capacity
   position
+  pool
 
   function forward(token, wantLogits)
     return this.forwardAt(token, this.position, wantLogits)
@@ -150,22 +157,71 @@ struct QwenSession
     for i = 0 to len(model.layers) - 1
       layer = model.layers[i]
       input = tensor.rmsNorm(hidden, layer.attentionNorm, model.epsilon)
-      projected = void
+      attention = layer.attention
+      attended = void
       if layer.linear then
-        projected = _delta(layer.attention, this.states[i], input, this.position, model.epsilon)
+        mixed = attention.qkv.multiplyWithPool(input, this.pool)
+        gate = attention.gate.multiplyWithPool(input, this.pool)
+        alpha = attention.alpha.multiplyWithPool(input, this.pool)
+        beta = attention.beta.multiplyWithPool(input, this.pool)
+        attended = _delta(attention, this.states[i], mixed, gate, alpha, beta, this.position, model.epsilon)
       else
-        projected = _dense(model, layer.attention, this.states[i], input, this.position, rotary)
+        queryGate = attention.queryGate.multiplyWithPool(input, this.pool)
+        key = attention.key.multiplyWithPool(input, this.pool)
+        value = attention.value.multiplyWithPool(input, this.pool)
+        attended = _dense(model, attention, this.states[i], queryGate, key, value, this.position, rotary)
       end if
+      projected = attention.output.multiplyWithPool(attended, this.pool)
       cpu.addResidual(hidden, projected)
-      cpu.feedForward(layer, hidden, model.epsilon)
+      cpu.feedForward(layer, hidden, model.epsilon, this.pool)
     end for
     if wantLogits then
       normalized = tensor.rmsNorm(hidden, model.finalNorm, model.epsilon)
-      logits = model.output.multiply(normalized)
+      logits = model.output.multiplyWithPool(normalized, this.pool)
       this.position = this.position + 1
       return logits
     end if
     this.position = this.position + 1
+    return true
+  end function
+
+  function prefill(tokens, start, count, deadline)
+    model = this.model
+    hidden = array(count)
+    for i = 0 to count - 1
+      hidden[i] = model.embedding.row(tokens[start + i])
+    end for
+    for i = 0 to len(model.layers) - 1
+      if cpu.prefillInterrupted(deadline) then return false end if
+      layer = model.layers[i]
+      attention = layer.attention
+      normalized = cpu.normBatch(hidden, layer.attentionNorm, model.epsilon)
+      attended = array(count)
+      if layer.linear then
+        mixed = attention.qkv.multiplyBatch(normalized, this.pool)
+        gates = attention.gate.multiplyBatch(normalized, this.pool)
+        alphas = attention.alpha.multiplyBatch(normalized, this.pool)
+        betas = attention.beta.multiplyBatch(normalized, this.pool)
+        for j = 0 to count - 1
+          if cpu.prefillInterrupted(deadline) then return false end if
+          attended[j] = _delta(attention, this.states[i], mixed[j], gates[j], alphas[j], betas[j], this.position + j, model.epsilon)
+        end for
+      else
+        queries = attention.queryGate.multiplyBatch(normalized, this.pool)
+        keys = attention.key.multiplyBatch(normalized, this.pool)
+        values = attention.value.multiplyBatch(normalized, this.pool)
+        for j = 0 to count - 1
+          position = this.position + j
+          attended[j] = _dense(model, attention, this.states[i], queries[j], keys[j], values[j], position, position)
+        end for
+      end if
+      projected = attention.output.multiplyBatch(attended, this.pool)
+      for j = 0 to count - 1
+        cpu.addResidual(hidden[j], projected[j])
+      end for
+      cpu.feedForwardBatch(layer, hidden, model.epsilon, this.pool)
+    end for
+    this.position = this.position + count
     return true
   end function
 
@@ -176,7 +232,7 @@ struct QwenSession
   end function
 
   function canRewind()
-    return this.model.audioDecoder
+    return not this.model.recurrent
   end function
 
   function checkpoint()
@@ -208,17 +264,14 @@ struct QwenSession
   end function
 
   function close()
-    _closeState(this.model.layers, this.states)
+    _closeState(this.states)
     this.states = []
   end function
 end struct
 
-function _closeState(layers, states)
-  for i = 0 to len(layers) - 1
-    state = states[i]
-    if layers[i].linear and state is not void and state.accelerator is not void then
-      state.accelerator.close()
-    end if
+function _closeState(states)
+  for each state in states
+    if state is not void and state.accelerator is not void then state.accelerator.close() end if
   end for
 end function
 
@@ -262,9 +315,8 @@ function _rope2d(values, heads, width, frequencies, sections, coordinates)
   end for
 end function
 
-function _dense(model, layer, cache, input, position, rotary)
+function _dense(model, layer, cache, queryGate, key, value, position, rotary)
   width = model.headWidth
-  queryGate = layer.queryGate.multiply(input)
   query = queryGate
   gate = void
   if layer.gated then
@@ -277,8 +329,6 @@ function _dense(model, layer, cache, input, position, rotary)
       end for
     end for
   end if
-  key = layer.key.multiply(input)
-  value = layer.value.multiply(input)
   _normHeads(query, model.headCount, width, layer.queryNorm, model.epsilon)
   _normHeads(key, model.kvHeadCount, width, layer.keyNorm, model.epsilon)
   if typeof(rotary) == "array" then
@@ -288,15 +338,13 @@ function _dense(model, layer, cache, input, position, rotary)
     cpu.rotate(query, model.headCount, width, model.rope, rotary, true)
     cpu.rotate(key, model.kvHeadCount, width, model.rope, rotary, true)
   end if
-  cache.keys[position] = key
-  cache.values[position] = value
-  attended = cpu.attention(model, query, cache, position + 1)
+  attended = cpu.attend(model, query, key, value, cache, position)
   if layer.gated then
     for i = 0 to len(attended) - 1
       attended[i] = attended[i] * _sigmoid(gate[i])
     end for
   end if
-  return layer.output.multiply(attended)
+  return attended
 end function
 
 function _convolve(layer, cache, mixed, position)
@@ -329,11 +377,7 @@ function _l2(data, offset, width, epsilon)
   end for
 end function
 
-function _delta(layer, cache, input, position, epsilon)
-  mixed = layer.qkv.multiply(input)
-  gate = layer.gate.multiply(input)
-  alpha = layer.alpha.multiply(input)
-  beta = layer.beta.multiply(input)
+function _delta(layer, cache, mixed, gate, alpha, beta, position, epsilon)
   data = _convolve(layer, cache, mixed, position)
   width = layer.headWidth
   keySize = layer.keyHeads * width
@@ -351,7 +395,7 @@ function _delta(layer, cache, input, position, epsilon)
   for i = 0 to len(attended) - 1
     attended[i] = attended[i] * cpu.silu(gate[i])
   end for
-  return layer.output.multiply(attended)
+  return attended
 end function
 
 function _cpuDelta(layer, weights, data, alpha, beta, position)
@@ -514,27 +558,28 @@ function readModel(file)
     down = tensor.load(file, prefix + "ffn_down.weight", ffn, width)
     layers[i] = Layer(linear, norm, implementation, ffnNorm, gate, up, down)
   end for
-  return QwenModel(false, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, sections, layers, embedding, finalNorm, output)
+  return QwenModel(false, true, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, sections, layers, embedding, finalNorm, output)
 end function
 
-function readAsrModel(file)
-  if file.scalar("qwen3vl.n_deepstack_layers", 0) != 0 then return error(QWEN_ERROR, "unsupported Qwen ASR decoder architecture") end if
+function readDenseModel(file, architecture, audioDecoder)
+  if audioDecoder and file.scalar("qwen3vl.n_deepstack_layers", 0) != 0 then return error(QWEN_ERROR, "unsupported Qwen ASR decoder architecture") end if
+  key = architecture + "."
   vocab = tokenizer.load(file)
   template = file.scalar("tokenizer.chat_template", "")
-  width = cpu.positiveInteger(file, "qwen3vl.embedding_length", 16384, 0)
-  heads = cpu.positiveInteger(file, "qwen3vl.attention.head_count", 256, 0)
-  kvHeads = cpu.positiveInteger(file, "qwen3vl.attention.head_count_kv", heads, 0)
-  headWidth = cpu.positiveInteger(file, "qwen3vl.attention.key_length", 512, 0)
-  if heads % kvHeads != 0 or file.scalar("qwen3vl.attention.value_length", headWidth) != headWidth then
-    return error(QWEN_ERROR, "unsupported Qwen ASR attention head shape")
+  width = cpu.positiveInteger(file, key + "embedding_length", 16384, 0)
+  heads = cpu.positiveInteger(file, key + "attention.head_count", 256, 0)
+  kvHeads = cpu.positiveInteger(file, key + "attention.head_count_kv", heads, 0)
+  headWidth = cpu.positiveInteger(file, key + "attention.key_length", 512, width div heads)
+  if heads % kvHeads != 0 or file.scalar(key + "attention.value_length", headWidth) != headWidth then
+    return error(QWEN_ERROR, "unsupported Qwen attention head shape")
   end if
-  ffn = cpu.positiveInteger(file, "qwen3vl.feed_forward_length", 131072, 0)
-  blocks = cpu.positiveInteger(file, "qwen3vl.block_count", 256, 0)
-  context = cpu.positiveInteger(file, "qwen3vl.context_length", 1048576, 0)
-  rotaryWidth = cpu.positiveInteger(file, "qwen3vl.rope.dimension_count", headWidth, headWidth)
-  base = file.scalar("qwen3vl.rope.freq_base", 1000000.0)
-  epsilon = file.scalar("qwen3vl.attention.layer_norm_rms_epsilon", 0.000001)
-  if rotaryWidth % 2 != 0 or base <= 0 or epsilon <= 0 then return error(QWEN_ERROR, "invalid Qwen ASR rotary or normalization metadata") end if
+  ffn = cpu.positiveInteger(file, key + "feed_forward_length", 131072, 0)
+  blocks = cpu.positiveInteger(file, key + "block_count", 256, 0)
+  context = cpu.positiveInteger(file, key + "context_length", 1048576, 0)
+  rotaryWidth = cpu.positiveInteger(file, key + "rope.dimension_count", headWidth, headWidth)
+  base = file.scalar(key + "rope.freq_base", 1000000.0)
+  epsilon = file.scalar(key + "attention.layer_norm_rms_epsilon", 0.000001)
+  if rotaryWidth % 2 != 0 or base <= 0 or epsilon <= 0 then return error(QWEN_ERROR, "invalid Qwen rotary or normalization metadata") end if
   rope = array(rotaryWidth div 2)
   for i = 0 to len(rope) - 1
     rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
@@ -542,8 +587,7 @@ function readAsrModel(file)
   embedding = tensor.load(file, "token_embd.weight", width, len(vocab.tokens))
   output = embedding
   if file.tensors.has("output.weight") then
-    descriptor = file.tensor("output.weight")
-    output = tensor.load(file, "output.weight", width, descriptor.dimensions[1])
+    output = tensor.load(file, "output.weight", width, len(vocab.tokens))
   end if
   finalNorm = tensor.vector(file, "output_norm.weight", width)
   layers = array(blocks)
@@ -557,5 +601,5 @@ function readAsrModel(file)
     down = tensor.load(file, prefix + "ffn_down.weight", ffn, width)
     layers[i] = Layer(false, norm, attention, ffnNorm, gate, up, down)
   end for
-  return QwenModel(true, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, [], layers, embedding, finalNorm, output)
+  return QwenModel(audioDecoder, false, vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, [], layers, embedding, finalNorm, output)
 end function

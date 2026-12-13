@@ -3,6 +3,69 @@ import std.bytes as raw
 import std.llm_gguf as gguf
 import std.llm_tensor as tensor
 import std.llm_vulkan as vk
+import std.llm_llama_cpu as cpu
+import std.math as math
+
+struct AttentionShape
+  headWidth
+  headCount
+  kvHeadCount
+end struct
+
+function checkAttention(gpu)
+  shape = AttentionShape(3, 4, 2)
+  capacity = 72
+  state = gpu.prepareAttention(3, 4, 2, capacity, tensor.packFloat32([1.0 / math.sqrt(3)]))
+  reference = cpu.LayerCache(array(capacity), array(capacity), void)
+  query = [0.2, -0.5, 0.3, -0.4, 0.2, 0.9, 0.5, 1.0, -0.2, 0.4, 1.2, 0.1]
+  passed = true
+  // Cross a dispatch boundary, then overwrite a past slot to test rewind.
+  for step = 0 to 70
+    position = step
+    if step == 70 then position = 12 end if
+    shift = (step % 11) * 0.1
+    key = [shift, 0.5, 1.0, -0.5, shift, 0.3]
+    value = [shift, -1.0, 0.4, -shift, 0.2, 0.9]
+    expected = cpu.attend(shape, query, key, value, reference, position)
+    actual = tensor.unpackFloat32(state.attend(position, tensor.packFloat32(query), tensor.packFloat32(key), tensor.packFloat32(value)))
+    for i = 0 to len(expected) - 1
+      if math.abs(actual[i] - expected[i]) > 0.00002 then passed = false end if
+    end for
+  end for
+  state.close()
+  if not passed then return error(1795, "Vulkan cached attention differs from the CPU reference") end if
+  return true
+end function
+
+function checkLegacyQuantization(gpu)
+  for each kind in [gguf.TYPE_Q4_1, gguf.TYPE_Q5_0, gguf.TYPE_Q5_1]
+    size = gguf.tensorLayout(kind)[1]
+    weights = bytes(size * 2)
+    affine = kind != gguf.TYPE_Q5_0
+    for row = 0 to 1
+      base = row * size
+      raw.writeU16LE(weights, base, 0x3c00) // scale 1.0
+      if affine then raw.writeU16LE(weights, base + 2, 0x3800) end if // minimum 0.5
+      for i = size - 16 to size - 1
+        weights[base + i] = (i * 73 + row * 101) & 255
+      end for
+      if kind != gguf.TYPE_Q4_1 then
+        for i = size - 20 to size - 17
+          weights[base + i] = (i * 53 + row * 107) & 255
+        end for
+      end if
+    end for
+    input = array(32)
+    for i = 0 to 31
+      input[i] = (i - 11) * 0.125
+    end for
+    matrix = tensor.Matrix(32, 2, kind, size, weights, void)
+    expected = matrix.multiply(input)
+    actual = tensor.unpackFloat32(gpu.matrixVector(weights, tensor.packFloat32(input), 32, 2, kind))
+    if expected != actual then return error(1795, "CPU/Vulkan quantization mismatch for type " + str(kind)) end if
+  end for
+  return true
+end function
 
 function main(args)
   gpu = try(vk.open())
@@ -36,7 +99,11 @@ function main(args)
   first = tensor.unpackFloat32(state.multiplyBytes(tensor.packFloat32([1, 0, 1, 0, 3, 5, 0, 1])))
   second = tensor.unpackFloat32(state.multiplyBytes(tensor.packFloat32([1, 1, 0, 1, 2, 4, 0.5, 0.5])))
   state.close()
+  attention = try(checkAttention(gpu))
+  quantization = try(checkLegacyQuantization(gpu))
   gpu.close()
+  if typeof(attention) == "error" then return attention end if
+  if typeof(quantization) == "error" then return quantization end if
   if first[0] != 3.0 or first[1] != 5.0 or second[0] != 2.5 or second[1] != 4.5 then
     print "incorrect Vulkan recurrent state update"
     return 1

@@ -78,7 +78,7 @@ struct Model
       batchTokens = 512
       if batchTokens > contextTokens then batchTokens = contextTokens end if
     end if
-    handle = engine.newGeneration(this.handle, contextTokens)
+    handle = engine.newGeneration(this.handle, contextTokens, batchTokens, threads)
     this.activeSessions = this.activeSessions + 1
     return std.llm.Session(handle, this, false)
   end function

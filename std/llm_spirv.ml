@@ -35,6 +35,8 @@ const OP_FSUB = 131
 const OP_IMUL = 132
 const OP_FMUL = 133
 const OP_UDIV = 134
+const OP_FDIV = 136
+const OP_UMOD = 137
 const OP_SELECT = 169
 const OP_ULESS_THAN = 176
 const OP_LOOP_MERGE = 246
@@ -44,6 +46,11 @@ const OP_BRANCH = 249
 const OP_BRANCH_CONDITIONAL = 250
 const OP_RETURN = 253
 const DELTA_STATE = -1
+const ATTENTION_SCORES = -2
+const ATTENTION_SOFTMAX = -3
+const ATTENTION_VALUES = -4
+const ATTENTION_APPEND = -5
+const ATTENTION_INPUT_WORDS = 6
 
 function _emit(words, opcode, operands)
   words.add(((len(operands) + 1) << 16) | opcode)
@@ -125,30 +132,51 @@ struct Kernel
       bits = this.uintOp(196, this.halfBits(offset), _uint(16))
       return this.value(124, 6, [bits])
     end if
-    if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q8_0 then
-      block = this.uintOp(194, index, _uint(5))
-      column = this.uintOp(199, index, _uint(31))
-      blockSize = 18
-      if kind == gguf.TYPE_Q8_0 then blockSize = 34 end if
-      offset = this.uintOp(OP_IMUL, block, _uint(blockSize))
-      payload = this.uintOp(OP_IADD, offset, _uint(2))
-      scale = this.half(offset)
-      quant = 0
-      if kind == gguf.TYPE_Q4_0 then
-        location = this.uintOp(OP_IADD, payload, this.uintOp(199, column, _uint(15)))
-        packed = this.byte(location)
-        nibbleShift = this.uintOp(194, this.uintOp(199, column, _uint(16)), _uint(2))
-        value = this.uintOp(199, this.uintOp(194, packed, nibbleShift), _uint(15))
-        quant = this.signedFloat(this.uintOp(OP_ISUB, value, _uint(8)))
-      else
-        quant = this.signedByte(this.byte(this.uintOp(OP_IADD, payload, column)))
-      end if
-      return this.value(OP_FMUL, 6, [scale, quant])
-    end if
+    if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1 or kind == gguf.TYPE_Q8_0 then return this.legacy(kind, index) end if
     block = this.uintOp(194, index, _uint(8))
     column = this.uintOp(199, index, _uint(255))
     if kind == gguf.TYPE_Q6_K then return this.q6(block, column) end if
     return this.q4q5(block, column, kind == gguf.TYPE_Q5_K)
+  end function
+
+  function legacy(kind, index)
+    block = this.uintOp(194, index, _uint(5))
+    column = this.uintOp(199, index, _uint(31))
+    layout = gguf.tensorLayout(kind)
+    offset = this.uintOp(OP_IMUL, block, _uint(layout[1]))
+    scale = this.half(offset)
+    payload = this.uintOp(OP_IADD, offset, _uint(2))
+    if kind == gguf.TYPE_Q8_0 then
+      quant = this.signedByte(this.byte(this.uintOp(OP_IADD, payload, column)))
+      return this.value(OP_FMUL, 6, [scale, quant])
+    end if
+    affine = kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_1
+    fiveBits = kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1
+    minimum = 0
+    if affine then
+      minimum = this.half(payload)
+      payload = this.uintOp(OP_IADD, payload, _uint(2))
+    end if
+    high = _uint(0)
+    center = 8
+    if fiveBits then
+      center = 16
+      highByte = this.byte(this.uintOp(OP_IADD, payload, this.uintOp(194, column, _uint(3))))
+      bit = this.uintOp(199, this.uintOp(194, highByte, this.uintOp(199, column, _uint(7))), _uint(1))
+      high = this.uintOp(196, bit, _uint(4))
+      payload = this.uintOp(OP_IADD, payload, _uint(4))
+    end if
+    location = this.uintOp(OP_IADD, payload, this.uintOp(199, column, _uint(15)))
+    packed = this.byte(location)
+    nibbleShift = this.uintOp(194, this.uintOp(199, column, _uint(16)), _uint(2))
+    low = this.uintOp(199, this.uintOp(194, packed, nibbleShift), _uint(15))
+    bits = this.uintOp(197, high, low)
+    if affine then
+      quant = this.value(112, 6, [bits])
+      return this.value(OP_FADD, 6, [this.value(OP_FMUL, 6, [scale, quant]), minimum])
+    end if
+    quant = this.signedFloat(this.uintOp(OP_ISUB, bits, _uint(center)))
+    return this.value(OP_FMUL, 6, [scale, quant])
   end function
 
   function q4q5(block, column, fiveBit)
@@ -217,6 +245,16 @@ struct Kernel
     return this.value(OP_FMUL, 6, [factor, quant])
   end function
 end struct
+
+function _serialize(kernel)
+  words = kernel.words
+  words.set(3, kernel.nextId)
+  code = bytes(words.len() * 4)
+  for i = 0 to words.len() - 1
+    raw.writeU32LE(code, i * 4, words.get(i))
+  end for
+  return code
+end function
 
 // One invocation per matrix row. Bindings 0/1/2 hold row-major weights,
 // the input vector, and the result. Push constants specify width and rows.
@@ -344,12 +382,184 @@ function matrixVector(kind)
   _emit(words, OP_LABEL, [34])
   _emit(words, OP_RETURN, [])
   _emit(words, OP_FUNCTION_END, [])
-  words.set(3, kernel.nextId)
-  code = bytes(words.len() * 4)
-  for i = 0 to words.len() - 1
-    raw.writeU32LE(code, i * 4, words.get(i))
+  return _serialize(kernel)
+end function
+
+// Binding 0 stores interleaved K and V rows. Binding 1 contains the current
+// dimensions, query, key, and value. Binding 2 holds the result, followed by scores
+// in token/head order and one denominator per head.
+function attention(stage)
+  words = lists.List.new()
+  kernel = Kernel(words, 512)
+  words.addAll([0x07230203, 0x00010000, 0, 0, 0])
+  _emit(words, OP_CAPABILITY, [1])
+  _emit(words, 11, [56, 0x4c534c47, 0x6474732e, 0x3035342e, 0])
+  _emit(words, 14, [0, 1])
+  _emit(words, OP_ENTRY_POINT, [5, 1, 0x6e69616d, 0, 2])
+  _emit(words, OP_EXECUTION_MODE, [1, 17, 64, 1, 1])
+  _emit(words, OP_DECORATE, [2, 11, 28])
+  _emit(words, OP_DECORATE, [9, 6, 4])
+  _emit(words, OP_MEMBER_DECORATE, [10, 0, 35, 0])
+  _emit(words, OP_DECORATE, [10, 3])
+  for i = 0 to 2
+    _emit(words, OP_DECORATE, [13 + i, 34, 0])
+    _emit(words, OP_DECORATE, [13 + i, 33, i])
   end for
-  return code
+  _emit(words, OP_TYPE_VOID, [3])
+  _emit(words, OP_TYPE_FUNCTION, [4, 3])
+  _emit(words, OP_TYPE_INT, [5, 32, 0])
+  _emit(words, OP_TYPE_FLOAT, [6, 32])
+  _emit(words, OP_TYPE_VECTOR, [7, 5, 3])
+  _emit(words, OP_TYPE_POINTER, [8, 1, 7])
+  _emit(words, OP_TYPE_RUNTIME_ARRAY, [9, 6])
+  _emit(words, OP_TYPE_STRUCT, [10, 9])
+  _emit(words, OP_TYPE_POINTER, [11, 2, 10])
+  _emit(words, OP_TYPE_POINTER, [12, 2, 6])
+  _emit(words, OP_TYPE_BOOL, [19])
+  _emit(words, OP_TYPE_POINTER, [20, 7, 5])
+  _emit(words, OP_TYPE_POINTER, [21, 7, 6])
+  _emit(words, OP_CONSTANT, [5, 22, 0])
+  _emit(words, OP_CONSTANT, [6, 24, 0])
+  for i = 0 to ATTENTION_INPUT_WORDS
+    _emit(words, OP_CONSTANT, [5, _uint(i), i])
+  end for
+  _emit(words, OP_VARIABLE, [8, 2, 1])
+  for i = 13 to 15
+    _emit(words, OP_VARIABLE, [11, i, 2])
+  end for
+  _emit(words, OP_FUNCTION, [3, 1, 0, 4])
+  _emit(words, OP_LABEL, [26])
+  _emit(words, OP_VARIABLE, [20, 27, 7]) // loop index
+  _emit(words, OP_VARIABLE, [21, 28, 7]) // accumulator
+
+  gids = kernel.value(OP_LOAD, 7, [2])
+  lane = kernel.value(OP_COMPOSITE_EXTRACT, 5, [gids, 0])
+  count = kernel.value(124, 5, [kernel.input(_uint(0))])
+  width = kernel.value(124, 5, [kernel.input(_uint(1))])
+  heads = kernel.value(124, 5, [kernel.input(_uint(2))])
+  groupSize = kernel.value(124, 5, [kernel.input(_uint(3))])
+  kvWidth = kernel.value(124, 5, [kernel.input(_uint(4))])
+  queryWidth = kernel.uintOp(OP_IMUL, heads, width)
+  limit = count
+  if stage == ATTENTION_SOFTMAX then limit = heads end if
+  if stage == ATTENTION_VALUES then limit = queryWidth end if
+  if stage == ATTENTION_APPEND then limit = kernel.uintOp(OP_IMUL, kvWidth, _uint(2)) end if
+  active = kernel.value(OP_ULESS_THAN, 19, [lane, limit])
+  _emit(words, OP_SELECTION_MERGE, [30, 0])
+  _emit(words, OP_BRANCH_CONDITIONAL, [active, 31, 30])
+  _emit(words, OP_LABEL, [31])
+  if stage == ATTENTION_SCORES then
+    head = kernel.value(OP_COMPOSITE_EXTRACT, 5, [gids, 1])
+    _attentionScores(kernel, lane, head, width, heads, groupSize, kvWidth, queryWidth)
+  else if stage == ATTENTION_SOFTMAX then
+    _attentionSoftmax(kernel, lane, count, heads, queryWidth)
+  else if stage == ATTENTION_APPEND then
+    previous = kernel.uintOp(OP_ISUB, count, _uint(1))
+    index = kernel.uintOp(OP_IADD, kernel.uintOp(OP_IMUL, previous, limit), lane)
+    source = kernel.uintOp(OP_IADD, kernel.uintOp(OP_IADD, queryWidth, _uint(ATTENTION_INPUT_WORDS)), lane)
+    _emit(words, OP_STORE, [_attentionPointer(kernel, 13, index), kernel.input(source)])
+  else
+    _attentionValues(kernel, lane, count, width, heads, groupSize, kvWidth, queryWidth)
+  end if
+  _emit(words, OP_BRANCH, [30])
+  _emit(words, OP_LABEL, [30])
+  _emit(words, OP_RETURN, [])
+  _emit(words, OP_FUNCTION_END, [])
+  return _serialize(kernel)
+end function
+
+function _attentionPointer(kernel, binding, index)
+  return kernel.value(OP_ACCESS_CHAIN, 12, [binding, 22, index])
+end function
+
+function _attentionRead(kernel, binding, index)
+  return kernel.value(OP_LOAD, 6, [_attentionPointer(kernel, binding, index)])
+end function
+
+function _attentionLoop(kernel, limit, initial)
+  words = kernel.words
+  header = kernel.nextId
+  kernel.nextId = header + 4
+  body = header + 1
+  step = header + 2
+  ending = header + 3
+  _emit(words, OP_STORE, [27, 22])
+  _emit(words, OP_STORE, [28, initial])
+  _emit(words, OP_BRANCH, [header])
+  _emit(words, OP_LABEL, [header])
+  index = kernel.value(OP_LOAD, 5, [27])
+  more = kernel.value(OP_ULESS_THAN, 19, [index, limit])
+  _emit(words, OP_LOOP_MERGE, [ending, step, 0])
+  _emit(words, OP_BRANCH_CONDITIONAL, [more, body, ending])
+  _emit(words, OP_LABEL, [body])
+  return [header, step, ending, index]
+end function
+
+function _attentionLoopEnd(kernel, iteration, sum)
+  words = kernel.words
+  _emit(words, OP_STORE, [28, sum])
+  _emit(words, OP_BRANCH, [iteration[1]])
+  _emit(words, OP_LABEL, [iteration[1]])
+  nextIndex = kernel.uintOp(OP_IADD, iteration[3], _uint(1))
+  _emit(words, OP_STORE, [27, nextIndex])
+  _emit(words, OP_BRANCH, [iteration[0]])
+  _emit(words, OP_LABEL, [iteration[2]])
+  return kernel.value(OP_LOAD, 6, [28])
+end function
+
+function _attentionScores(kernel, token, head, width, heads, groupSize, kvWidth, queryWidth)
+  stride = kernel.uintOp(OP_IMUL, kvWidth, _uint(2))
+  kvHead = kernel.uintOp(OP_UDIV, head, groupSize)
+  keyRow = kernel.uintOp(OP_IADD, kernel.uintOp(OP_IMUL, token, stride), kernel.uintOp(OP_IMUL, kvHead, width))
+  queryRow = kernel.uintOp(OP_IADD, kernel.uintOp(OP_IMUL, head, width), _uint(ATTENTION_INPUT_WORDS))
+  iteration = _attentionLoop(kernel, width, 24)
+  key = _attentionRead(kernel, 13, kernel.uintOp(OP_IADD, keyRow, iteration[3]))
+  query = kernel.input(kernel.uintOp(OP_IADD, queryRow, iteration[3]))
+  term = kernel.value(OP_FMUL, 6, [key, query])
+  sum = kernel.value(OP_FADD, 6, [kernel.value(OP_LOAD, 6, [28]), term])
+  sum = _attentionLoopEnd(kernel, iteration, sum)
+  score = kernel.value(OP_FMUL, 6, [sum, kernel.input(_uint(5))])
+  index = kernel.uintOp(OP_IADD, kernel.uintOp(OP_IADD, queryWidth, head), kernel.uintOp(OP_IMUL, token, heads))
+  _emit(kernel.words, OP_STORE, [_attentionPointer(kernel, 15, index), score])
+end function
+
+function _attentionSoftmax(kernel, head, count, heads, queryWidth)
+  base = kernel.uintOp(OP_IADD, queryWidth, head)
+  initial = _attentionRead(kernel, 15, base)
+  iteration = _attentionLoop(kernel, count, initial)
+  index = kernel.uintOp(OP_IADD, base, kernel.uintOp(OP_IMUL, iteration[3], heads))
+  score = _attentionRead(kernel, 15, index)
+  maximum = kernel.value(12, 6, [56, 40, kernel.value(OP_LOAD, 6, [28]), score]) // FMax
+  maximum = _attentionLoopEnd(kernel, iteration, maximum)
+
+  iteration = _attentionLoop(kernel, count, 24)
+  index = kernel.uintOp(OP_IADD, base, kernel.uintOp(OP_IMUL, iteration[3], heads))
+  score = _attentionRead(kernel, 15, index)
+  centered = kernel.value(OP_FSUB, 6, [score, maximum])
+  weight = kernel.value(12, 6, [56, 27, centered]) // Exp
+  _emit(kernel.words, OP_STORE, [_attentionPointer(kernel, 15, index), weight])
+  sum = kernel.value(OP_FADD, 6, [kernel.value(OP_LOAD, 6, [28]), weight])
+  denominator = _attentionLoopEnd(kernel, iteration, sum)
+  index = kernel.uintOp(OP_IADD, base, kernel.uintOp(OP_IMUL, count, heads))
+  _emit(kernel.words, OP_STORE, [_attentionPointer(kernel, 15, index), denominator])
+end function
+
+function _attentionValues(kernel, lane, count, width, heads, groupSize, kvWidth, queryWidth)
+  head = kernel.uintOp(OP_UDIV, lane, width)
+  kvHead = kernel.uintOp(OP_UDIV, head, groupSize)
+  channel = kernel.uintOp(OP_UMOD, lane, width)
+  stride = kernel.uintOp(OP_IMUL, kvWidth, _uint(2))
+  valueBase = kernel.uintOp(OP_IADD, kvWidth, kernel.uintOp(OP_IADD, kernel.uintOp(OP_IMUL, kvHead, width), channel))
+  scoreBase = kernel.uintOp(OP_IADD, queryWidth, head)
+  denominator = _attentionRead(kernel, 15, kernel.uintOp(OP_IADD, scoreBase, kernel.uintOp(OP_IMUL, count, heads)))
+  iteration = _attentionLoop(kernel, count, 24)
+  value = _attentionRead(kernel, 13, kernel.uintOp(OP_IADD, valueBase, kernel.uintOp(OP_IMUL, iteration[3], stride)))
+  weight = _attentionRead(kernel, 15, kernel.uintOp(OP_IADD, scoreBase, kernel.uintOp(OP_IMUL, iteration[3], heads)))
+  term = kernel.value(OP_FMUL, 6, [value, weight])
+  sum = kernel.value(OP_FADD, 6, [kernel.value(OP_LOAD, 6, [28]), term])
+  sum = _attentionLoopEnd(kernel, iteration, sum)
+  result = kernel.value(OP_FDIV, 6, [sum, denominator])
+  _emit(kernel.words, OP_STORE, [_attentionPointer(kernel, 15, lane), result])
 end function
 
 // The first loop predicts v from the decayed recurrent matrix. The second

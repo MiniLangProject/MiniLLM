@@ -1433,6 +1433,7 @@ function _populateHubCatalog()
   SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3.5 2B · Q4_K_M (Chat + Bild)")
   SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Llama 3.2 1B · Q4_K_M (Chat)")
   SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3 ASR 0.6B · Q8_0 (Audio)")
+  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3 0.6B · Q5_0 (Chat)")
   SendMessageW(gHub.catalogCombo, CB_SETCURSEL, 0, 0)
   _applyHubPreset(0)
 end function
@@ -1451,6 +1452,11 @@ function _applyHubPreset(index)
     repo = "ggml-org/Qwen3-ASR-0.6B-GGUF"
     filename = "Qwen3-ASR-0.6B-Q8_0.gguf"
     projector = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+  end if
+  if index == 3 then
+    repo = "second-state/Qwen3-0.6B-GGUF"
+    filename = "Qwen3-0.6B-Q5_0.gguf"
+    projector = ""
   end if
   SetWindowTextW(gHub.repoEdit, repo)
   SetWindowTextW(gHub.fileEdit, filename)
@@ -1529,6 +1535,7 @@ function _startHubDownload()
   revision = "main"
   if repo == "bartowski/Qwen_Qwen3.5-2B-GGUF" and filename == "Qwen_Qwen3.5-2B-Q4_K_M.gguf" then revision = "7d26695454df6de5fbcce2e58681e62dae06ce43" end if
   if repo == "ggml-org/Qwen3-ASR-0.6B-GGUF" and filename == "Qwen3-ASR-0.6B-Q8_0.gguf" then revision = "b98bf43" end if
+  if repo == "second-state/Qwen3-0.6B-GGUF" and filename == "Qwen3-0.6B-Q5_0.gguf" then revision = "9c1e90ceb7ee4dfe02235b861aa08f0640f89459" end if
   events = try(channels.Channel.new(128))
   if typeof(events) == "error" then _error(events.message) return end if
   request = HubDownloadRequest(repo, filename, projector, revision, events)
@@ -2065,6 +2072,11 @@ function _worker(request)
       return true
     end if
     event = try(request.agent.nextEvent())
+    if threadStopRequested() then
+      request.agent.cancelStream()
+      request.events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+      return true
+    end if
     if typeof(event) == "error" then request.events.Send(chat.AgentEvent("error", event.message, void, void, void)) return event end if
     request.events.Send(event)
     if event.kind == "done" then return true end if

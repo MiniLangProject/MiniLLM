@@ -2,7 +2,11 @@
 package std.llm_qwen_audio
 
 import std.ds.list as lists
-import std.llm_audio_windows as winAudio
+#if TARGET_OS == "windows"
+import std.llm_audio_windows as audioInput
+#else
+import std.llm_audio_linux as audioInput
+#endif
 import std.llm_gguf as gguf
 import std.llm_llama_cpu as cpu
 import std.llm_qwen_vision as nn
@@ -86,7 +90,7 @@ struct Projector
   heads
 
   function encode(path)
-    samples = winAudio.load(path)
+    samples = audioInput.load(path)
     features = _mel(this.dft, this.filters, samples)
     tokens = lists.List.new()
     start = 0

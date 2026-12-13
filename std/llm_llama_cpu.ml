@@ -5,6 +5,7 @@ import std.llm_gguf as gguf
 import std.llm_tensor as tensor
 import std.llm_tokenizer as tokenizer
 import std.math as math
+import std.time as clock
 
 const CPU_ERROR = 1793
 
@@ -58,22 +59,44 @@ struct LlamaModel
     end if
     states = array(len(this.layers))
     for i = 0 to len(states) - 1
-      states[i] = LayerCache(array(context), array(context))
+      state = try(newLayerCache(this, this.layers[i].query.accelerator, context))
+      if typeof(state) == "error" then
+        for each previous in states
+          if previous is not void then previous.close() end if
+        end for
+        return state
+      end if
+      states[i] = state
     end for
-    return LlamaSession(this, states, context, 0)
+    return LlamaSession(this, states, context, 0, void)
   end function
 end struct
 
 struct LayerCache
   keys
   values
+  accelerator
+
+  function close()
+    if this.accelerator is not void then this.accelerator.close() end if
+  end function
 end struct
+
+function newLayerCache(model, projection, context)
+  if projection is not void then
+    scale = tensor.packFloat32([1.0 / math.sqrt(model.headWidth)])
+    gpu = projection.compute.prepareAttention(model.headWidth, model.headCount, model.kvHeadCount, context, scale)
+    if gpu is not void then return LayerCache(void, void, gpu) end if
+  end if
+  return LayerCache(array(context), array(context), void)
+end function
 
 struct LlamaSession
   model
   states
   capacity
   position
+  pool
 
   function forward(token, wantLogits)
     if this.position >= this.capacity then return error(CPU_ERROR, "Llama context is full") end if
@@ -83,25 +106,48 @@ struct LlamaSession
       layer = model.layers[i]
       state = this.states[i]
       normalized = tensor.rmsNorm(hidden, layer.attentionNorm, model.epsilon)
-      query = layer.query.multiply(normalized)
-      key = layer.key.multiply(normalized)
-      value = layer.value.multiply(normalized)
-      rotate(query, model.headCount, model.headWidth, layer.rope, this.position, false)
-      rotate(key, model.kvHeadCount, model.headWidth, layer.rope, this.position, false)
-      state.keys[this.position] = key
-      state.values[this.position] = value
-      attended = attention(model, query, state, this.position + 1)
-      projected = layer.attentionOut.multiply(attended)
+      query = layer.query.multiplyWithPool(normalized, this.pool)
+      key = layer.key.multiplyWithPool(normalized, this.pool)
+      value = layer.value.multiplyWithPool(normalized, this.pool)
+      attended = _positionedAttention(model, layer.rope, state, this.position, query, key, value)
+      projected = layer.attentionOut.multiplyWithPool(attended, this.pool)
       addResidual(hidden, projected)
-      feedForward(layer, hidden, model.epsilon)
+      feedForward(layer, hidden, model.epsilon, this.pool)
     end for
     if wantLogits then
       normalized = tensor.rmsNorm(hidden, model.finalNorm, model.epsilon)
-      logits = model.output.multiply(normalized)
+      logits = model.output.multiplyWithPool(normalized, this.pool)
       this.position = this.position + 1
       return logits
     end if
     this.position = this.position + 1
+    return true
+  end function
+
+  function prefill(tokens, start, count, deadline)
+    model = this.model
+    hidden = array(count)
+    for i = 0 to count - 1
+      hidden[i] = model.embedding.row(tokens[start + i])
+    end for
+    for i = 0 to len(model.layers) - 1
+      if prefillInterrupted(deadline) then return false end if
+      layer = model.layers[i]
+      normalized = normBatch(hidden, layer.attentionNorm, model.epsilon)
+      queries = layer.query.multiplyBatch(normalized, this.pool)
+      keys = layer.key.multiplyBatch(normalized, this.pool)
+      values = layer.value.multiplyBatch(normalized, this.pool)
+      attended = array(count)
+      for j = 0 to count - 1
+        attended[j] = _positionedAttention(model, layer.rope, this.states[i], this.position + j, queries[j], keys[j], values[j])
+      end for
+      projected = layer.attentionOut.multiplyBatch(attended, this.pool)
+      for j = 0 to count - 1
+        addResidual(hidden[j], projected[j])
+      end for
+      feedForwardBatch(layer, hidden, model.epsilon, this.pool)
+    end for
+    this.position = this.position + count
     return true
   end function
 
@@ -121,9 +167,22 @@ struct LlamaSession
   end function
 
   function close()
+    for each state in this.states
+      state.close()
+    end for
     this.states = []
   end function
 end struct
+
+function prefillInterrupted(deadline)
+  return threadStopRequested() or (deadline != 0 and clock.ticks() >= deadline)
+end function
+
+function _positionedAttention(model, rope, state, position, query, key, value)
+  rotate(query, model.headCount, model.headWidth, rope, position, false)
+  rotate(key, model.kvHeadCount, model.headWidth, rope, position, false)
+  return attend(model, query, key, value, state, position)
+end function
 
 function addResidual(output, value)
   for i = 0 to len(output) - 1
@@ -136,15 +195,40 @@ function silu(value)
   return value / (1.0 + math.exp(-value))
 end function
 
-function feedForward(layer, hidden, epsilon)
-  normalized = tensor.rmsNorm(hidden, layer.feedForwardNorm, epsilon)
-  gate = layer.gate.multiply(normalized)
-  up = layer.up.multiply(normalized)
+function _gate(gate, up)
   for j = 0 to len(gate) - 1
     gate[j] = silu(gate[j]) * up[j]
   end for
-  projected = layer.down.multiply(gate)
+end function
+
+function feedForward(layer, hidden, epsilon, pool)
+  normalized = tensor.rmsNorm(hidden, layer.feedForwardNorm, epsilon)
+  gate = layer.gate.multiplyWithPool(normalized, pool)
+  up = layer.up.multiplyWithPool(normalized, pool)
+  _gate(gate, up)
+  projected = layer.down.multiplyWithPool(gate, pool)
   addResidual(hidden, projected)
+end function
+
+function normBatch(hidden, weights, epsilon)
+  output = array(len(hidden))
+  for i = 0 to len(hidden) - 1
+    output[i] = tensor.rmsNorm(hidden[i], weights, epsilon)
+  end for
+  return output
+end function
+
+function feedForwardBatch(layer, hidden, epsilon, pool)
+  normalized = normBatch(hidden, layer.feedForwardNorm, epsilon)
+  gates = layer.gate.multiplyBatch(normalized, pool)
+  ups = layer.up.multiplyBatch(normalized, pool)
+  for i = 0 to len(hidden) - 1
+    _gate(gates[i], ups[i])
+  end for
+  projected = layer.down.multiplyBatch(gates, pool)
+  for i = 0 to len(hidden) - 1
+    addResidual(hidden[i], projected[i])
+  end for
 end function
 
 function rotate(values, heads, width, frequencies, position, splitPairs)
@@ -165,6 +249,16 @@ function rotate(values, heads, width, frequencies, position, splitPairs)
       values[right] = first * s + second * c
     end for
   end for
+end function
+
+function attend(model, query, key, value, state, position)
+  if state.accelerator is not void then
+    raw = state.accelerator.attend(position, tensor.packFloat32(query), tensor.packFloat32(key), tensor.packFloat32(value))
+    return tensor.unpackFloat32(raw)
+  end if
+  state.keys[position] = key
+  state.values[position] = value
+  return attention(model, query, state, position + 1)
 end function
 
 function attention(model, query, state, tokenCount)

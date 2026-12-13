@@ -6,6 +6,7 @@ import std.bytes as raw
 import std.ds.hashmap as map
 import std.llm_gguf as gguf
 import std.llm_spirv as spirv
+import std.process as process
 import std.threading as threads
 
 #if TARGET_OS == "windows"
@@ -47,6 +48,8 @@ extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr)
 extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "vulkan-1.dll" symbol "vkCmdBindDescriptorSets" returns void
 extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "vulkan-1.dll" symbol "vkCmdPushConstants" returns void
 extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "vulkan-1.dll" symbol "vkCmdDispatch" returns void
+extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "vulkan-1.dll" symbol "vkCmdDispatchIndirect" returns void
+extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "vulkan-1.dll" symbol "vkCmdCopyBuffer" returns void
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "vulkan-1.dll" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "vulkan-1.dll" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
@@ -91,6 +94,8 @@ extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr)
 extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "libvulkan.so.1" symbol "vkCmdBindDescriptorSets" returns void
 extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "libvulkan.so.1" symbol "vkCmdPushConstants" returns void
 extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "libvulkan.so.1" symbol "vkCmdDispatch" returns void
+extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "libvulkan.so.1" symbol "vkCmdDispatchIndirect" returns void
+extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "libvulkan.so.1" symbol "vkCmdCopyBuffer" returns void
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "libvulkan.so.1" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "libvulkan.so.1" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "libvulkan.so.1" symbol "vkQueueWaitIdle" returns i32
@@ -102,6 +107,10 @@ const VULKAN_ERROR = 1795
 const STORAGE_BUFFER = 7
 const COMPUTE_STAGE = 32
 const MAX_STORAGE_BYTES = 134217728
+const STORAGE_USAGE = 0x20
+const INDIRECT_USAGE = 0x100
+const TRANSFER_SRC_USAGE = 1
+const TRANSFER_DST_USAGE = 2
 
 function _structure(size, kind)
   data = bytes(size)
@@ -196,6 +205,20 @@ struct Compute
     this.mutex.release()
     return prepared
   end function
+
+  function prepareAttention(width, heads, kvHeads, context, scale)
+    if this.device == 0 then return error(VULKAN_ERROR, "Vulkan compute is closed") end if
+    if width < 1 or heads < 1 or kvHeads < 1 or heads % kvHeads != 0 or context < 1 or len(scale) != 4 then
+      return error(VULKAN_ERROR, "invalid Vulkan attention shape")
+    end if
+    cacheBytes = context * kvHeads * width * 8
+    scratchBytes = (heads * (width + context + 1)) * 4
+    if cacheBytes > MAX_STORAGE_BYTES or scratchBytes > MAX_STORAGE_BYTES then return end if
+    if not this.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    prepared = try(_prepareAttention(this, width, heads, kvHeads, context, scale, cacheBytes, scratchBytes))
+    this.mutex.release()
+    return prepared
+  end function
 end struct
 
 struct ResidentMatrix
@@ -218,15 +241,8 @@ struct ResidentMatrix
   function close()
     if len(this.parts) == 0 or this.compute.device == 0 then return true end if
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    for each job in this.parts
-      job.close()
-    end for
+    _freeJobs(this.compute, this.parts)
     this.parts = []
-    active = []
-    for each job in this.compute.jobs
-      if job.device != 0 then active = active + [job] end if
-    end for
-    this.compute.jobs = active
     this.compute.mutex.release()
     return true
   end function
@@ -252,7 +268,48 @@ struct ResidentMatrix
   end function
 end struct
 
-function _selectDevice(instance)
+struct ResidentAttention
+  compute
+  job
+  parameters
+  dispatchSize
+  queryBytes
+  rowBytes
+  context
+
+  function attend(position, query, key, value)
+    if this.job is void or this.compute.device == 0 then return error(VULKAN_ERROR, "Vulkan attention is closed") end if
+    if position < 0 or position >= this.context or len(query) != this.queryBytes or len(key) != this.rowBytes or len(value) != this.rowBytes then
+      return error(VULKAN_ERROR, "invalid Vulkan attention input")
+    end if
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    result = try(_attend(this, position, query, key, value))
+    this.compute.mutex.release()
+    return result
+  end function
+
+  function close()
+    if this.job is void or this.compute.device == 0 then return true end if
+    if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    _freeJobs(this.compute, [this.job])
+    this.job = void
+    this.compute.mutex.release()
+    return true
+  end function
+end struct
+
+function _freeJobs(compute, jobs)
+  for each job in jobs
+    job.close()
+  end for
+  active = []
+  for each job in compute.jobs
+    if job.device != 0 then active = active + [job] end if
+  end for
+  compute.jobs = active
+end function
+
+function _selectDevice(instance, allowSoftware)
   count = bytes(4)
   checked = _check(_devices(instance, count, void), "vkEnumeratePhysicalDevices")
   entries = raw.readU32LE(count, 0)
@@ -266,15 +323,16 @@ function _selectDevice(instance)
     props = bytes(1024)
     _properties(physical, props)
     kind = raw.readU32LE(props, 16)
-    if kind == 4 then continue end if // software/CPU Vulkan device
+    if kind == 4 and not allowSoftware then continue end if
     familyCount = bytes(4)
     _queueFamilies(physical, familyCount, void)
     limit = raw.readU32LE(familyCount, 0)
     if limit < 1 or limit > 256 then continue end if
     families = bytes(limit * 24)
     _queueFamilies(physical, familyCount, families)
-    rank = 1
-    if kind == 2 then rank = 2 end if // prefer discrete GPU
+    rank = 2
+    if kind == 4 then rank = 1 end if
+    if kind == 2 then rank = 3 end if // prefer discrete GPU
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
       if rank > highest and (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         highest = rank
@@ -282,12 +340,15 @@ function _selectDevice(instance)
       end if
     end for
   end for
-  if selected is void then return error(VULKAN_ERROR, "no hardware Vulkan compute queue available") end if
+  if selected is void then
+    if allowSoftware then return error(VULKAN_ERROR, "no Vulkan compute queue available") end if
+    return error(VULKAN_ERROR, "no hardware Vulkan compute queue available")
+  end if
   return selected
 end function
 
-function _openDevice(instance)
-  selected = _selectDevice(instance)
+function _openDevice(instance, allowSoftware)
+  selected = _selectDevice(instance, allowSoftware)
   physical = selected[0]
   family = selected[1]
   priority = bytes(4)
@@ -317,7 +378,8 @@ function open()
   slot = bytes(8)
   checked = _check(_createInstance(_structure(64, 1), 0, slot), "vkCreateInstance")
   instance = _get(slot, 0)
-  result = try(_openDevice(instance))
+  allowSoftware = process.environment("MLLM_VULKAN_ALLOW_SOFTWARE") == "1"
+  result = try(_openDevice(instance, allowSoftware))
   if typeof(result) == "error" then _destroyInstance(instance, 0) end if
   return result
 end function
@@ -361,12 +423,12 @@ struct Job
   end function
 end struct
 
-function _buffer(compute, job, size, localMemory)
+function _buffer(compute, job, size, localMemory, usage = STORAGE_USAGE, mapped = true)
   device = compute.device
   slot = bytes(8)
   info = _structure(56, 12)
   _put(info, 24, size)
-  raw.writeU32LE(info, 32, 32) // storage buffer usage
+  raw.writeU32LE(info, 32, usage)
   checked = _check(_createBuffer(device, info, 0, slot), "vkCreateBuffer")
   buffer = Buffer(_get(slot, 0), 0, size, 0)
   job.buffers = job.buffers + [buffer]
@@ -377,12 +439,12 @@ function _buffer(compute, job, size, localMemory)
   index = -1
   for i = 0 to raw.readU32LE(memory, 0) - 1
     flags = raw.readU32LE(memory, 4 + i * 8)
-    if (valid & (1 << i)) != 0 and (flags & 6) == 6 then // HOST_VISIBLE and HOST_COHERENT
+    if (valid & (1 << i)) != 0 and (not mapped or (flags & 6) == 6) then // HOST_VISIBLE and HOST_COHERENT
       if index < 0 and not localMemory then index = i end if
       if (flags & 1) != 0 then index = i break end if // Prefer DEVICE_LOCAL
     end if
   end for
-  if index < 0 then return error(VULKAN_ERROR, "no mapped coherent Vulkan memory for storage buffer") end if
+  if index < 0 then return error(VULKAN_ERROR, "no compatible Vulkan memory for buffer") end if
   allocation = _structure(32, 5)
   allocationSize = _get(req, 0)
   _put(allocation, 16, allocationSize)
@@ -390,8 +452,10 @@ function _buffer(compute, job, size, localMemory)
   checked = _check(_allocMemory(device, allocation, 0, slot), "vkAllocateMemory")
   buffer.memory = _get(slot, 0)
   checked = _check(_bindMemory(device, buffer.handle, buffer.memory, 0), "vkBindBufferMemory")
-  checked = _check(_mapMemory(device, buffer.memory, 0, allocationSize, 0, slot), "vkMapMemory")
-  buffer.address = _get(slot, 0)
+  if mapped then
+    checked = _check(_mapMemory(device, buffer.memory, 0, allocationSize, 0, slot), "vkMapMemory")
+    buffer.address = _get(slot, 0)
+  end if
   return buffer
 end function
 
@@ -464,7 +528,9 @@ function _pipeline(program, slot, kind)
   checked = _check(_pipelineLayout(device, info, 0, slot), "vkCreatePipelineLayout")
   program.layout = _get(slot, 0)
 
-  code = spirv.matrixVector(kind)
+  code = void
+  if kind <= spirv.ATTENTION_SCORES then code = spirv.attention(kind)
+  else code = spirv.matrixVector(kind) end if
   moduleInfo = _structure(40, 16)
   _put(moduleInfo, 24, len(code))
   _put(moduleInfo, 32, nativeBytesPtr(code))
@@ -482,7 +548,7 @@ function _pipeline(program, slot, kind)
   program.pipeline = _get(slot, 0)
 end function
 
-function _record(compute, job, program, setSlot, slot, width, rows)
+function _startCommand(compute, job, slot)
   device = job.device
   info = _structure(24, 39)
   raw.writeU32LE(info, 20, compute.family)
@@ -495,19 +561,40 @@ function _record(compute, job, program, setSlot, slot, width, rows)
   command = _get(slot, 0)
   begin = _structure(32, 42)
   checked = _check(_beginCommand(command, begin), "vkBeginCommandBuffer")
+  return command
+end function
+
+function _bindProgram(command, program, setSlot)
   _bindPipeline(command, 1, program.pipeline)
   _bindSets(command, 1, program.layout, 0, 1, setSlot, 0, 0)
+end function
+
+function _record(compute, job, program, setSlot, slot, width, rows)
+  command = _startCommand(compute, job, slot)
+  _bindProgram(command, program, setSlot)
   constants = bytes(8)
   raw.writeU32LE(constants, 0, width)
   raw.writeU32LE(constants, 4, rows)
   _push(command, program.layout, COMPUTE_STAGE, 0, 8, constants)
   _dispatch(command, (rows + 63) div 64, 1, 1)
-  // Make shader writes available to the host and to a subsequent
-  // submission that reads or updates the same recurrent state.
+  _finishCommand(job, command, slot)
+end function
+
+function _shaderBarrier(command, stages, access)
   memoryBarrier = _structure(24, 46)
   raw.writeU32LE(memoryBarrier, 16, 0x40) // shader write
-  raw.writeU32LE(memoryBarrier, 20, 0x2060) // host read, shader read/write
-  _barrier(command, 0x800, 0x4800, 0, 1, memoryBarrier, 0, 0, 0, 0)
+  raw.writeU32LE(memoryBarrier, 20, access)
+  _barrier(command, 0x800, stages, 0, 1, memoryBarrier, 0, 0, 0, 0)
+end function
+
+function _finishCommand(job, command, slot)
+  // Make shader writes available to the host and to a subsequent
+  // submission that reads or updates the same recurrent state.
+  _shaderBarrier(command, 0x4800, 0x2060) // compute/host, shader read/write and host read
+  _endJob(job, command, slot)
+end function
+
+function _endJob(job, command, slot)
   checked = _check(_endCommand(command), "vkEndCommandBuffer")
   submission = _structure(72, 4)
   raw.writeU32LE(submission, 40, 1)
@@ -515,10 +602,10 @@ function _record(compute, job, program, setSlot, slot, width, rows)
   job.submission = submission
 end function
 
-function _createPart(compute, program, weights, offset, length, width, rows, inputBytes)
+function _createPart(compute, program, weights, offset, length, width, rows, inputBytes, mutable)
   paddedSize = ((length + 3) div 4) * 4
   job = Job(compute.device, [], 0, 0, void, void, bytes(rows * 4))
-  initialized = try(_upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes))
+  initialized = try(_upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable))
   if typeof(initialized) == "error" then
     job.close()
     return initialized
@@ -526,19 +613,22 @@ function _createPart(compute, program, weights, offset, length, width, rows, inp
   return job
 end function
 
-function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes)
-  matrix = _buffer(compute, job, paddedSize, true)
+function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable)
+  matrix = void
+  if mutable then matrix = _buffer(compute, job, paddedSize, false)
+  else matrix = _buffer(compute, job, paddedSize, true, STORAGE_USAGE | TRANSFER_DST_USAGE, false) end if
   vector = _buffer(compute, job, inputBytes, false)
   product = _buffer(compute, job, rows * 4, false)
   payload = bytes(paddedSize)
   copyBytes(payload, 0, weights, offset, length)
-  _copyTo(matrix.address, payload, paddedSize)
+  if mutable then _copyTo(matrix.address, payload, paddedSize)
+  else uploaded = _stageWeights(compute, matrix, payload) end if
   slot = bytes(8)
   setSlot = _sets(job, program.descriptors, slot)
   _record(compute, job, program, setSlot, slot, width, rows)
 end function
 
-function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
+function _program(compute, kind)
   program = compute.programs.get(kind)
   if program is void then
     program = Program(compute.device, 0, 0, 0, 0)
@@ -546,6 +636,11 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
     if typeof(created) == "error" then program.close() return created end if
     compute.programs.set(kind, program)
   end if
+  return program
+end function
+
+function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
+  program = _program(compute, kind)
   chunkRows = (MAX_STORAGE_BYTES - 4) div rowBytes
   parts = []
   offset = 0
@@ -554,7 +649,7 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
     count = remaining
     if count > chunkRows then count = chunkRows end if
     length = count * rowBytes
-    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes))
+    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, kind == spirv.DELTA_STATE))
     if typeof(job) == "error" then
       for each part in parts
         part.close()
@@ -574,19 +669,107 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
   return ResidentMatrix(compute, parts, inputBytes, rows)
 end function
 
+function _stageWeights(compute, matrix, payload)
+  job = Job(compute.device, [], 0, 0, void, void, void)
+  copied = try(_uploadOnce(compute, job, matrix, payload))
+  job.close()
+  return copied
+end function
+
+function _uploadOnce(compute, job, matrix, payload)
+  source = _buffer(compute, job, matrix.size, false, TRANSFER_SRC_USAGE, true)
+  _copyTo(source.address, payload, matrix.size)
+  slot = bytes(8)
+  command = _startCommand(compute, job, slot)
+  region = bytes(24)
+  _put(region, 16, matrix.size)
+  _copyBuffer(command, source.handle, matrix.handle, 1, region)
+  memory = _structure(24, 46)
+  raw.writeU32LE(memory, 16, 0x1000) // transfer write
+  raw.writeU32LE(memory, 20, 0x20) // shader read
+  _barrier(command, 0x1000, 0x800, 0, 1, memory, 0, 0, 0, 0)
+  _endJob(job, command, slot)
+  return _runJob(compute, job)
+end function
+
+function _runJob(compute, job)
+  _put(job.submission, 48, nativeBytesPtr(job.commandSlot))
+  checked = _check(_submit(compute.queue, 1, job.submission, 0), "vkQueueSubmit")
+  return _check(_wait(compute.queue), "vkQueueWaitIdle")
+end function
+
 function _multiply(matrix, input)
   result = bytes(matrix.rows * 4)
   offset = 0
-  queue = matrix.compute.queue
   for each job in matrix.parts
     _copyTo(job.buffers[1].address, input, len(input))
-    _put(job.submission, 48, nativeBytesPtr(job.commandSlot))
-    checked = _check(_submit(queue, 1, job.submission, 0), "vkQueueSubmit")
-    checked = _check(_wait(queue), "vkQueueWaitIdle")
+    checked = _runJob(matrix.compute, job)
     count = job.buffers[2].size
     _copyFrom(job.hostOutput, job.buffers[2].address, count)
     copyBytes(result, offset, job.hostOutput, 0, count)
     offset = offset + count
   end for
   return result
+end function
+
+function _prepareAttention(compute, width, heads, kvHeads, context, scale, cacheBytes, scratchBytes)
+  queryBytes = width * heads * 4
+  rowBytes = width * kvHeads * 4
+  parameters = bytes(spirv.ATTENTION_INPUT_WORDS * 4)
+  raw.writeU32LE(parameters, 4, width)
+  raw.writeU32LE(parameters, 8, heads)
+  raw.writeU32LE(parameters, 12, heads div kvHeads)
+  raw.writeU32LE(parameters, 16, width * kvHeads)
+  copyBytes(parameters, 20, scale, 0, 4)
+  dispatchSize = bytes(12)
+  raw.writeU32LE(dispatchSize, 4, heads)
+  raw.writeU32LE(dispatchSize, 8, 1)
+  job = Job(compute.device, [], 0, 0, void, void, void)
+  initialized = try(_recordAttention(compute, job, heads, len(parameters) + queryBytes + rowBytes * 2, cacheBytes, scratchBytes, queryBytes, rowBytes))
+  if typeof(initialized) == "error" then job.close() return initialized end if
+  compute.jobs = compute.jobs + [job]
+  return ResidentAttention(compute, job, parameters, dispatchSize, queryBytes, rowBytes, context)
+end function
+
+function _recordAttention(compute, job, heads, dispatchOffset, cacheBytes, scratchBytes, queryBytes, rowBytes)
+  append = _program(compute, spirv.ATTENTION_APPEND)
+  score = _program(compute, spirv.ATTENTION_SCORES)
+  softmax = _program(compute, spirv.ATTENTION_SOFTMAX)
+  value = _program(compute, spirv.ATTENTION_VALUES)
+  cacheBuffer = _buffer(compute, job, cacheBytes, true, STORAGE_USAGE, false)
+  inputBuffer = _buffer(compute, job, dispatchOffset + 12, false, STORAGE_USAGE | INDIRECT_USAGE)
+  scratch = _buffer(compute, job, scratchBytes, false)
+  slot = bytes(8)
+  setSlot = _sets(job, score.descriptors, slot)
+  command = _startCommand(compute, job, slot)
+  _bindProgram(command, append, setSlot)
+  _dispatch(command, ((rowBytes div 2) + 63) div 64, 1, 1)
+  _shaderBarrier(command, 0x800, 0x60)
+  _bindProgram(command, score, setSlot)
+  _dispatchIndirect(command, inputBuffer.handle, dispatchOffset)
+  _shaderBarrier(command, 0x800, 0x60)
+  _bindProgram(command, softmax, setSlot)
+  _dispatch(command, (heads + 63) div 64, 1, 1)
+  _shaderBarrier(command, 0x800, 0x60)
+  _bindProgram(command, value, setSlot)
+  _dispatch(command, ((queryBytes div 4) + 63) div 64, 1, 1)
+  _finishCommand(job, command, slot)
+end function
+
+function _attend(state, position, query, key, value)
+  job = state.job
+  input = job.buffers[1].address
+  headerBytes = len(state.parameters)
+  raw.writeU32LE(state.parameters, 0, position + 1)
+  raw.writeU32LE(state.dispatchSize, 0, (position + 64) div 64)
+  _copyTo(input, state.parameters, headerBytes)
+  _copyTo(input + headerBytes, query, state.queryBytes)
+  rows = input + headerBytes + state.queryBytes
+  _copyTo(rows, key, state.rowBytes)
+  _copyTo(rows + state.rowBytes, value, state.rowBytes)
+  _copyTo(rows + state.rowBytes * 2, state.dispatchSize, 12)
+  checked = _runJob(state.compute, job)
+  output = bytes(state.queryBytes)
+  _copyFrom(output, job.buffers[2].address, state.queryBytes)
+  return output
 end function

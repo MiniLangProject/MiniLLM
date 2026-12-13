@@ -540,13 +540,19 @@ struct Chat
     end if
     if piece is not void then return piece end if
     this.streaming = false
+    stats = this.session.stats()
+    if stats.finishReason == "timeout" or stats.finishReason == "cancel" then
+      this.messages.pop()
+      if stats.finishReason == "timeout" then return _bad("generation timed out") end if
+      return _bad("generation cancelled")
+    end if
     raw = this.session.resultText()
     calls = try(parseToolCalls(raw))
     if typeof(calls) == "error" then this.messages.pop() return calls end if
     this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
     this.pendingCalls = calls
     this.pendingIndex = 0
-    this.streamAnswer = Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
+    this.streamAnswer = Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, stats)
     return
   end function
 

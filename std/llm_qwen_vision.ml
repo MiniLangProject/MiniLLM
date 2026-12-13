@@ -3,7 +3,11 @@ package std.llm_qwen_vision
 
 import std.array as arrays
 import std.llm_gguf as gguf
+#if TARGET_OS == "windows"
 import std.llm_image_windows as images
+#else
+import std.llm_image_linux as images
+#endif
 import std.llm_llama_cpu as cpu
 import std.llm_tensor as tensor
 import std.math as math

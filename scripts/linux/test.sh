@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Run the CPU reference tests and optionally validate Vulkan and media.
+set -euo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+compiler_root="${MINILANG_HOME:-$(dirname "$repo")/MiniLangCompilerML}"
+compiler="$compiler_root/build/mlc_linux_x64"
+backend="${MLLM_BACKEND:-cpu}"
+
+if [[ $# != 0 && ( $# != 6 || "$backend" != vulkan ) ]]; then
+  echo "Usage: $0 [VISION.gguf VISION_PROJECTOR.gguf IMAGE ASR.gguf ASR_PROJECTOR.gguf AUDIO]" >&2
+  exit 2
+fi
+
+bash "$repo/scripts/linux/build.sh"
+output="$repo/build/linux-x64"
+options=()
+if [[ "$backend" == vulkan ]]; then
+  output="$repo/build/linux-x64-vulkan"
+  options+=(-DMLLM_MINILANG_VULKAN=1)
+fi
+
+run_test() {
+  local test_name="$1"
+  shift
+  "$compiler" "$repo/tests/$test_name.ml" "$output/$test_name" \
+    -I "$repo/build/imports" --target linux-x64 "${options[@]}"
+  "$output/$test_name" "$@"
+}
+
+run_test llm_cpu_batch_smoke
+if [[ "$backend" == vulkan ]]; then
+  run_test llm_vulkan_smoke
+  if [[ $# == 6 ]]; then run_test llm_media "$@"; fi
+fi

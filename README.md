@@ -19,8 +19,8 @@ Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
 
 `std.llm` liest GGUF und führt Modelle direkt im MiniLang-Prozess aus.
 Tokenizer, CPU-Inferenz und Sampling sind in MiniLang implementiert. Die
-Vulkan-Kernels werden ebenfalls aus MiniLang als SPIR-V erzeugt. Unter
-Windows lesen Systemcodecs Bilder und Audio ein. Build und Laufzeit arbeiten
+Vulkan-Kernels werden ebenfalls aus MiniLang als SPIR-V erzeugt. Windows und
+Linux lesen Bilder und Audio über Systembibliotheken ein. Build und Laufzeit arbeiten
 ohne `llama.cpp`, GGML und `libmtmd`.
 `std.llm_chat` bietet Chat, Agenten und Tool Calls. Tool Handler und optionale
 Freigaben sind MiniLang-Funktionen. Es gibt keinen Python-Prozess und keinen
@@ -156,6 +156,10 @@ Ausgabeverzeichnis heißt dann `linux-x64-vulkan`. Zur Laufzeit werden der
 Vulkan-Loader und ein kompatibler GPU-Treiber benötigt.
 `requireGpu=true` meldet einen Fehler, wenn keine geeignete GPU sichtbar ist;
 `--cpu` erzwingt einen CPU-Lauf.
+Für Medien benötigt der Linux-Vulkan-Build GdkPixbuf und libsndfile
+(`libgdk-pixbuf-2.0-0` und `libsndfile1` auf Debian/Ubuntu). Mit `--projector`
+und `/image` oder `/audio` verwendet die CLI dieselben GGUF-Projektoren wie
+unter Windows.
 
 CLI-Optionen: `--settings`, `--model`, `--projector`, `--chat-profile`,
 `--context-overflow`, `--context`, `--batch`, `--threads`, `--gpu-layers`,
@@ -242,8 +246,8 @@ ein String-Array.
 | `requireGpu` | `true` bei Vulkan-Builds | GPU verlangen |
 | `gpuLayers` | `-1` | Alle unterstützten Layer auslagern; `0` = CPU |
 | `contextTokens` | `4096` | Maximaler Kontext |
-| `batchTokens` | `512` | Kompatibles Settings-Feld für Prompt-Batches |
-| `threads` | `0` | Kompatibles Settings-Feld für die Worker-Anzahl |
+| `batchTokens` | `512` | Obergrenze für gebündelte Tokens bei CPU-Textprompts |
+| `threads` | `0` | Worker für CPU-Matrixprojektionen. `0` und `1` laufen im aufrufenden Thread |
 | `maxTokens` | `256` | Maximale Antwortlänge |
 | `timeoutMs` | `0` | Zeitgrenze pro Generierung; `0` = aus |
 | `stopSequences` | `[]` | Bis zu 16 Stop-Sequenzen, die nicht ausgegeben werden |
@@ -272,7 +276,13 @@ Bei reinen Textturns verwendet MiniLLM passende Präfixe im KV-Zustand erneut.
 Bei Qwen3.5 auf Vulkan speichert die Engine zusätzlich bis zu vier
 Wiederaufsetzpunkte für den rekurrenten Zustand. Bild- und Audioverläufe werden vollständig erneut
 evaluiert. Die Kontextstrategie entfernt alte Turns erst, wenn der neue
-Prompt nicht mehr passt. Tool-Parameter können `string`, `number`, `integer`,
+Prompt nicht mehr passt. Beim CPU-Prefill werden quantisierte Zeilen für
+mehrere Tokens gemeinsam dekodiert. Die Batchgröße ist zusätzlich auf
+`131072 / embedding_length` begrenzt, um den Aktivierungsspeicher zu begrenzen.
+`threads` wirkt auch auf CPU-Projektionen bei teilweiser GPU-Auslagerung.
+Der Windows-Build nutzt den nebenläufigen MiniLang-Garbage-Collector
+(`--gc-concurrent --gc-limit 256m`).
+Tool-Parameter können `string`, `number`, `integer`,
 `boolean`, `object` oder `array` sein. Namen, Typen, Pflichtparameter,
 Duplikate und Größen werden vor dem Handler geprüft. Tool-Ergebnisse dürfen
 keine Strukturmarker enthalten. Die Tool-Call-Parser unterstützen `qwen35`,
@@ -289,6 +299,7 @@ aus [bartowskis Repository](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGU
 ```powershell
 .\scripts\windows\test.ps1
 .\scripts\windows\test.ps1 -WithMedia
+.\scripts\windows\test.ps1 -WithQwen3
 ```
 
 Der Basistest prüft GPU-Platzierung, Agent-Streaming, Tool Calls,
@@ -300,21 +311,34 @@ und [Qwen3-ASR-0.6B mit Audioprojektor](https://huggingface.co/ggml-org/Qwen3-AS
 Das Testskript erzeugt das Bild eines roten Quadrats und eine kurze
 Sprachdatei. Heruntergeladene Modelle und erzeugte Testdateien liegen im
 ignorierten `build/`-Verzeichnis.
+`-WithQwen3` testet zusätzlich [Qwen3-0.6B in Q5_0](https://huggingface.co/second-state/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q5_0.gguf).
 
-Die Engine unterstützt Llama 3 mit GPT-2-BPE, Qwen3.5 und Qwen3-ASR. Der
-GGUF-Loader liest Float32, Float16, BFloat16, Q4_0, Q8_0, Q4_K, Q5_K und
-Q6_K. Der Bildpfad erwartet den Qwen3.5-Projektor, die Transkription den
-Qwen3-ASR-Projektor. Diese beiden Medienpfade sind unter Windows mit Vulkan
-verfügbar. Der Bildencoder skaliert auf maximal 192 Pixel Kantenlänge.
-Der Audiodecoder verarbeitet bis zu 30 Sekunden pro Datei und nutzt die
-verfügbaren Windows-Codecs, beispielsweise für WAV und MP3.
+```bash
+bash scripts/linux/test.sh
+MLLM_BACKEND=vulkan bash scripts/linux/test.sh
+MLLM_BACKEND=vulkan MLLM_VULKAN_ALLOW_SOFTWARE=1 bash scripts/linux/test.sh
+```
 
-Das Vulkan-Backend hält die quantisierten Matrizen in für den Host
-abbildbarem Gerätespeicher. Auf diskreten GPUs kann dafür Resizable BAR
-erforderlich sein. KV-Cache, Temporärpuffer und Projektor brauchen
-zusätzlichen Speicher. Die CPU-Inferenz ist eine skalare Referenz. Batch-
-und Thread-Einstellungen werden weiterhin eingelesen, der Decoder verarbeitet
-Tokens sequenziell. Ein Session-Handle braucht genau einen aktiven Aufrufer.
+Der Linux-Vulkan-Test akzeptiert optional sechs Pfade für Bildmodell,
+Bildprojektor, Bild, ASR-Modell, Audioprojektor und Audiodatei. Die Option
+`MLLM_VULKAN_ALLOW_SOFTWARE=1` erlaubt einen Software-Vulkan-Treiber für Tests.
+`build/linux-x64/llm_cpu_batch_smoke build/Qwen3-0.6B-Q5_0.gguf` prüft nach
+dem CPU-Test zusätzlich einen echten GGUF-Lauf mit vier Workern.
+
+Die Engine unterstützt Llama 3 mit GPT-2-BPE, Qwen3, Qwen3.5 und Qwen3-ASR.
+Der GGUF-Loader liest Float32, Float16, BFloat16, Q4_0, Q4_1, Q5_0, Q5_1,
+Q8_0, Q4_K, Q5_K und Q6_K. Der Bildpfad erwartet den Qwen3.5-Projektor,
+die Transkription den Qwen3-ASR-Projektor. Beide Medienpfade sind in den
+Vulkan-Builds für Windows und Linux verfügbar. Der Bildencoder skaliert auf
+maximal 192 Pixel Kantenlänge. Der Audiodecoder verarbeitet bis zu 30 Sekunden
+pro Datei mit den verfügbaren Systemcodecs.
+
+Vulkan kopiert die quantisierten Matrizen über Staging-Puffer in lokalen
+Gerätespeicher. Die Full Attention und der KV-Cache bleiben dort, solange
+die Puffer in die unterstützte Größe passen. Bei größeren Kontexten kann
+die Engine einzelne Attention-Layer auf der CPU ausführen. KV-Cache,
+Temporärpuffer und Projektor brauchen zusätzlichen Speicher. Ein
+Session-Handle braucht genau einen aktiven Aufrufer.
 
 ## Pakete
 

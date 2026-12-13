@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package std.llm_audio_windows
 
+import std.llm_media as media
+
 import std.bytes as raw
 import std.ds.list as lists
 import std.fs as fs
@@ -183,17 +185,7 @@ function _samples(reader)
     end for
     mono[i] = sum / (scale * channels)
   end for
-  if rate == 16000 then return mono end if
-  count = math.max(1, (frames * 16000) div rate)
-  resampled = array(count)
-  for i = 0 to count - 1
-    position = (i * rate) / 16000.0
-    base = math.floorInt(position)
-    next = math.min(base + 1, frames - 1)
-    fraction = position - base
-    resampled[i] = mono[base] * (1.0 - fraction) + mono[next] * fraction
-  end for
-  return resampled
+  return media.resampleMono16k(mono, rate)
 end function
 
 function _decode(path)

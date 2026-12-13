@@ -2,6 +2,7 @@
 package std.llm_image_windows
 
 import std.bytes as raw
+import std.llm_media as media
 import std.math as math
 
 extern function _start(token as bytes, options as bytes, output as ptr) from "gdiplus.dll" symbol "GdiplusStartup" returns i32
@@ -26,12 +27,6 @@ function _ptr(data, offset)
   return raw.readU32LE(data, offset) | (raw.readU32LE(data, offset + 4) << 32)
 end function
 
-struct Image
-  width
-  height
-  bgra
-end struct
-
 function _pixels(bitmap, w, h)
   bounds = bytes(16)
   raw.writeU32LE(bounds, 8, w)
@@ -50,7 +45,7 @@ function _pixels(bitmap, w, h)
     _copy(nativeBytesPtr(pixels) + y * w * 4, scan + y * stride, w * 4)
   end for
   status = _unlock(bitmap, data)
-  return Image(w, h, pixels)
+  return media.Image(w, h, pixels)
 end function
 
 function _resize(image, maximum, multiple)
@@ -59,14 +54,9 @@ function _resize(image, maximum, multiple)
   width = raw.readU32LE(slot, 0)
   if _height(image, slot) != 0 then return error(IMAGE_ERROR, "could not read image height") end if
   height = raw.readU32LE(slot, 0)
-  if width < 1 or height < 1 or width > 20000 or height > 20000 or width * height > 100000000 then
-    return error(IMAGE_ERROR, "unsupported image dimensions")
-  end if
-  larger = math.max(width, height)
-  scale = 1.0
-  if larger > maximum then scale = maximum / larger end if
-  w = math.max(multiple, math.roundInt(width * scale / multiple) * multiple)
-  h = math.max(multiple, math.roundInt(height * scale / multiple) * multiple)
+  size = media.imageSize(width, height, maximum, multiple)
+  w = size[0]
+  h = size[1]
   if _create(w, h, 0, ARGB32, 0, slot) != 0 then return error(IMAGE_ERROR, "could not create resized image") end if
   bitmap = _ptr(slot, 0)
   if _graphics(bitmap, slot) != 0 then

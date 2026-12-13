@@ -14,7 +14,7 @@ $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
-$options = @()
+$options = @('--gc-concurrent', '--gc-limit', '256m')
 if ($CpuOnly) {
   $output = Join-Path $repo 'build/windows-x64-cpu'
   $options += '-DMLLM_CPU_GUI=1'
