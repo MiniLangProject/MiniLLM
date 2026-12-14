@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Full-offload decoder graph for Qwen3.5, Qwen3, Qwen3-ASR and Llama.
+// GPU decoder graph for Qwen3.5, Qwen3, Qwen3-ASR and Llama.
 package std.llm_qwen_gpu
 
 import std.bytes as raw
@@ -12,6 +12,44 @@ import std.math as math
 
 const MAX_BATCH = 32
 const MAX_ATTENTION_SCRATCH_BYTES = 67108864
+
+#if defined(MLLM_MINILANG_VULKAN)
+function prepareSplitWeights(model, compute)
+  capacity = compute.systemMemoryCapacity()
+  if capacity == 0 then return false end if
+  matrices = lists.List.new()
+  total = 0
+  for each layer in model.layers
+    for each matrix in layer.projections()
+      if matrix.accelerator is not void then continue end if
+      matrices.add(matrix)
+      total = total + len(matrix.data)
+    end for
+  end for
+  if matrices.len() == 0 then return false end if
+  // Keep the output last so the CPU can still read a tied embedding table.
+  matrices.add(model.output)
+  if total + len(model.output.data) > capacity then return false end if
+  weights = matrices.toArray()
+  prepared = lists.List.new()
+  for each matrix in weights
+    resident = try(compute.prepareSystem(matrix.data, matrix.width, matrix.rows, matrix.kind))
+    if typeof(resident) == "error" then
+      for each previous in prepared.toArray()
+        closed = try(previous.close())
+      end for
+      return false
+    end if
+    prepared.add(resident)
+  end for
+  for i = 0 to len(weights) - 1
+    matrix = weights[i]
+    matrix.accelerator = prepared.get(i)
+    if i < len(weights) - 1 then matrix.data = void end if
+  end for
+  return true
+end function
+#endif
 
 struct Arena
   nextWord

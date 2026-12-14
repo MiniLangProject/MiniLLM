@@ -437,6 +437,13 @@ the execution path at startup. The library exposes it through
 `Session.executionBackend()`. Budget additional memory for the KV cache,
 scratch buffers, and projector. Use one active caller per session handle.
 
+On Vulkan devices with coherent system memory, partial placement uses the same
+decoder graph with weights in both VRAM and system RAM (`vulkan-split-graph`).
+`gpuLayers` controls the number of layers in VRAM. The GPU reads the other
+weights from system RAM, so memory bandwidth still affects generation speed.
+Devices that cannot allocate compatible system buffers retain the CPU/GPU
+execution path.
+
 ### Adding model loaders
 
 The GGUF preview and inference engine share the registry in

@@ -45,6 +45,13 @@ struct Layer
   gate
   up
   down
+
+  function projections()
+    common = [this.gate, this.up, this.down, this.attention.output]
+    attention = this.attention
+    if this.linear then return common + [attention.qkv, attention.gate, attention.alpha, attention.beta] end if
+    return common + [attention.queryGate, attention.key, attention.value]
+  end function
 end struct
 
 struct DeltaCache
@@ -81,15 +88,11 @@ struct QwenModel
     if gpuLayers < 0 or start < 0 then start = 0 end if
     for i = start to len(this.layers) - 1
       layer = this.layers[i]
-      attention = layer.attention
-      matrices = [layer.gate, layer.up, layer.down, attention.output]
       if layer.linear then
-        matrices = matrices + [attention.qkv, attention.gate, attention.alpha, attention.beta]
+        attention = layer.attention
         attention.compute = compute
-      else
-        matrices = matrices + [attention.queryGate, attention.key, attention.value]
       end if
-      for each weights in matrices
+      for each weights in layer.projections()
         uploaded = weights.upload(compute, false)
       end for
     end for

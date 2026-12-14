@@ -60,6 +60,7 @@ extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr)
 extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
 extern function _copyTo(address as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
 extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
 #else
 extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "libvulkan.so.1" symbol "vkCreateInstance" returns i32
 extern function _destroyInstance(instance as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyInstance" returns void
@@ -109,6 +110,7 @@ extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr)
 extern function _wait(queue as ptr) from "libvulkan.so.1" symbol "vkQueueWaitIdle" returns i32
 extern function _copyTo(address as ptr, source as bytes, count as u64) from "libc.so.6" symbol "memmove" returns ptr
 extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
+extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
 #endif
 
 const VULKAN_ERROR = 1795
@@ -199,6 +201,14 @@ struct Compute
   end function
 
   function prepare(weights, width, rows, kind)
+    return this._prepareWeights(weights, width, rows, kind, false)
+  end function
+
+  function prepareSystem(weights, width, rows, kind)
+    return this._prepareWeights(weights, width, rows, kind, true)
+  end function
+
+  function _prepareWeights(weights, width, rows, kind, systemMemory)
     if this.device == 0 then return error(VULKAN_ERROR, "Vulkan compute is closed") end if
     layout = gguf.tensorLayout(kind)
     if layout is void then return error(VULKAN_ERROR, "unsupported Vulkan tensor format") end if
@@ -206,9 +216,21 @@ struct Compute
     rowBytes = (width div layout[0]) * layout[1]
     if rows > 4194240 or len(weights) != rowBytes * rows then return error(VULKAN_ERROR, "invalid Vulkan matrix data") end if
     if not this.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    prepared = try(_prepare(this, weights, width, rows, rowBytes, kind, width * 4))
+    prepared = try(_prepare(this, weights, width, rows, rowBytes, kind, width * 4, systemMemory))
     this.mutex.release()
     return prepared
+  end function
+
+  function systemMemoryCapacity()
+    // VkPhysicalDeviceMemoryProperties has 32 memory types and 16 heaps.
+    for i = 0 to raw.readU32LE(this.memory, 0) - 1
+      flags = raw.readU32LE(this.memory, 4 + i * 8)
+      if (flags & 7) == 6 then
+        heap = raw.readU32LE(this.memory, 8 + i * 8)
+        return _get(this.memory, 264 + heap * 16)
+      end if
+    end for
+    return 0
   end function
 
   function prepareDelta(width, heads)
@@ -508,7 +530,7 @@ struct Job
   end function
 end struct
 
-function _buffer(compute, job, size, localMemory, usage = STORAGE_USAGE, mapped = true)
+function _buffer(compute, job, size, localMemory, usage = STORAGE_USAGE, mapped = true, systemMemory = false)
   device = compute.device
   slot = bytes(8)
   info = _structure(56, 12)
@@ -525,6 +547,10 @@ function _buffer(compute, job, size, localMemory, usage = STORAGE_USAGE, mapped 
   for i = 0 to raw.readU32LE(memory, 0) - 1
     flags = raw.readU32LE(memory, 4 + i * 8)
     if (valid & (1 << i)) != 0 and (not mapped or (flags & 6) == 6) then // HOST_VISIBLE and HOST_COHERENT
+      if systemMemory then
+        if (flags & 7) == 6 then index = i break end if // Host-visible and explicitly outside device-local heaps.
+        continue
+      end if
       if index < 0 and not localMemory then index = i end if
       if (flags & 1) != 0 then index = i break end if // Prefer DEVICE_LOCAL
     end if
@@ -708,10 +734,10 @@ function _endJob(job, command, slot)
   job.submission = submission
 end function
 
-function _createPart(compute, program, weights, offset, length, width, rows, inputBytes, mutable)
+function _createPart(compute, program, weights, offset, length, width, rows, inputBytes, mutable, systemMemory)
   paddedSize = ((length + 3) div 4) * 4
   job = Job(compute.device, [], 0, 0, void, void, bytes(rows * 4))
-  initialized = try(_upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable))
+  initialized = try(_upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable, systemMemory))
   if typeof(initialized) == "error" then
     job.close()
     return initialized
@@ -719,16 +745,19 @@ function _createPart(compute, program, weights, offset, length, width, rows, inp
   return job
 end function
 
-function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable)
+function _copyWeights(address, weights, offset, length, paddedSize)
+  _copyAddresses(address, nativeBytesPtr(weights) + offset, length)
+  if paddedSize > length then _copyTo(address + length, bytes(4), paddedSize - length) end if
+end function
+
+function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable, systemMemory)
   matrix = void
-  if mutable then matrix = _buffer(compute, job, paddedSize, false)
+  if mutable or systemMemory then matrix = _buffer(compute, job, paddedSize, false, STORAGE_USAGE, true, systemMemory)
   else matrix = _buffer(compute, job, paddedSize, true, STORAGE_USAGE | TRANSFER_DST_USAGE, false) end if
   vector = _buffer(compute, job, inputBytes, false)
   product = _buffer(compute, job, rows * 4, false)
-  payload = bytes(paddedSize)
-  copyBytes(payload, 0, weights, offset, length)
-  if mutable then _copyTo(matrix.address, payload, paddedSize)
-  else uploaded = _stageWeights(compute, matrix, payload) end if
+  if mutable or systemMemory then _copyWeights(matrix.address, weights, offset, length, paddedSize)
+  else uploaded = _stageWeights(compute, matrix, weights, offset, length) end if
   slot = bytes(8)
   setSlot = _sets(job, program.descriptors, slot)
   _record(compute, job, program, setSlot, slot, width, rows)
@@ -745,7 +774,7 @@ function _program(compute, kind)
   return program
 end function
 
-function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
+function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, systemMemory = false)
   program = _program(compute, kind)
   chunkRows = (MAX_STORAGE_BYTES - 4) div rowBytes
   parts = []
@@ -755,7 +784,7 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
     count = remaining
     if count > chunkRows then count = chunkRows end if
     length = count * rowBytes
-    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, kind == spirv.DELTA_STATE))
+    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, kind == spirv.DELTA_STATE, systemMemory))
     if typeof(job) == "error" then
       for each part in parts
         part.close()
@@ -767,7 +796,7 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
     remaining = remaining - count
   end while
   compute.jobs = compute.jobs + parts
-  if kind != spirv.DELTA_STATE then
+  if kind != spirv.DELTA_STATE and not systemMemory then
     for each job in parts
       compute.residentBytes = compute.residentBytes + job.buffers[0].size
     end for
@@ -779,16 +808,16 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
   return ResidentMatrix(compute, parts, graphParts, inputBytes, rows)
 end function
 
-function _stageWeights(compute, matrix, payload)
+function _stageWeights(compute, matrix, weights, offset, length)
   job = Job(compute.device, [], 0, 0, void, void, void)
-  copied = try(_uploadOnce(compute, job, matrix, payload))
+  copied = try(_uploadOnce(compute, job, matrix, weights, offset, length))
   job.close()
   return copied
 end function
 
-function _uploadOnce(compute, job, matrix, payload)
+function _uploadOnce(compute, job, matrix, weights, offset, length)
   source = _buffer(compute, job, matrix.size, false, TRANSFER_SRC_USAGE, true)
-  _copyTo(source.address, payload, matrix.size)
+  _copyWeights(source.address, weights, offset, length, matrix.size)
   slot = bytes(8)
   command = _startCommand(compute, job, slot)
   region = bytes(24)

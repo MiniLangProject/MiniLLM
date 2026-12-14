@@ -13,6 +13,9 @@ import std.random as random
 import std.string as strings
 import std.time as clock
 import std.llm_backend as backends
+#if defined(MLLM_MINILANG_VULKAN)
+import std.llm_qwen_gpu as gpuDecoder
+#endif
 
 #if TARGET_OS == "windows"
 extern function _activeProcessors(groups as u32) from "kernel32.dll" symbol "GetActiveProcessorCount" returns u32
@@ -66,6 +69,7 @@ struct Engine
   mediaKind
   loader
   backend
+  splitMemory
 
   function attachProjector(path)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
@@ -115,9 +119,15 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto")
       compute.close()
       return uploaded
     end if
-    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected)
+    splitMemory = false
+#if defined(MLLM_MINILANG_VULKAN)
+    if gpuLayers > 0 and gpuLayers < len(model.layers) and loader.openGraph is not void then
+      splitMemory = gpuDecoder.prepareSplitWeights(model, compute)
+    end if
+#endif
+    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected, splitMemory)
   end if
-  return Engine(model, void, "CPU", 0, void, "", loader, selected)
+  return Engine(model, void, "CPU", 0, void, "", loader, selected, false)
 end function
 
 struct MediaPrompt
@@ -560,14 +570,16 @@ function newGeneration(engine, context, batchTokens, threads)
   if engine.compute is not void then
     backend = engine.backend + "-mixed"
     if engine.model.output.accelerator is not void then
-      backend = engine.backend + "-layerwise"
+      prefix = engine.backend
+      if engine.splitMemory then prefix = prefix + "-split" end if
+      backend = prefix + "-layerwise"
       openGraph = engine.loader.openGraph
       if openGraph is not void then
         accelerated = try(openGraph(engine.model, engine.compute, context, batchTokens))
         if accelerated is not void and typeof(accelerated) != "error" then
           decoder = accelerated
           batch = decoder.batch
-          backend = engine.backend + "-graph"
+          backend = prefix + "-graph"
         end if
       end if
     end if

@@ -72,6 +72,25 @@ function checkDenseGraph(path)
   return verified
 end function
 
+#if defined(MLLM_MINILANG_VULKAN)
+function checkSplitGraph(path, prompt, expected, fullVram)
+  model = llm.Model.open(path, true, 1)
+  if model.handle.compute.systemMemoryCapacity() == 0 then return model.close() end if
+  session = model.newSession(256)
+  backend = session.executionBackend()
+  answer = try(session.generate(prompt, 32))
+  vram = model.gpuBytesEstimate
+  session.close()
+  model.close()
+  if backend != "vulkan-split-graph" then return error(1783, "partial placement did not select the split-memory GPU graph") end if
+  if vram >= fullVram then return error(1783, "system weights were counted as VRAM allocations") end if
+  if typeof(answer) == "error" then return answer end if
+  if answer != expected then return error(1783, "split-memory graph changed the greedy answer") end if
+  print "split backend=" + backend
+  return true
+end function
+#endif
+
 function checkProjectionFormats(compute)
   width = 512
   rows = 5
@@ -118,6 +137,7 @@ function main(args)
     return
   end if
   model = try(llm.Model.open(args[0], true))
+  if typeof(model) == "error" then return model end if
   print "device=" + model.device
   print "gpuBytesEstimate=" + model.gpuBytesEstimate
   if model.device == "CPU" or model.gpuBytesEstimate <= 0 then
@@ -141,13 +161,21 @@ function main(args)
   if backends.availableGpu() == "vulkan" then verified = checkRewind(model) end if
   projection = checkProjectionFormats(model.handle.compute)
   graph = checkGraph(model.handle)
+#if defined(MLLM_MINILANG_VULKAN)
+  fullVram = model.gpuBytesEstimate
+#endif
   try(model.close())
   try(model.close())
+#if defined(MLLM_MINILANG_VULKAN)
+  split = checkSplitGraph(args[0], prompt, answer, fullVram)
+#endif
   cpuModel = try(llm.Model.open(args[0], false, 0))
   if cpuModel.device != "CPU" or cpuModel.gpuBytesEstimate != 0 then return error(1783, "CPU placement setting was ignored") end if
   try(cpuModel.close())
-  for i = 1 to len(args) - 1
-    verified = checkDenseGraph(args[i])
-  end for
+  if len(args) > 1 then
+    for i = 1 to len(args) - 1
+      verified = checkDenseGraph(args[i])
+    end for
+  end if
   print "LLM NATIVE [OK]"
 end function

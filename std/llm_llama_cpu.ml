@@ -20,6 +20,10 @@ struct Layer
   up
   down
   rope
+
+  function projections()
+    return [this.query, this.key, this.value, this.attentionOut, this.gate, this.up, this.down]
+  end function
 end struct
 
 struct LlamaModel
@@ -41,7 +45,7 @@ struct LlamaModel
     if gpuLayers < 0 or start < 0 then start = 0 end if
     for i = start to len(this.layers) - 1
       layer = this.layers[i]
-      for each weights in [layer.query, layer.key, layer.value, layer.attentionOut, layer.gate, layer.up, layer.down]
+      for each weights in layer.projections()
         uploaded = weights.upload(compute, false)
       end for
     end for
