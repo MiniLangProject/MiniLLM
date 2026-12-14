@@ -1,187 +1,185 @@
 # MiniLLM
 
-MiniLLM ist eine eigenständige native LLM-Library und Chat-Anwendung für
-MiniLang. Der MiniLang-Compiler gehört **nicht** zu diesem Repository. Für den
-Build wird ein separates [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)-Checkout
-benötigt; unter Windows kann dessen Pfad mit `MINILANG_HOME` oder
-`-CompilerRoot` angegeben werden. Das Build-Skript stellt die MiniLang-
-Standardbibliothek und die MiniLLM-Module in `build/imports/` zusammen.
-Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
+MiniLLM is a native LLM library and chat application for MiniLang. Building it
+requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
+checkout. On Windows, point to that checkout with `MINILANG_HOME` or
+`-CompilerRoot`. The build script assembles the MiniLang standard library and
+the MiniLLM modules under `build/imports/`, a Git-ignored directory.
 
-| Verzeichnis | Inhalt |
+| Directory | Contents |
 | --- | --- |
-| `std/` | MiniLang-Module für Modelle, Chat/Agent, Rechte, Erweiterungen, Projekte, Settings und Downloads |
-| `apps/` | Windows-GUI und Terminal-Chat in MiniLang |
-| `scripts/` | Build-, Start- und Testskripte für Windows und Linux |
-| `examples/` | Beispielkonfigurationen |
-| `modules/` | Beispiel für ein natives MiniLang-Agentenmodul |
-| `tests/` | LLM-spezifische Integrationstests |
+| `std/` | MiniLang modules for models, chat, agents, permissions, extensions, projects, settings, and downloads |
+| `apps/` | Windows desktop chat and terminal chat in MiniLang |
+| `scripts/` | Build, launch, and test scripts for Windows and Linux |
+| `examples/` | Example configurations |
+| `modules/` | A native MiniLang agent module example |
+| `tests/` | LLM integration tests |
 
-`std.llm` liest GGUF und führt Modelle direkt im MiniLang-Prozess aus.
-Tokenizer, CPU-Inferenz und Sampling sind in MiniLang implementiert. Die
-Vulkan-Kernels werden aus MiniLang als SPIR-V erzeugt. CUDA und OpenCL nutzen
-gemeinsame GPU-Kernels. MiniLang lädt und steuert sie über die Treiber. Windows und
-Linux lesen Bilder und Audio über Systembibliotheken ein. Build und Laufzeit arbeiten
-ohne `llama.cpp`, GGML und `libmtmd`.
-`std.llm_chat` bietet Chat, Agenten und Tool Calls. Tool Handler und optionale
-Freigaben sind MiniLang-Funktionen. Es gibt keinen Python-Prozess und keinen
-Modellserver.
+`std.llm` reads GGUF files and runs models in the MiniLang process. The
+tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
+kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
+kernels that MiniLang loads and executes through the drivers. Windows and
+Linux use system libraries to read images and audio. The build and runtime
+are independent of `llama.cpp`, GGML, and `libmtmd`.
+
+`std.llm_chat` provides chat, agents, and tool calls. Tool handlers and
+optional approval callbacks are MiniLang functions. Inference runs directly in the local application process.
 
 ## Backends
 
-Windows x64 baut CLI und GUI, Linux x64 baut die CLI. Jeder Build enthält
-die CPU-Inferenz. Ein GPU-Build bindet zusätzlich den Treiber des gewählten
-Backends an. Das CPU-Paket lässt sich auf Rechnern ohne GPU-Treiber einsetzen.
+Windows x64 builds the CLI and the GUI. Linux x64 builds the CLI. Every build
+includes CPU inference. Each GPU build also links to the driver for the
+selected backend. The CPU build runs on machines without a GPU driver.
 
-| Backend | Ausgabe Windows | Ausgabe Linux | Voraussetzung für GPU-Inferenz |
+| Backend | Windows output | Linux output | GPU requirements |
 | --- | --- | --- | --- |
-| CPU | `build/windows-x64-cpu` | `build/linux-x64` | Keine |
-| Vulkan | `build/windows-x64` | `build/linux-x64-vulkan` | Vulkan-Loader und GPU-Treiber |
-| CUDA | `build/windows-x64-cuda` | `build/linux-x64-cuda` | NVIDIA-Treiber mit Unterstützung für das eingebettete PTX |
-| OpenCL | `build/windows-x64-opencl` | `build/linux-x64-opencl` | OpenCL-ICD und OpenCL-C-1.2-Compiler des GPU-Treibers |
+| CPU | `build/windows-x64-cpu` | `build/linux-x64` | None |
+| Vulkan | `build/windows-x64` | `build/linux-x64-vulkan` | Vulkan loader and GPU driver |
+| CUDA | `build/windows-x64-cuda` | `build/linux-x64-cuda` | NVIDIA driver that supports the embedded PTX |
+| OpenCL | `build/windows-x64-opencl` | `build/linux-x64-opencl` | OpenCL ICD and a GPU driver with an OpenCL C 1.2 compiler |
 
 ```powershell
 .\scripts\windows\build.ps1 -Backend CPU
 .\scripts\windows\build.ps1 -Backend Vulkan
 .\scripts\windows\build.ps1 -Backend OpenCL
-.\scripts\windows\build.ps1 -Backend CUDA -NvrtcBin 'C:\Pfad\zum\CUDA-12\bin'
+.\scripts\windows\build.ps1 -Backend CUDA -NvrtcBin 'C:\path\to\CUDA-12\bin'
 ```
 
 ```bash
 MLLM_BACKEND=cpu bash scripts/linux/build.sh
 MLLM_BACKEND=vulkan bash scripts/linux/build.sh
 MLLM_BACKEND=opencl bash scripts/linux/build.sh
-MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/pfad/zu/cuda-12/lib64 bash scripts/linux/build.sh
+MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
 ```
 
-CUDA 12 NVRTC wird beim CUDA-Build verwendet. MiniLLM bettet das PTX
-in die Programme ein. Das Ziel lässt sich mit `-CudaArchitecture`
-(Windows) oder `MLLM_CUDA_ARCH` (Linux) setzen. Standard ist `compute_52`.
-Unter Windows sucht der Build NVRTC auch im `bin`-Ordner von `CUDA_PATH`.
-OpenCL kompiliert die GPU-Kernels über den installierten Treiber beim Laden
-eines Modells.
+The CUDA build uses CUDA 12 NVRTC to compile PTX and embeds it in the
+executables. Set the target with `-CudaArchitecture` on Windows or
+`MLLM_CUDA_ARCH` on Linux. The default is `compute_52`. On Windows the build
+also looks for NVRTC in the `bin` directory under `CUDA_PATH`. OpenCL compiles
+its kernels through the installed driver when a model is loaded.
 
-`--backend auto|cpu|vulkan|cuda|opencl` wählt in der CLI die Ausführung.
-`backend` ist derselbe Schlüssel in JSON oder XML und der vierte Parameter
-von `Model.open`. `auto` verwendet `requireGpu` und `gpuLayers` wie bisher.
-Die GUI zeigt in ihren Einstellungen das GPU-Backend des Builds an und
-bietet den Wechsel auf CPU. `MINILLM_GPU_DEVICE` wählt optional den
-nullbasierten Index unter den verfügbaren Geräten des jeweiligen Backends.
-Ohne Index bevorzugen Vulkan und OpenCL eine diskrete GPU. CUDA wählt die
-sichtbare GPU mit dem größten Speicher. Der Startdialog der CLI meldet
-das verwendete Gerät und den tatsächlichen Ausführungspfad.
+Use `--backend auto|cpu|vulkan|cuda|opencl` to choose the execution backend
+in the CLI. Use the `backend` key in JSON or XML, or the fourth argument to
+`Model.open`, to make the same choice in the API. `auto` uses `requireGpu`
+and `gpuLayers`. The GUI settings show the GPU backend for the current build
+and offer a CPU mode. Set `MINILLM_GPU_DEVICE` to a zero-based device index to
+select a particular device within the backend. By default, Vulkan and OpenCL
+prefer a discrete GPU. CUDA picks the visible GPU with the most memory. At
+startup the CLI reports the device and the actual execution path.
 
-Alle GPU-Backends nutzen denselben Decoder-Plan mit residenten
-GGUF-Gewichten, KV-Cache, gebündeltem Prefill und Token-Auswahl auf der GPU.
-Vulkan nutzt je nach Gerät gepackte Ganzzahl-Dot-Produkte. CUDA verwendet
-Warp-Reduktion und speichert die Aufrufsequenz für Greedy-Decode im Treiber.
-OpenCL bindet die Argumente der Decoder-Kernels beim Aufbau des Plans.
-`threads=0` wählt für CPU-Projektionen bis zu acht Worker anhand der
-verfügbaren logischen Prozessoren. `threads=1` verwendet den aufrufenden
-Thread, höhere Werte wählen die Worker-Zahl explizit.
+All GPU backends share the decoder plan and keep GGUF weights, the KV cache,
+batched prefill, and token selection on the GPU when running the full decoder
+graph. Vulkan uses packed integer dot products on supported devices. CUDA uses
+warp reductions and caches the greedy decode launch sequence in the driver.
+OpenCL binds decoder kernel arguments when building the plan. For CPU
+projections, `threads=0` uses the available logical processors to select up
+to eight workers, and `threads=1` runs on the calling thread. Higher values
+set the worker count explicitly.
 
-## Desktop-Chat: MiniLLMGui
+## Desktop chat
 
-Unter Windows x64 startet eine native MiniLang-Oberfläche mit GGUF-Dateidialog,
-GPU/CPU-Wahl, Kontext-/Token-/Temperaturwerten, optionalem Projektor,
-Bild-/Audio-/Dateianhang, Chatverlauf, Speichern/Laden und Stop-Knopf. Die
-Generierung läuft in einem MiniLang-Worker und liefert Text und Tool-Ereignisse
-laufend ins Fenster. `Settings` können als JSON oder XML geladen werden.
-Die Oberfläche nutzt die Fensterbreite für den Chat. Links stehen Projekte und
-gespeicherte Chats; unten rechts öffnet sich „Einstellungen“ mit Modell,
-Tuning, Prompt, Rechte, Module, Tag-/Nachtmodus und Downloads. Der Hellmodus
-hat eine eigene kontrastreiche Farbpalette und wird beim nächsten Start
-wiederhergestellt. Im Reiter „Prompt“ lassen sich
-der System-Prompt und für Qwen3.5 das Reasoning (Auto, Aus, An) einstellen.
-„Prompt anwenden“ speichert beide Werte für die nächste Antwort. Rechts oben
-im Chat bleibt die Tokenrate der letzten Antwort sichtbar; sie wird je Chat
-gespeichert. In den Einstellungen stehen außerdem vorkonfigurierte
-GGUF-Modelle von Hugging Face bereit; Repository und GGUF-Dateiname können
-auch selbst eingetragen werden.
-Der Dateiname muss direkt im Repository liegen (kein Unterordner).
-**Modell prüfen** liest zuerst den GGUF-Index von Hugging Face. Die Vorschau
-zeigt Architektur, Tensorformate, Hinweise zur Kompatibilität, bekannte
-Referenztests und eine VRAM-Schätzung für die gewählte Kontextgröße bei
-Vollauslagerung. Der vollständige Download startet mit einem separaten Klick.
-Ein optionaler Projektor wird aus demselben Repository geprüft und geladen. Der Download
-läuft per WinHTTP direkt in der MiniLang-Anwendung, zeigt den Fortschritt an
-und kann abgebrochen werden. Fertige Dateien werden erst nach Prüfung des
-GGUF-Headers aus der temporären `.part`-Datei übernommen.
-Unter Windows liegen die Dateien in `%APPDATA%\MiniLLM\Models\<Autor>--<Repository>`.
-Bereits installierte Modelle erscheinen in der Downloads-Ansicht und können
-für den Chat ausgewählt werden. Die GUI speichert die Modell- und Tuningwerte
-in `%APPDATA%\MiniLLM\settings.json` und lädt sie beim nächsten Start.
-Der Projekt- und Chatindex liegt in `%APPDATA%\MiniLLM\workspace.json`,
-Chatdateien in `Chats/` und das Projektgedächtnis in `Projects/<ID>/memory.md`.
-Ein Projekt verknüpft ein ausgewähltes Verzeichnis. Im Reiter „Rechte“ werden
-Werkzeuge pro Chat freigegeben. Ohne aktiven Chat ändert der Reiter die
-Vorgaben für neue Chats. Standardmäßig darf der Agent Projektdateien
-auflisten und lesen, andere gespeicherte Projektchats durchsuchen und das
-Projektgedächtnis lesen. Schreiben ist zunächst gesperrt. Freigebbar sind
-`list_project_files`, `read_project_file`, `write_project_file`,
-`search_project_chats`, `read_project_memory` und `write_project_memory`.
-Zusätzliche Verzeichnisse außerhalb des Projekts werden einzeln mit Lese-
-oder Lese-/Schreibrecht aufgenommen; dazu gehören die Werkzeuge
-`list_allowed_files`, `read_allowed_file` und `write_allowed_file`. Das Modell
-erhält ausschließlich die im jeweiligen Chat freigegebenen Werkzeuge.
-Dateipfade werden kanonisiert und auf das ausgewählte Verzeichnis begrenzt;
-Dateien sind auf 64 KB, Verzeichnislisten auf 100 Einträge und das Gedächtnis
-auf 16 KB begrenzt.
+MiniLLMGui is a native Windows x64 application. It offers GGUF model and
+projector selection, GPU and CPU modes, generation settings, image, audio,
+and file attachments, chat history, save and load, and a stop button. A
+MiniLang worker streams generated text and tool events into the window.
+Load settings from JSON or XML.
 
-Im Reiter „Module“ lassen sich zusätzliche native MiniLang-Programme über
-eine `module.json` installieren. Das Manifest nennt eine EXE und ihre
-Werkzeuge. Ein installiertes Werkzeug bleibt bis zur Freigabe für den Chat
-deaktiviert. Das Host-Protokoll übergibt zwei Dateipfade an die EXE: ein
-JSON-Objekt `{"tool":"…","arguments":{…}}` als Anfrage und ein
-JSON-Objekt `{"result":"…"}` oder `{"error":"…"}` als Antwort. Der Host
-begrenzt Laufzeit und Antwortgröße. Das Beispiel
-[Textanalyse](modules/text_stats/) zeigt Manifest und MiniLang-Quelltext.
-Die EXE läuft mit den Windows-Rechten des Benutzers; die Chat-Rechte begrenzen
-die Freigabe an das Modell, sind aber keine Windows-Sandbox für Module.
-Installiere deshalb nur Module aus vertrauenswürdigen Quellen.
-Öffentliche, frei zugängliche Hugging-Face-Repositorys funktionieren direkt;
-geschützte Repositorys benötigen weiterhin eine Freigabe und werden ohne
-Anmeldung nicht heruntergeladen.
-Wenn ein Modellpfad beim Start übergeben wird, lädt die GUI das Modell direkt.
-Enter sendet eine Nachricht; Umschalt+Enter fügt einen Zeilenumbruch ein.
-Weitere Felder im Fenster steuern GPU-Layer, Batchgröße, Threads, Top-K,
-Top-P, Seed, Repeat-Penalty, Timeout, Stop-Sequenzen (`|` als Trenner),
-Kontextüberlauf, Tool-Limit und Zusammenfassungslänge. Sie werden beim
-Laden des Modells angewendet. Bild und Audio benötigen einen passenden
-Projektor; die GUI prüft die Modellfähigkeit vor der Dateiauswahl.
-Mit „+ Bild“, „+ Audio“ und „+ Datei“ werden Anhänge für die nächste Nachricht
-ausgewählt. Eine Vorschau und der Dateiname erscheinen bereits vor dem Senden
-über dem Eingabefeld.
-Gesendete Bilder erscheinen als eingebettete Vorschau im Chatverlauf; Audio
-und andere Dateien als Dateikarte. Ein Bild, das über „+ Datei“ ausgewählt
-wird, erhält ebenfalls eine Vorschau. Die GUI rekonstruiert diese Ansicht
-beim Öffnen gespeicherter Chats aus den Dateipfaden. Die Quelldateien müssen
-dazu weiterhin vorhanden sein. Für normale Dateien erhält das Modell die
-ersten 10 KB lesbaren UTF-8-Texts; bei Binärdateien nur den Dateinamen und
-einen Hinweis, dass der Inhalt nicht lesbar ist. Neue Nachrichten und
-Antwortstücke scrollen den Verlauf automatisch bis ans Ende.
+The chat uses the available width. Projects and saved chats appear on the
+left. Open the settings drawer from the bottom right for models, tuning,
+prompts, permissions, modules, downloads, and the light or dark theme. The
+light theme has a high-contrast palette. The app restores your theme at the
+next launch. In the prompt tab, set the system prompt and choose automatic,
+off, or on reasoning for Qwen3.5. Apply both settings to the next response.
+The header shows the last response's token rate, which is saved for each chat.
+
+The downloads tab includes a list of Hugging Face GGUF models. You can also
+enter a repository and GGUF filename from the root of that repository.
+Use the compatibility check to read the GGUF index first. The preview shows
+the architecture, tensor formats, compatibility notes, known reference tests,
+and estimated VRAM for full offload at the selected context size. A separate
+action starts the full download. An optional projector from the same
+repository can be checked and downloaded with the model. Downloads run
+through WinHTTP in the MiniLang application, report progress, and support
+cancellation. Completed downloads move from the temporary `.part` file into
+place after GGUF header validation.
+
+On Windows, models live under `%APPDATA%\MiniLLM\Models\<author>--<repository>`.
+Installed models appear in the downloads tab and can be selected for chat.
+The GUI restores model and tuning settings from
+`%APPDATA%\MiniLLM\settings.json` at startup. The workspace index lives in
+`%APPDATA%\MiniLLM\workspace.json`, chat files in `Chats/`, and project memory
+in `Projects/<ID>/memory.md`.
+
+A project links a selected directory. Use the permissions tab to enable tools
+for the active chat. When the chat is empty, the tab sets defaults for new
+chats. By default, the agent can list and read project files, search other saved
+chats in the project, and read project memory. Enable write access separately.
+The available project tools are `list_project_files`, `read_project_file`,
+`write_project_file`, `search_project_chats`, `read_project_memory`, and
+`write_project_memory`.
+
+Additional directories outside a project can be granted read or read/write
+access individually. The tools for these directories are `list_allowed_files`,
+`read_allowed_file`, and `write_allowed_file`. The model sees only the tools
+enabled for its chat. MiniLLM canonicalizes paths and confines file operations
+to the selected directories. File operations are limited to 64 KB, directory
+listings to 100 entries, and project memory to 16 KB.
+
+Use the modules tab to install native MiniLang programs from a `module.json`
+manifest. The manifest declares an executable and its tools. Enable each
+installed tool for the chat before the model can call it. The host gives the
+executable two file paths. The request file contains a JSON object such as
+`{"tool":"...","arguments":{...}}`. The response file contains
+`{"result":"..."}` or `{"error":"..."}`. The host limits execution time and
+response size. The [text analysis example](modules/text_stats/) includes the
+manifest and MiniLang source.
+
+Module executables inherit the current Windows user's permissions. Chat
+permissions control which tools the model can call. Install modules from
+sources you trust.
+
+The built-in downloader supports publicly accessible Hugging Face repositories.
+For protected repositories, download through an authorized Hugging Face session
+and open the GGUF file from disk.
+
+Pass a model path at startup to load it immediately. Press Enter to send a
+message and Shift+Enter to insert a line break. The settings drawer also
+controls GPU layers, batch size, threads, top-k, top-p, seed, repeat penalty,
+timeout, stop sequences separated by `|`, context overflow, the tool call limit,
+and summary length. These values take effect when the model is loaded.
+
+For image or audio input, load the matching projector with the model. The GUI
+checks model capabilities before opening the attachment picker. The buttons
+beneath the input add an image, audio, or a file to the next message. The
+filename and preview appear above the input before sending.
+
+Images appear inline in the conversation. Audio and other files appear as file
+cards. Images selected through the file picker also receive a preview. The
+GUI recreates previews from the original file paths when reopening a saved
+chat. Keep the source files at those paths. For regular files, the model
+receives the first 10 KB of readable UTF-8 text. For binary files, it receives
+the filename and a note about the file contents. New messages and response
+chunks scroll the history to the end.
 
 ```powershell
 .\scripts\windows\MiniLLMGui.ps1
 .\scripts\windows\MiniLLMGui.ps1 -DownloadTestModel
-.\scripts\windows\MiniLLMGui.ps1 -ModelPath C:\Modelle\mein-modell.gguf
+.\scripts\windows\MiniLLMGui.ps1 -ModelPath C:\models\my-model.gguf
 ```
 
-Das Fenster wird aus [MiniLLMGui.ml](apps/MiniLLMGui.ml) für das
-Windows-Subsystem gebaut. Ein passendes Modell wird über „Modell laden“ in den
-Prozess geladen. „Demo-Tool“ registriert das MiniLang-Beispiel `add_numbers`
-beim Laden des Modells. Die GUI ist derzeit Windows-spezifisch.
-Der Standardbuild nutzt den installierten Vulkan-Treiber. `-CpuOnly` baut
-die Anwendung für Systeme ohne Vulkan und unterstützt dort Textmodelle. Die
-CPU-GUI speichert ihre Modell- und Tuningwerte in `settings-cpu.json` im
-selben AppData-Ordner.
-Für die optionalen GPU- und Medientests: `scripts/windows/test.ps1 -WithMedia`.
-Der zusätzliche Live-Downloadtest mit einer kleinen öffentlichen GGUF-Datei
-wird über `scripts/windows/test.ps1 -WithHubDownload` aktiviert.
+[MiniLLMGui.ml](apps/MiniLLMGui.ml) is built for the Windows subsystem. Load a
+compatible model from the settings drawer. The demo tool option registers the
+MiniLang `add_numbers` example when the model loads. The Vulkan build is the
+Windows default. Use `-CpuOnly` for CPU text inference and the GUI stores its
+settings in `settings-cpu.json` in the same AppData directory.
 
-## Terminal-Chat: MiniLLCli
+Run `scripts/windows/test.ps1 -WithMedia` for optional GPU and media checks.
+Use `-WithHubDownload` to exercise the live downloader with a small public
+GGUF file.
 
-Unter Windows x64 mit Vulkan-GPU:
+## Terminal chat
+
+### Windows x64 with Vulkan
 
 ```powershell
 .\scripts\windows\MiniLLCli.ps1
@@ -191,38 +189,45 @@ Unter Windows x64 mit Vulkan-GPU:
 .\scripts\windows\MiniLLCli.ps1 -ProjectorPath .\build\mmproj-Qwen_Qwen3.5-2B-bf16.gguf
 ```
 
-Das Startskript lädt das Qwen3.5-2B-Q4_K_M-Testmodell bei Bedarf und baut
-`MiniLLCli.exe`. `-ModelPath` und `-ProjectorPath` erlauben eigene
-GGUF-Dateien. Die CLI streamt Text standardmäßig. Im Chat: `/reset`, `/exit`,
-`/image DATEI | FRAGE`, `/audio DATEI | FRAGE`, `/save DATEI`, `/load DATEI`
-und `/stats`. Mit `/system TEXT` ändert man den System-Prompt für die nächste
-Antwort, mit `/reasoning auto|off|on` den Qwen3.5-Modus. Nach jeder Antwort
-erscheint die zuletzt gemessene Tokenrate. `-DemoTools` aktiviert das
-MiniLang-Beispieltool `add_numbers`;
-der Agent streamt dann auch Tool-Aufrufe und Tool-Ergebnisse.
+The launcher downloads Qwen3.5-2B-Q4_K_M as needed and builds `MiniLLCli.exe`.
+Use `-ModelPath` and `-ProjectorPath` to supply your own GGUF files. The CLI
+streams text by default and reports the token rate after each response.
+`-DemoTools` enables the MiniLang `add_numbers` example. The agent then streams
+tool calls and results as well.
 
-Unter Linux x64 (CPU-Backend):
+| Chat command | Action |
+| --- | --- |
+| `/reset` | Clear the current history |
+| `/exit` | Quit |
+| `/image FILE \| QUESTION` | Send an image and a question |
+| `/audio FILE \| QUESTION` | Send audio and a question |
+| `/save FILE` and `/load FILE` | Save and load chat history |
+| `/stats` | Show the last response's statistics |
+| `/system TEXT` | Set the system prompt for the next answer |
+| `/reasoning auto\|off\|on` | Set the Qwen3.5 reasoning mode |
+
+### Linux x64 with the CPU backend
 
 ```bash
-MINILANG_HOME=/pfad/zu/MiniLangCompilerML bash scripts/linux/build.sh
+MINILANG_HOME=/path/to/MiniLangCompilerML bash scripts/linux/build.sh
 build/linux-x64/MiniLLCli \
   --model build/Qwen_Qwen3.5-2B-Q4_K_M.gguf --cpu
 ```
 
-Bei Linux-GPU-Builds stehen Vulkan, CUDA und OpenCL zur Wahl. Für Medien laden
-diese Builds GdkPixbuf und libsndfile (`libgdk-pixbuf-2.0-0` und `libsndfile1`
-auf Debian/Ubuntu). Mit `--projector` und `/image` oder `/audio` verwendet die
-CLI dieselben GGUF-Projektoren wie unter Windows.
+Linux GPU builds support Vulkan, CUDA, and OpenCL. Media input uses GdkPixbuf
+and libsndfile (`libgdk-pixbuf-2.0-0` and `libsndfile1` on Debian and Ubuntu).
+With `--projector` and `/image` or `/audio`, the CLI uses the same GGUF projectors
+as on Windows.
 
-CLI-Optionen: `--settings`, `--model`, `--projector`, `--chat-profile`,
-`--context-overflow`, `--context`, `--batch`, `--threads`, `--backend`, `--gpu-layers`,
-`--cpu`, `--max-tokens`, `--timeout-ms`, `--stop` (mehrfach möglich),
-`--max-summary-chars`, `--temperature`, `--top-k`, `--top-p`, `--seed`,
-`--repeat-penalty`, `--max-tool-calls`, `--system`, `--reasoning`. CLI-Werte überschreiben
-die Datei. Modellpfade aus einer Datei sind relativ zum aktuellen
-Arbeitsverzeichnis.
+Available options include `--settings`, `--model`, `--projector`,
+`--chat-profile`, `--context-overflow`, `--context`, `--batch`, `--threads`,
+`--backend`, `--gpu-layers`, `--cpu`, `--max-tokens`, `--timeout-ms`, `--stop`
+(repeatable), `--max-summary-chars`, `--temperature`, `--top-k`, `--top-p`,
+`--seed`, `--repeat-penalty`, `--max-tool-calls`, `--system`, and `--reasoning`.
+CLI values override values in the settings file. Relative model paths in a
+settings file resolve against the current working directory.
 
-## MiniLang-API
+## MiniLang API
 
 ```minilang
 import std.llm_chat as chat
@@ -252,123 +257,118 @@ function main(args)
 end function
 ```
 
-`Chat.send(text)` liefert `Response(text, toolCalls, raw, stats)` und führt selbst
-keine Tools aus. Manuelle Tool Calls werden mit `Chat.addToolResult(call,
-result)` und `Chat.continueChat()` abgewickelt. `Agent.run(text)` führt nur
-registrierte MiniLang-Handler aus; `Agent.runMedia(text, paths)` verarbeitet
-zusätzlich Bild- oder Audiodateien. `paths` ist ein Pfad oder ein Array von
-Pfaden. Ein zum Modell passender Projektor muss vor der Session über
-`settings.projectorPath` geladen sein.
+`Chat.send(text)` returns `Response(text, toolCalls, raw, stats)`. To handle
+tool calls yourself, submit results with `Chat.addToolResult(call, result)`
+and resume with `Chat.continueChat()`. `Agent.run(text)` executes registered
+MiniLang handlers, and `Agent.runMedia(text, paths)` accepts an image or audio
+file. Supply a single path or an array of paths. Set `settings.projectorPath`
+to load a compatible projector before creating the session.
 
-Für Streaming: `Chat.beginStream(text)` bzw. `beginMediaStream(text, paths)`,
-dann `nextPiece()` bis `void` aufrufen. `streamResponse()` enthält danach die
-vollständige Antwort einschließlich Tool Calls. `cancelStream()` verwirft
-die unvollständige Chat-Nachricht. `Agent.beginStream(text)` bzw.
-`beginMediaStream(text, paths)` und `nextEvent()` liefern `text`, `tool_call`,
-`tool_result` und `done`. Der Handler wird erst beim nächsten `nextEvent()`
-nach `tool_call` ausgeführt; bis dahin kann `Agent.cancelStream()` abbrechen.
-`Chat.save(path)` schreibt einen abgeschlossenen Verlauf atomar als JSON;
-`Chat.load(settings, path)` stellt ihn wieder her. `Chat.restore(path)` lädt
-einen Verlauf in ein bereits geladenes Modell. Entwickler registrieren
-Tools nach dem Laden erneut. `Chat.reset()` leert Verlauf und Zusammenfassung;
-`Chat.close()` gibt Session und Modell frei.
-Beim Laden müssen Modellpfad und Chat-Profil übereinstimmen; gespeicherte
-Bild- und Audiodateien müssen unter ihren ursprünglichen Pfaden erreichbar sein.
+For streaming chat, call `Chat.beginStream(text)` or
+`beginMediaStream(text, paths)`, then call `nextPiece()` until it returns
+`void`. `streamResponse()` returns the complete response, including tool calls.
+`cancelStream()` discards the incomplete chat message. For streaming agents,
+call `Agent.beginStream(text)` or `beginMediaStream(text, paths)`, followed by
+`nextEvent()`. Events are `text`, `tool_call`, `tool_result`, and `done`. The
+handler runs on the `nextEvent()` call after `tool_call`. You can cancel with
+`Agent.cancelStream()` before that call.
 
-Die Low-Level-API `std.llm` bietet `Model.open`, `attachProjector`,
+`Chat.save(path)` atomically writes a completed chat to JSON.
+`Chat.load(settings, path)` restores it. Use `Chat.restore(path)` to load
+history into an existing chat with a loaded model. Register tools again
+after restoring a chat. `Chat.reset()` clears the history and its summary.
+`Chat.close()` releases the session and model. A saved chat requires a
+matching model path and chat profile. Keep any referenced images or audio at
+their original paths.
+
+The low-level `std.llm` API provides `Model.open`, `attachProjector`,
 `supportsVision`, `supportsAudio`, `newSessionWithOptions`,
 `Session.generateWithOptions`, `beginWithOptions`, `nextPiece`, `cancel`,
-`lastReusedTokens`, `configure(timeoutMs, stopSequences)`, `stats()` und
-`close`. `stats()` liefert Prompt-, Ausgabe- und wiederverwendete Tokens,
-Gesamtzeit, Zeit bis zum ersten Token und Abschlussgrund. Ein Modell kann
-erst nach seinen Sessions geschlossen werden.
+`lastReusedTokens`, `configure(timeoutMs, stopSequences)`, `stats()`, and
+`close`. Statistics include prompt, output, and reused token counts, elapsed
+time, time to first token, and the finish reason. Close sessions before
+closing their model.
 
-## Einstellungen und Tuning
+## Settings and tuning
 
 `Settings.defaults(modelPath)`, `Settings.fromJson(text)`,
-`Settings.fromXml(text)` und `Settings.load(path)` liefern dieselben
-Einstellungen. Beispiele stehen in [chat.json](examples/chat.json) und
-[chat.xml](examples/chat.xml). XML ist ein flaches `<llm>`-Dokument. JSON erlaubt
-UTF-8-Text, Zahlen und Booleans; `\uXXXX`-Escapes werden abgewiesen. Unbekannte
-Schlüssel und Werte außerhalb der Grenzen führen zu einem Fehler.
-In XML werden mehrere `stopSequences` mit `|` getrennt; in JSON ist der Wert
-ein String-Array.
+`Settings.fromXml(text)`, and `Settings.load(path)` use the same settings
+schema. See [chat.json](examples/chat.json) and [chat.xml](examples/chat.xml)
+for examples. XML uses a flat `<llm>` document, with multiple `stopSequences`
+separated by `|`. JSON uses a string array for stop sequences and supports
+literal UTF-8 text, numbers, and booleans. The parser rejects `\uXXXX` escapes,
+unknown keys, and out-of-range values.
 
-| Einstellung | Standard | Wirkung |
-| --- | ---: | --- |
-| ackend | uto | Ausführung auf cpu, ulkan, cuda oder opencl wählen. |
-| equireGpu | 	rue bei GPU-Builds | GPU verlangen, wenn ackend=auto gesetzt ist. |
-| `gpuLayers` | `-1` | Alle unterstützten Layer auslagern; `0` = CPU |
-| `contextTokens` | `4096` | Maximaler Kontext |
-| `batchTokens` | `512` | Obergrenze für gebündelte Tokens bei CPU-Textprompts |
-| `threads` | `0` | Worker für CPU-Matrixprojektionen. `0` wählt automatisch, `1` nutzt den aufrufenden Thread |
-| `maxTokens` | `256` | Maximale Antwortlänge |
-| `timeoutMs` | `0` | Zeitgrenze pro Generierung; `0` = aus |
-| `stopSequences` | `[]` | Bis zu 16 Stop-Sequenzen, die nicht ausgegeben werden |
-| `temperature` | `0` | 0 = greedy |
-| `topK` / `topP` | `40` / `0.95` | Sampling-Grenzen |
-| `seed` | `0` | Sampling-Seed |
-| `repeatPenalty` | `1.0` | Wiederholungsstrafe |
-| `maxToolCalls` | `4` | Tool Calls pro Agentenlauf |
-| `maxToolArgumentChars` | `4096` | Limit je Tool-Argument |
-| `maxToolResultChars` | `8192` | Limit je Tool-Ergebnis |
-| `contextOverflow` | `drop_oldest` | Älteste vollständige Turns entfernen; alternativ `summarize` oder `error` |
-| `maxSummaryChars` | `2000` | Maximale Länge der automatischen Zusammenfassung |
-| `chatProfile` | `auto` | `qwen35`, `qwen25`, `chatml`, `llama3`, `qwen3asr` explizit wählbar |
-| `systemPrompt` | `You are a helpful assistant.` | Anweisung für den nächsten Prompt; höchstens 16.000 Zeichen |
-| `reasoningMode` | `auto` | `off`/`on` bei Qwen3.5; andere Profile akzeptieren nur `auto` |
-| `projectorPath` | `""` | Passenden `mmproj` für Bild/Audio laden |
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `backend` | `auto` | Select `cpu`, `vulkan`, `cuda`, or `opencl` |
+| `requireGpu` | `true` in GPU builds | Require a GPU when `backend=auto` |
+| `gpuLayers` | `-1` | Offload all supported layers, or set `0` for CPU |
+| `contextTokens` | `4096` | Maximum context length |
+| `batchTokens` | `512` | Upper bound on the token batch size for CPU text prompts |
+| `threads` | `0` | CPU projection workers. `0` selects automatically and `1` uses the calling thread |
+| `maxTokens` | `256` | Maximum response length |
+| `timeoutMs` | `0` | Time limit per generation. `0` disables it |
+| `stopSequences` | `[]` | Up to 16 sequences that stop generation and are omitted from the output |
+| `temperature` | `0` | `0` selects greedy decoding |
+| `topK` / `topP` | `40` / `0.95` | Sampling limits |
+| `seed` | `0` | Sampling seed |
+| `repeatPenalty` | `1.0` | Repetition penalty |
+| `maxToolCalls` | `4` | Tool calls per agent run |
+| `maxToolArgumentChars` | `4096` | Limit per tool argument |
+| `maxToolResultChars` | `8192` | Limit per tool result |
+| `contextOverflow` | `drop_oldest` | Drop the oldest complete turns. Other options are `summarize` and `error` |
+| `maxSummaryChars` | `2000` | Maximum length of the automatic summary |
+| `chatProfile` | `auto` | Can also be set to `qwen35`, `qwen25`, `chatml`, `llama3`, or `qwen3asr` |
+| `systemPrompt` | `You are a helpful assistant.` | Instructions for the next prompt, up to 16,000 characters |
+| `reasoningMode` | `auto` | Qwen3.5 also accepts `off` and `on` |
+| `projectorPath` | `""` | Load a compatible `mmproj` for image or audio input |
 
-Qwen3.5-2B kennt laut [Modellkarte](https://huggingface.co/Qwen/Qwen3.5-2B)
-einen Thinking-Schalter. Eigene Stufen wie „niedrig“, „mittel“ und „hoch“
-sind für dieses Modell nicht ausgewiesen und werden deshalb nicht angeboten.
-Die Tokenrate misst die Dekodierung nach dem ersten Token; sie zieht dessen
-Vorlaufzeit von der Gesamtzeit ab. Bei nur einem Ausgabetoken wird die gesamte
-Antwortzeit verwendet.
+The [Qwen3.5-2B model card](https://huggingface.co/Qwen/Qwen3.5-2B) documents
+a thinking switch. MiniLLM exposes that switch as `off` and `on`. The token rate
+measures decoding after the first token by excluding the time to first token.
+For single-token output, it uses the full response time.
 
-Bei reinen Textturns verwendet MiniLLM passende Präfixe im KV-Zustand erneut.
-Bei Qwen3.5 auf der GPU speichert die Engine zusätzlich bis zu vier
-Wiederaufsetzpunkte für den rekurrenten Zustand. Bild- und Audioverläufe werden vollständig erneut
-evaluiert. Die Kontextstrategie entfernt alte Turns erst, wenn der neue
-Prompt nicht mehr passt. Beim CPU-Prefill werden quantisierte Zeilen für
-mehrere Tokens gemeinsam dekodiert. Die Batchgröße ist zusätzlich auf
-`131072 / embedding_length` begrenzt, um den Aktivierungsspeicher zu begrenzen.
-`threads` wirkt auch auf CPU-Projektionen bei teilweiser GPU-Auslagerung.
-Der Windows-Build nutzt den nebenläufigen MiniLang-Garbage-Collector
-(`--gc-concurrent --gc-limit 256m`). Die CLI- und GUI-Builds reservieren
-24 GiB virtuellen Heap für große GGUF-Dateien.
-Tool-Parameter können `string`, `number`, `integer`,
-`boolean`, `object` oder `array` sein. Namen, Typen, Pflichtparameter,
-Duplikate und Größen werden vor dem Handler geprüft. Tool-Ergebnisse dürfen
-keine Strukturmarker enthalten. Die Tool-Call-Parser unterstützen `qwen35`,
-`qwen25`, `llama3` und `chatml`. Ob ein geladenes Modell einen Tool Call
-erzeugt, hängt vom Modell und Prompt ab.
+For text-only turns, MiniLLM reuses matching prefixes in the KV cache. On the
+GPU, Qwen3.5 also keeps up to four checkpoints for its recurrent state.
+Multimodal history is evaluated in full. The context policy applies when the
+new prompt exceeds the available context. CPU prefill reuses decoded quantized
+rows across multiple tokens. Its batch size is also capped at
+`131072 / embedding_length` to limit activation memory. `threads` also
+controls CPU projections during partial GPU offload. Windows builds use the
+concurrent MiniLang garbage collector (`--gc-concurrent --gc-limit 256m`).
+CLI and GUI builds reserve 24 GiB of virtual heap for large GGUF files.
 
-## Modelle und Tests
+Tool parameters support `string`, `number`, `integer`, `boolean`, `object`, and
+`array`. The runtime validates names, types, required parameters, duplicates,
+and size limits before invoking a handler. Results must be free of structural
+markers. The tool-call parsers support `qwen35`, `qwen25`, `llama3`, and
+`chatml`. Tool-call generation depends on the model and prompt.
 
-Der Windows-GPU-Test lädt Qwen3.5-2B-Q4_K_M, SHA-256
-`57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8`,
-aus [bartowskis Repository](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf)
-(Revision `7d26695454df6de5fbcce2e58681e62dae06ce43`).
+## Models and tests
+
+The Windows GPU test downloads Qwen3.5-2B-Q4_K_M from
+[bartowski's repository](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf).
+It pins revision `7d26695454df6de5fbcce2e58681e62dae06ce43` and SHA-256
+`57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8`.
 
 ```powershell
 .\scripts\windows\test.ps1
 .\scripts\windows\test.ps1 -WithMedia
 .\scripts\windows\test.ps1 -WithQwen3
 .\scripts\windows\test.ps1 -Backend OpenCL -WithMedia
-.\scripts\windows\test.ps1 -Backend CUDA -NvrtcBin 'C:\Pfad\zum\CUDA-12\bin'
+.\scripts\windows\test.ps1 -Backend CUDA -NvrtcBin 'C:\path\to\CUDA-12\bin'
 ```
 
-Der Basistest prüft GPU-Platzierung, Agent-Streaming, Tool Calls,
-Speichern/Laden, Zusammenfassung, Stop-Sequenzen, Timeout, Messwerte,
-System-Prompt, Qwen3.5-Reasoning, JSON/XML, KV-Wiederverwendung und
-Kontextkürzung. `-WithMedia` lädt zusätzlich den
-[Qwen3.5-Bildprojektor](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/mmproj-Qwen_Qwen3.5-2B-bf16.gguf)
-und [Qwen3-ASR-0.6B mit Audioprojektor](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF).
-Das Testskript erzeugt das Bild eines roten Quadrats und eine kurze
-Sprachdatei. Heruntergeladene Modelle und erzeugte Testdateien liegen im
-ignorierten `build/`-Verzeichnis.
-`-WithQwen3` testet zusätzlich [Qwen3-0.6B in Q5_0](https://huggingface.co/second-state/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q5_0.gguf).
+The baseline test covers GPU placement, agent streaming, tool calls, saving and
+loading chats, summarization, stop sequences, timeouts, statistics, system
+prompts, Qwen3.5 reasoning, JSON and XML settings, KV-cache reuse, and context
+trimming. `-WithMedia` also downloads the
+[Qwen3.5 image projector](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/mmproj-Qwen_Qwen3.5-2B-bf16.gguf)
+and [Qwen3-ASR-0.6B with its audio projector](https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF).
+The tests create an image of a red square and a short speech sample. The
+downloads and test files go in the Git-ignored `build/` directory.
+`-WithQwen3` also tests [Qwen3-0.6B in Q5_0](https://huggingface.co/second-state/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q5_0.gguf).
 
 ```bash
 bash scripts/linux/test.sh
@@ -376,58 +376,57 @@ MLLM_BACKEND=vulkan bash scripts/linux/test.sh
 MLLM_BACKEND=vulkan MLLM_VULKAN_ALLOW_SOFTWARE=1 bash scripts/linux/test.sh
 ```
 
-Die Linux-GPU-Tests akzeptieren optional sechs Pfade für Bildmodell,
-Bildprojektor, Bild, ASR-Modell, Audioprojektor und Audiodatei. Mit MLLM_TEST_MODEL`nläuft zusätzlich der Decoder-Test für ein Qwen3.5-GGUF. Die Option
-`MLLM_VULKAN_ALLOW_SOFTWARE=1` erlaubt einen Software-Vulkan-Treiber für Tests.
-`build/linux-x64/llm_cpu_batch_smoke build/Qwen3-0.6B-Q5_0.gguf` prüft nach
-dem CPU-Test zusätzlich einen echten GGUF-Lauf mit vier Workern.
+The Linux GPU tests accept six optional paths. Pass the vision model, image
+projector, image, ASR model, audio projector, and audio file in that order. Set
+`MLLM_TEST_MODEL` to a Qwen3.5 GGUF path to run the decoder test.
+`MLLM_VULKAN_ALLOW_SOFTWARE=1` allows a software Vulkan driver for testing.
+Passing a real model to
+`build/linux-x64/llm_cpu_batch_smoke build/Qwen3-0.6B-Q5_0.gguf` also exercises
+GGUF inference with four CPU workers.
 
-Die Engine unterstützt Llama 3 mit GPT-2-BPE, Qwen3, Qwen3.5 und Qwen3-ASR.
-Der GGUF-Loader liest Float32, Float16, BFloat16, Q4_0, Q4_1, Q5_0, Q5_1,
-Q8_0, Q4_K, Q5_K und Q6_K. Der Bildpfad erwartet den Qwen3.5-Projektor,
-die Transkription den Qwen3-ASR-Projektor. Beide Medienpfade sind in den
-GPU-Builds für Windows und Linux verfügbar. Der Bildencoder skaliert auf
-maximal 192 Pixel Kantenlänge. Der Audiodecoder verarbeitet bis zu 30 Sekunden
-pro Datei mit den verfügbaren Systemcodecs.
+The engine supports Llama 3 with GPT-2 BPE, Qwen3, Qwen3.5, and Qwen3-ASR.
+The GGUF loader reads Float32, Float16, BFloat16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+Q4_K, Q5_K, and Q6_K. Image input requires a compatible Qwen3.5 projector,
+and transcription requires a compatible Qwen3-ASR projector. Both paths are
+available in GPU builds for Windows and Linux. The image encoder resizes
+images to a maximum of 192 pixels on the longest edge. The audio decoder
+uses available system codecs and processes up to 30 seconds per file.
 
-Vulkan kopiert die quantisierten Matrizen über Staging-Puffer in lokalen
-Gerätespeicher. Voll ausgelagerte Qwen3.5-, Qwen3-, Qwen3-ASR- und Llama-Decoder
-verwenden einen GPU-Graphen, wenn die Kontextpuffer in den unterstützten
-Gerätespeicher passen. Prompt-Batches, Attention und die Zwischenwerte des
-Decoders bleiben dabei auf der GPU. Die CLI zeigt den gewählten Pfad beim
-Start, die Library stellt ihn über `Session.executionBackend()` bereit.
-KV-Cache, Temporärpuffer und Projektor brauchen zusätzlichen Speicher.
-Ein Session-Handle braucht genau einen aktiven Aufrufer.
+Vulkan uploads quantized matrices through staging buffers into local GPU
+memory. Fully offloaded Qwen3.5, Qwen3, Qwen3-ASR, and Llama decoders use a
+GPU graph when their context buffers fit in device memory. Prompt batches,
+attention, and intermediate decoder values stay on the GPU. The CLI reports
+the execution path at startup. The library exposes it through
+`Session.executionBackend()`. Budget additional memory for the KV cache,
+scratch buffers, and projector. Use one active caller per session handle.
 
-### Weitere Modell-Loader
+### Adding model loaders
 
-Die Registry in `std/llm_loaders.ml` wird von der GGUF-Vorschau und der
-Engine verwendet. Eine neue Modellfamilie erhält einen Eintrag in
-`registered()` mit GGUF-Architektur, optionaler Variantenerkennung und
-einer Funktion zum Laden des Decoders. Der Decoder stellt dieselben
-Schnittstellen für Sessions und Gewichtstransfer bereit wie die vorhandenen
-Modelle. Einträge können zusätzlich den GPU-Graphen und einen Bild- oder
-Audioprojektor zuordnen. Referenztests für konkrete Hugging-Face-Dateien sind
-in `std/llm_hub.ml` an die jeweilige Revision gebunden.
+The GGUF preview and inference engine share the registry in
+`std/llm_loaders.ml`. To add a model family, register its GGUF architecture in
+`registered()`, provide a decoder loader, and optionally detect variants.
+Implement the same session and weight upload interfaces as the existing
+models. A loader can also provide a GPU graph and an image or audio projector.
+Reference tests for specific Hugging Face files are pinned to their revisions
+in `std/llm_hub.ml`.
 
-## Pakete
+## Packages
 
-Nach dem Bau der CLI:
+Build the CLI before packaging. The Windows package also includes the GUI.
 
 ```powershell
 .\scripts\windows\package.ps1
 ```
 
 ```bash
-bash scripts/linux/package.sh                 # CPU-Build
-MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan-Build
+bash scripts/linux/package.sh                 # CPU build
+MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan build
 ```
 
-Die Archive unter `build/packages/` enthalten die jeweiligen Programme und
-die MiniLLM-Lizenz. GGUF-Modelle und Projektoren werden separat bezogen.
+Archives under `build/packages/` contain the programs and the MiniLLM license.
+Model weights and projectors are obtained separately.
 
-Aktuelle Grenzen: Bild und Audio werden nur aus Dateien eingelesen;
-Video, Audioausgabe und Bildgenerierung fehlen. Text-KV-Wiederverwendung
-gilt nicht für multimodale Turns. Automatische Modell-Template-Erkennung
-unterstützt die oben genannten Profile; andere Modelle benötigen ein
-explizit passendes Profil und eine von der Engine unterstützte Architektur.
+Current media features cover image input and audio transcription from files.
+KV-cache prefix reuse applies to text-only turns. For models outside the
+automatically detected templates, select a compatible chat profile and use
+a model architecture supported by the engine.

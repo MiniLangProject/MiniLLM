@@ -1,7 +1,7 @@
 {
   "id": "text_stats",
-  "name": "Textanalyse",
-  "description": "Zählt Wörter und Zeichen in einem Text. Das Modul läuft als eigenständiges natives MiniLang-Programm.",
+  "name": "Text analysis",
+  "description": "Counts words and characters in text. The module runs as a standalone native MiniLang program.",
   "executable": "text_stats.exe",
   "tools": [
     {
