@@ -48,9 +48,9 @@ struct Settings
 
   static function defaults(modelPath = "")
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
+    return Settings(modelPath, "", true, -1, 4096, 512, 0, 0, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
 #else
-    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
+    return Settings(modelPath, "", false, 0, 4096, 512, 0, 0, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
 #endif
   end function
 
@@ -83,7 +83,7 @@ struct Settings
     if typeof(this.contextTokens) != "int" or this.contextTokens < 64 or this.contextTokens > 131072 then return _bad("contextTokens must be 64..131072") end if
     if typeof(this.batchTokens) != "int" or this.batchTokens < 1 or this.batchTokens > this.contextTokens then return _bad("batchTokens must be 1..contextTokens") end if
     if typeof(this.threads) != "int" or this.threads < 0 or this.threads > 256 then return _bad("threads must be 0..256") end if
-    if typeof(this.maxTokens) != "int" or this.maxTokens < 1 or this.maxTokens > 8192 then return _bad("maxTokens must be 1..8192") end if
+    if typeof(this.maxTokens) != "int" or this.maxTokens < 0 or this.maxTokens > 8192 then return _bad("maxTokens must be 0..8192 (0 disables the output limit)") end if
     if typeof(this.timeoutMs) != "int" or this.timeoutMs < 0 or this.timeoutMs > 3600000 then return _bad("timeoutMs must be 0..3600000") end if
     if typeof(this.stopSequences) != "array" or len(this.stopSequences) > 16 then return _bad("stopSequences must contain at most 16 strings") end if
     if len(this.stopSequences) > 0 then

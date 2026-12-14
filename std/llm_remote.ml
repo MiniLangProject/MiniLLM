@@ -211,10 +211,14 @@ struct RemoteSession
       if len(message.mediaPaths) > 0 then return _bad("Dieses Remote-Profil unterstützt Text und Textdateien.") end if
       if message.role == "user" or message.role == "assistant" then entries = entries + [_message(message.role, message.content)] end if
     end for
-    tokenLimit = "max_tokens"
-    if target.host == "api.openai.com" then tokenLimit = "max_completion_tokens" end if
-    keys = ["model", "messages", "stream", tokenLimit]
-    values = [json.string(settings.remoteModel), json.array(entries), json.bool(true), json.number(settings.maxTokens)]
+    keys = ["model", "messages", "stream"]
+    values = [json.string(settings.remoteModel), json.array(entries), json.bool(true)]
+    if settings.maxTokens > 0 then
+      tokenLimit = "max_tokens"
+      if target.host == "api.openai.com" then tokenLimit = "max_completion_tokens" end if
+      keys = keys + [tokenLimit]
+      values = values + [json.number(settings.maxTokens)]
+    end if
     if target.host == "api.openai.com" then
       keys = keys + ["store"]
       values = values + [json.bool(false)]

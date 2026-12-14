@@ -350,6 +350,7 @@ struct Generation
   position
   nextToken
   limit
+  limitReason
   temperature
   topK
   topP
@@ -468,7 +469,8 @@ struct Generation
       nextPosition = prepared.nextPosition
     end if
     if len(ids) == 0 then return error(1793, "prompt is empty") end if
-    if len(ids) > this.context - limit then
+    remaining = this.context - len(ids)
+    if remaining < 1 or limit > remaining then
       return error(1793, "prompt and requested output exceed the session context")
     end if
     reused = 0
@@ -487,6 +489,11 @@ struct Generation
     this.position = reused
     this.nextToken = -1
     this.limit = limit
+    this.limitReason = "max_tokens"
+    if limit == 0 then
+      this.limit = remaining
+      this.limitReason = "context_limit"
+    end if
     this.temperature = temperature
     this.topK = topK
     this.topP = topP
@@ -674,7 +681,7 @@ struct Generation
       end if
       if this.count >= this.limit then
         this._releaseRepeatBytes()
-        this.finish("max_tokens")
+        this.finish(this.limitReason)
       end if
       piece = this._takeText(this.ended >= 0)
       if piece is not void then return piece end if
@@ -725,5 +732,5 @@ function newGeneration(engine, context, batchTokens, threads)
     decoder.pool = pool
   end if
   if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
-  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend, not reference, false, void, bytes(0))
+  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, "max_tokens", 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend, not reference, false, void, bytes(0))
 end function

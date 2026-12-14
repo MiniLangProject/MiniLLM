@@ -21,6 +21,7 @@ function _usage()
   print "usage: MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
   print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
+  print "       --max-tokens 0 disables the fixed output limit (default)"
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
   print "       [--reasoning auto|off|on] (off/on: Qwen3.5)"
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"

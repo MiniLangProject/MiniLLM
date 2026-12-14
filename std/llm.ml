@@ -156,7 +156,7 @@ struct Session
 
   function beginWithOptions(prompt, maxTokens, temperature, topK, topP, seed, repeatPenalty)
     if this.closed then return _error("session is closed") end if
-    if typeof(prompt) != "string" or typeof(maxTokens) != "int" or maxTokens < 1 or maxTokens > 8192 then return _error("invalid prompt or maxTokens") end if
+    if typeof(prompt) != "string" or typeof(maxTokens) != "int" or maxTokens < 0 or maxTokens > 8192 then return _error("invalid prompt or maxTokens") end if
     if (typeof(temperature) != "float" and typeof(temperature) != "int") or temperature < 0 or temperature > 5 then return _error("invalid temperature") end if
     if typeof(topK) != "int" or topK < 0 or topK > 100000 then return _error("invalid topK") end if
     if (typeof(topP) != "float" and typeof(topP) != "int") or topP <= 0 or topP > 1 then return _error("invalid topP") end if

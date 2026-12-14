@@ -220,6 +220,7 @@ if ($queueProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $queueOutput) 
   throw 'MiniLLMGui multi-chat queue smoke test failed.'
 }
 & (Join-Path $repo 'tests/llm_gui_remote.ps1') -Gui $gui -OutputDirectory (Join-Path $repo $outputFolder)
+& (Join-Path $repo 'tests/llm_gui_remote.ps1') -Gui $gui -OutputDirectory (Join-Path $repo $outputFolder) -MaxTokens 32
 if ($WithHubDownload) {
   $hubAppData = Join-Path $repo "$outputFolder/hub-smoke-appdata"
   New-Item -ItemType Directory -Force -Path $hubAppData | Out-Null

@@ -1673,7 +1673,9 @@ function _showSettings()
   SetWindowTextW(gApp.modelEdit, localPath)
   SetWindowTextW(gApp.projectorEdit, settings.projectorPath)
   SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
-  SetWindowTextW(gApp.maxEdit, str(settings.maxTokens))
+  maxText = ""
+  if settings.maxTokens > 0 then maxText = str(settings.maxTokens) end if
+  SetWindowTextW(gApp.maxEdit, maxText)
   SetWindowTextW(gApp.tempEdit, _numericText(settings.temperature))
   _syncProfilePaths()
   SetWindowTextW(gApp.tuning.gpuLayers, str(settings.gpuLayers))
@@ -1785,8 +1787,9 @@ function _buildControls(hwnd)
   keyLabel = _control("STATIC", "API-Schlüssel", 0, 470, 347, 200, 20, 0)
   gProfileUi.apiKey = _control("EDIT", "", WS_TABSTOP | 0x80 | 0x20, 470, 368, 200, 30, 0)
   gProfileUi.remoteFields = [endpointLabel, gProfileUi.endpoint, remoteModelLabel, gProfileUi.remoteModel, keyLabel, gProfileUi.apiKey]
-  _control("STATIC", "Max. Antwort-Tokens", 0, 470, 407, 200, 20, 0)
-  gApp.maxEdit = _control("EDIT", "256", WS_TABSTOP | 0x80, 470, 429, 200, 28, 0)
+  _control("STATIC", "Ausgabelimit (optional)", 0, 470, 407, 200, 20, 0)
+  gApp.maxEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 470, 429, 200, 28, 0)
+  SendMessageTextW(gApp.maxEdit, 0x1501, 1, "Kein festes Limit")
   _control("STATIC", "System-Prompt", 0, 260, 462, 400, 20, 0)
   gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 260, 485, 400, 76, 0)
 
@@ -2935,7 +2938,8 @@ function _settingsFromControls()
   settings.modelPath = strings.trim(_readText(gApp.modelEdit))
   settings.projectorPath = strings.trim(_readText(gApp.projectorEdit))
   settings.contextTokens = toNumber(strings.trim(_readText(gApp.contextEdit)))
-  settings.maxTokens = toNumber(strings.trim(_readText(gApp.maxEdit)))
+  maxText = strings.trim(_readText(gApp.maxEdit))
+  if maxText != "" then settings.maxTokens = toNumber(maxText) end if
   settings.temperature = toNumber(_numericText(strings.trim(_readText(gApp.tempEdit))))
   settings.gpuLayers = toNumber(strings.trim(_readText(gApp.tuning.gpuLayers)))
   settings.batchTokens = toNumber(strings.trim(_readText(gApp.tuning.batch)))
@@ -3615,12 +3619,13 @@ function _setupRemoteSmoke(settings)
   SetWindowTextW(gProfileUi.endpoint, settings.remoteEndpoint)
   SetWindowTextW(gProfileUi.remoteModel, settings.remoteModel)
   SetWindowTextW(gProfileUi.apiKey, "minillm-smoke-key")
+  if settings.maxTokens > 0 then SetWindowTextW(gApp.maxEdit, str(settings.maxTokens)) end if
   saved = try(_saveProfile(true))
   if typeof(saved) == "error" then return saved end if
   reloaded = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
   if typeof(reloaded) == "error" then return reloaded end if
   profile = reloaded.find(reloaded.defaultId)
-  if profile is void or profile.name != "Remote test" or profile.settings.protectedApiKey == "" then return error(1785, "remote profile was not saved") end if
+  if profile is void or profile.name != "Remote test" or profile.settings.protectedApiKey == "" or profile.settings.maxTokens != settings.maxTokens then return error(1785, "remote profile was not saved") end if
   gProfiles = reloaded
   _toggleDrawer()
   return true
@@ -3669,6 +3674,9 @@ end function
 function _doneStatus(stats)
   reason = stats.finishReason
   if reason == "repetition" then reason = "Wiederholung gestoppt" end if
+  if reason == "context_limit" then reason = "Kontextfenster voll" end if
+  if reason == "max_tokens" then reason = "Ausgabelimit erreicht" end if
+  if reason == "length" then reason = "Anbieterlimit erreicht" end if
   if stats.outputTokens <= 0 then return "Fertig · " + str(stats.elapsedMs) + " ms · " + reason end if
   return "Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + reason
 end function
@@ -4334,12 +4342,16 @@ function main(args)
       _command(ID_PROFILE_KIND)
       SetWindowTextW(gProfileUi.endpoint, "http://127.0.0.1:4321/v1")
       SetWindowTextW(gProfileUi.remoteModel, "test-model")
+      SetWindowTextW(gApp.maxEdit, "128")
+      _command(ID_LOAD_MODEL)
+      optionalLimit = gApp.settings.maxTokens == 128
+      SetWindowTextW(gApp.maxEdit, "")
       _command(ID_LOAD_MODEL)
       stored = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
       profileSaved = typeof(stored) != "error" and stored.defaultId != ""
       if profileSaved then
         applied = stored.find(stored.defaultId).settings
-        profileSaved = applied.systemPrompt == "Smoke system prompt" and not applied.stopOnRepetition
+        profileSaved = applied.systemPrompt == "Smoke system prompt" and not applied.stopOnRepetition and optionalLimit and applied.maxTokens == 0
       end if
       _command(ID_HUB_TAB)
       catalogPage = IsWindowVisible(gCatalog.query) and IsWindowVisible(gCatalog.results) and not IsWindowVisible(gHub.repoEdit)

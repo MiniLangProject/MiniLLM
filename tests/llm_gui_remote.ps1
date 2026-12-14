@@ -1,7 +1,8 @@
 # Verify profile persistence, DPAPI, and SSE using a loopback-only server.
 param(
   [Parameter(Mandatory)] [string]$Gui,
-  [Parameter(Mandatory)] [string]$OutputDirectory
+  [Parameter(Mandatory)] [string]$OutputDirectory,
+  [ValidateRange(0,8192)] [int]$MaxTokens = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,8 +14,8 @@ $port = $probe.LocalEndpoint.Port
 $probe.Stop()
 $ready = Join-Path $root 'ready'
 $requestSeen = Join-Path $root 'request-seen'
-$server = Start-Job -ArgumentList $port, $ready, $requestSeen -ScriptBlock {
-  param($port, $ready, $requestSeen)
+$server = Start-Job -ArgumentList $port, $ready, $requestSeen, $MaxTokens -ScriptBlock {
+  param($port, $ready, $requestSeen, $maxTokens)
   $ErrorActionPreference = 'Stop'
   $http = [Net.HttpListener]::new()
   $http.Prefixes.Add("http://127.0.0.1:$port/")
@@ -25,9 +26,11 @@ $server = Start-Job -ArgumentList $port, $ready, $requestSeen -ScriptBlock {
     $req = $context.Request
     $reader = [IO.StreamReader]::new($req.InputStream)
     try { $body = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    $hasLimit = $null -ne $body.PSObject.Properties['max_tokens']
     if ($req.HttpMethod -ne 'POST' -or $req.Url.AbsolutePath -ne '/v1/chat/completions' -or
         $req.Headers['Authorization'] -ne 'Bearer minillm-smoke-key' -or
-        $body.model -ne 'mock/unicode' -or $body.messages[-1].content -notmatch 'sunrise' -or !$body.stream) {
+        $body.model -ne 'mock/unicode' -or $body.messages[-1].content -notmatch 'sunrise' -or !$body.stream -or
+        ($maxTokens -eq 0 -and $hasLimit) -or ($maxTokens -gt 0 -and (!$hasLimit -or $body.max_tokens -ne $maxTokens))) {
       $context.Response.StatusCode = 400
       $context.Response.Close()
       throw 'Unexpected remote request.'
@@ -58,7 +61,9 @@ try {
   $env:APPDATA = $root
   $config = Join-Path $root 'remote.json'
   $output = Join-Path $root 'result.txt'
-  $json = @{ remoteEndpoint = "http://127.0.0.1:$port/v1"; remoteModel = 'mock/unicode' } | ConvertTo-Json
+  $settings = @{ remoteEndpoint = "http://127.0.0.1:$port/v1"; remoteModel = 'mock/unicode' }
+  if ($MaxTokens -gt 0) { $settings.maxTokens = $MaxTokens }
+  $json = $settings | ConvertTo-Json
   [IO.File]::WriteAllText($config, $json, [Text.UTF8Encoding]::new($false))
   $proc = Start-Process -FilePath $Gui -ArgumentList @('--smoke-remote', ('"' + $config + '"'), ('"' + $output + '"')) -PassThru -WindowStyle Hidden
   if (!$proc.WaitForExit(60000)) {

@@ -344,7 +344,7 @@ unknown keys, and out-of-range values.
 | `contextTokens` | `4096` | Maximum context length |
 | `batchTokens` | `512` | Upper bound on the token batch size for CPU text prompts |
 | `threads` | `0` | CPU projection workers. `0` selects automatically and `1` uses the calling thread |
-| `maxTokens` | `256` | Maximum response length |
+| `maxTokens` | `0` | Optional response length limit. Set a positive token count to cap replies. With zero, local generation can use the remaining context and remote generation uses the provider's limit. |
 | `timeoutMs` | `0` | Time limit per generation. `0` disables it |
 | `stopSequences` | `[]` | Up to 16 sequences that stop generation and are omitted from the output |
 | `temperature` | `0` | `0` selects greedy decoding |

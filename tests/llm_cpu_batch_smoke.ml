@@ -9,8 +9,9 @@ import std.llm_qwen35_cpu as qwen
 import std.llm_tensor as tensor
 
 struct LoopVocabulary
+  endToken
   function tokenize(prompt, addSpecial) return [0] end function
-  function isEnding(token) return false end function
+  function isEnding(token) return token == this.endToken end function
   function piece(token) return bytes(1, token) end function
 end struct
 
@@ -52,7 +53,7 @@ function verifyRepetition()
   end for
   if guard.observe(7) != engine.REPEAT_STOP then return error(1, "a repeated sequence survived the ring-buffer wrap") end if
 
-  fixture = engine.Engine(LoopModel(16, LoopVocabulary(), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
   generation = engine.newGeneration(fixture, 128, 1, 1)
   session = llm.Session(generation, void, false)
   session.setRepetitionStop(true)
@@ -70,6 +71,28 @@ function verifyRepetition()
   expected = session.generate("test", 52)
   if resumed != expected or len(resumed) != 52 then return error(1, "a diverging response lost its buffered prefix") end if
   print "Repetition stop [OK]"
+end function
+
+function verifyOutputLimit()
+  defaults = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\"}")
+  saved = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\",\"maxTokens\":256}")
+  if defaults.maxTokens != 0 or saved.maxTokens != 256 then return error(1, "output limit defaults changed an explicit profile limit") end if
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  session = llm.Session(engine.newGeneration(fixture, 128, 1, 1), void, false)
+  output = session.generate("test", 0)
+  if len(output) != 127 or session.stats().finishReason != "context_limit" then return error(1, "uncapped generation did not use the remaining context") end if
+  output = session.generate("test", 5)
+  if len(output) != 5 or session.stats().finishReason != "max_tokens" then return error(1, "the explicit output limit was ignored") end if
+  tooLarge = try(session.generate("test", 128))
+  if typeof(tooLarge) != "error" then return error(1, "the prompt must fit alongside the explicit output budget") end if
+  full = llm.Session(engine.newGeneration(fixture, 1, 1, 1), void, false)
+  noRoom = try(full.generate("test", 0))
+  if typeof(noRoom) != "error" then return error(1, "a full context must leave room for an output token") end if
+  fixture.model = LoopModel(16, LoopVocabulary(90), 12)
+  session = llm.Session(engine.newGeneration(fixture, 128, 1, 1), void, false)
+  output = session.generate("test", 0)
+  if len(output) != 12 or session.stats().finishReason != "eog" then return error(1, "uncapped generation ignored the model's end token") end if
+  print "Optional output limit [OK]"
 end function
 
 function verifyTopK()
@@ -127,6 +150,7 @@ end function
 
 function main(args)
   repetitions = verifyRepetition()
+  outputLimit = verifyOutputLimit()
   ranking = verifyTopK()
   pool = workers.ThreadPool.new(2)
   if pool.workerCount() != 2 then return 1 end if
