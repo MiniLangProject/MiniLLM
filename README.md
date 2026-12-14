@@ -84,13 +84,30 @@ and file attachments, chat history, save and load, and a stop button. A
 MiniLang worker streams generated text and tool events into the window.
 Load settings from JSON or XML.
 
-The chat uses the available width. Projects and saved chats appear on the
-left. Open the settings drawer from the bottom right for models, tuning,
-prompts, permissions, modules, downloads, and the light or dark theme. The
-light theme has a high-contrast palette. The app restores your theme at the
-next launch. In the prompt tab, set the system prompt and choose automatic,
-off, or on reasoning for Qwen3.5. Apply both settings to the next response.
-The header shows the last response's token rate, which is saved for each chat.
+The sidebar groups chats by project and lets you search their titles. You
+can switch chats, keep separate drafts, and submit another message while a
+response is streaming. MiniLLM processes requests in order through a single
+inference queue. Each response goes to the originating chat. Stop cancels the
+selected chat's running or queued request.
+
+Open **Settings** at the bottom right to switch to the full-window settings
+page. Create named model profiles with their own model source, generation
+options, and system prompt. Local profiles support the Qwen3.5 reasoning
+switch. The sidebar model picker applies to new chats, and existing chats
+remember their profile. Settings also includes downloads, permissions,
+modules, and light and dark themes. The chat header shows the last response's
+token rate when the model provides token counts.
+
+For a **Remote** profile, enter an OpenAI-compatible Chat Completions base
+URL and the provider's model ID. Use `https://api.openai.com/v1` for OpenAI
+or `http://localhost:11434/v1` for a local Ollama server. Enter an API key in
+the profile or set the name of the environment variable that contains it.
+Windows DPAPI encrypts keys entered in the editor for the current Windows
+user. Remote profiles stream text and can include excerpts from attached
+text files. Images, audio, and MiniLang tools use local profiles. The chosen
+remote server receives the chat history and any excerpts included with the
+message. Turn off the token statistics option if the server doesn't accept
+streaming usage requests.
 
 The downloads tab includes a list of Hugging Face GGUF models. You can also
 enter a repository and GGUF filename from the root of that repository.
@@ -104,11 +121,17 @@ cancellation. Completed downloads move from the temporary `.part` file into
 place after GGUF header validation.
 
 On Windows, models live under `%APPDATA%\MiniLLM\Models\<author>--<repository>`.
-Installed models appear in the downloads tab and can be selected for chat.
-The GUI restores model and tuning settings from
-`%APPDATA%\MiniLLM\settings.json` at startup. The workspace index lives in
+Installed models appear in the downloads tab and can be selected for a profile.
+The GUI saves profiles and the default selection in
+`%APPDATA%\MiniLLM\model-profiles.json`. It can import the previous
+`settings.json` as a profile on first use. The workspace index lives in
 `%APPDATA%\MiniLLM\workspace.json`, chat files in `Chats/`, and project memory
 in `Projects/<ID>/memory.md`.
+
+Right-click a chat or press Shift+F10 to open, rename, export, move, or delete
+it. Deletion requires confirmation. Select **No project** in the move menu to
+remove the project assignment. Moving a chat preserves its history and
+permissions.
 
 A project links a selected directory. Use the permissions tab to enable tools
 for the active chat. When the chat is empty, the tab sets defaults for new
@@ -160,6 +183,8 @@ chat. Keep the source files at those paths. For regular files, the model
 receives the first 10 KB of readable UTF-8 text. For binary files, it receives
 the filename and a note about the file contents. New messages and response
 chunks scroll the history to the end.
+Completed responses and saved chats display formatted Markdown tables, headings,
+emphasis, lists, and code.
 
 ```powershell
 .\scripts\windows\MiniLLMGui.ps1
@@ -167,11 +192,10 @@ chunks scroll the history to the end.
 .\scripts\windows\MiniLLMGui.ps1 -ModelPath C:\models\my-model.gguf
 ```
 
-[MiniLLMGui.ml](apps/MiniLLMGui.ml) is built for the Windows subsystem. Load a
-compatible model from the settings drawer. The demo tool option registers the
-MiniLang `add_numbers` example when the model loads. The Vulkan build is the
-Windows default. Use `-CpuOnly` for CPU text inference and the GUI stores its
-settings in `settings-cpu.json` in the same AppData directory.
+[MiniLLMGui.ml](apps/MiniLLMGui.ml) is built for the Windows subsystem. Create
+a profile to select a compatible model. The demo tool option enables the
+MiniLang `add_numbers` example for that chat. The Vulkan build is the Windows
+default. Use `-CpuOnly` for CPU text inference.
 
 Run `scripts/windows/test.ps1 -WithMedia` for optional GPU and media checks.
 Use `-WithHubDownload` to exercise the live downloader with a small public

@@ -3,6 +3,9 @@
 package std.llm_chat
 
 import std.llm as llm
+#if TARGET_OS == "windows"
+import std.llm_remote as remote
+#endif
 import std.llm_settings as cfg
 import std.llm_json as json
 import std.string as str
@@ -14,6 +17,22 @@ import std.math as math
 const CHAT_ERROR = 1785
 const QWEN_NONTHINK_PREFIX = "<think>\n\n</think>\n\n"
 const QWEN_THINK_PREFIX = "<think>\n"
+const TOOL_CALL_OPEN = "<tool_call>"
+
+function _streamTextEnd(text, flush)
+  marker = str.indexOf(text, TOOL_CALL_OPEN, 0)
+  if marker >= 0 then return marker end if
+  size = len(text)
+  if not flush then
+    // Hold only a potential tool marker. Its ASCII boundary also keeps each
+    // emitted piece on a UTF-8 character boundary.
+    candidate = str.lastIndexOf(text, "<")
+    if candidate >= 0 and size - candidate < len(TOOL_CALL_OPEN) and str.startsWith(TOOL_CALL_OPEN, str.substr(text, candidate, size - candidate)) then
+      return candidate
+    end if
+  end if
+  return size
+end function
 
 function tokensPerSecond(stats)
   if stats is void or stats.outputTokens <= 0 or stats.elapsedMs <= 0 then return 0.0 end if
@@ -253,6 +272,7 @@ function _toolSystem(tools, systemPrompt, profile)
 end function
 
 function _visible(raw, profile, reasoningMode = "auto")
+  if profile == "remote" then return str.trim(raw) end if
   if profile == "qwen3asr" then
     speech = str.indexOf(raw, "<asr_text>", 0)
     if speech >= 0 then raw = str.substr(raw, speech + 10, len(raw) - speech - 10) end if
@@ -332,6 +352,67 @@ function parseToolCalls(raw)
   return calls.toArray()
 end function
 
+struct SavedHistory
+  modelPath
+  profile
+  summary
+  messages
+end struct
+
+function readHistory(path)
+  if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
+  source = try(fs.readAllText(path))
+  if typeof(source) == "error" then return source end if
+  if len(source) > 10000000 then return _bad("chat file exceeds 10 MB") end if
+  root = try(json.parse(source))
+  if typeof(root) == "error" or root.kind != "object" then return _bad("invalid chat file") end if
+  version = json.get(root, "version")
+  modelPath = json.get(root, "modelPath")
+  profile = json.get(root, "profile")
+  summary = json.get(root, "summary")
+  entries = json.get(root, "messages")
+  if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or profile is void or profile.kind != "string" or summary is void or summary.kind != "string" or len(summary.stringValue) > 16000 or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
+  restored = []
+  if len(entries.arrayItems) > 0 then
+    for i = 0 to len(entries.arrayItems) - 1
+      item = entries.arrayItems[i]
+      if item.kind != "object" then return _bad("invalid saved message") end if
+      role = json.get(item, "role")
+      content = json.get(item, "content")
+      media = json.get(item, "mediaPaths")
+      if role is void or content is void or media is void or role.kind != "string" or content.kind != "string" or media.kind != "array" then return _bad("invalid saved message") end if
+      if role.stringValue != "user" and role.stringValue != "assistant" and role.stringValue != "tool" then return _bad("invalid saved role") end if
+      if profile.stringValue != "remote" and not _safeContent(content.stringValue) then return _bad("unsafe saved message") end if
+      mediaPaths = []
+      if len(media.arrayItems) > 0 then
+        for j = 0 to len(media.arrayItems) - 1
+          if media.arrayItems[j].kind != "string" then return _bad("invalid saved media path") end if
+          mediaPaths = mediaPaths + [media.arrayItems[j].stringValue]
+        end for
+      end if
+      display = json.get(item, "displayContent")
+      visible = content.stringValue
+      if display is not void then
+        if display.kind != "string" then return _bad("invalid saved display content") end if
+        visible = display.stringValue
+      end if
+      fileItems = json.get(item, "filePaths")
+      filePaths = []
+      if fileItems is not void then
+        if fileItems.kind != "array" or len(fileItems.arrayItems) > 8 then return _bad("invalid saved file paths") end if
+        if len(fileItems.arrayItems) > 0 then
+          for j = 0 to len(fileItems.arrayItems) - 1
+            if fileItems.arrayItems[j].kind != "string" then return _bad("invalid saved file path") end if
+            filePaths = filePaths + [fileItems.arrayItems[j].stringValue]
+          end for
+        end if
+      end if
+      restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)]
+    end for
+  end if
+  return SavedHistory(modelPath.stringValue, profile.stringValue, summary.stringValue, restored)
+end function
+
 struct Chat
   model
   session
@@ -350,6 +431,17 @@ struct Chat
     if settings is not cfg.Settings then return _bad("expected LLM Settings") end if
     checked = try(settings.validate())
     if typeof(checked) == "error" then return checked end if
+    if settings.remoteEndpoint != "" then
+#if TARGET_OS == "windows"
+      target = try(remote.endpoint(settings.remoteEndpoint))
+      if typeof(target) == "error" then return target end if
+      session = remote.RemoteSession.create()
+      configured = session.configure(settings.timeoutMs, settings.stopSequences)
+      return Chat(remote.RemoteModel("Remote"), session, settings, "remote", list.List.new(), list.List.new(), [], 0, false, void, "", false)
+#else
+      return _bad("remote inference is available on Windows")
+#endif
+    end if
     model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
@@ -381,7 +473,7 @@ struct Chat
 
   function addTool(tool)
     if this.closed then return _bad("chat is closed") end if
-    if this.profile == "qwen3asr" then return _bad("the ASR profile does not support tools") end if
+    if this.profile == "qwen3asr" or this.profile == "remote" then return _bad("this profile does not support local tools") end if
     if tool is not Tool then return _bad("expected Tool") end if
     if this.tools.len() > 0 then
       for i = 0 to this.tools.len() - 1
@@ -423,7 +515,7 @@ struct Chat
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls before the next user message") end if
     this.messages.add(Message("user", text, paths, text, []))
     answer = try(this.continueChat())
-    if typeof(answer) == "error" then this.messages.pop() end if
+    if typeof(answer) == "error" and this.profile != "remote" then this.messages.pop() end if
     return answer
   end function
 
@@ -431,6 +523,15 @@ struct Chat
     if this.closed then return _bad("chat is closed") end if
     if this.streaming then return _bad("finish or cancel the current stream") end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls before continuing") end if
+    if this.profile == "remote" then
+      started = try(this.beginContinueStream())
+      if typeof(started) == "error" then this.messages.pop() return started end if
+      while true
+        piece = try(this.nextPiece())
+        if typeof(piece) == "error" then return piece end if
+        if piece is void then return this.streamResponse() end if
+      end while
+    end if
     raw = ""
     while true
       loaded = try(this.prepareMedia())
@@ -517,6 +618,12 @@ struct Chat
     if this.closed or this.streaming then return _bad("chat is closed or already streaming") end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls first") end if
     this.streamAnswer = void
+    if this.profile == "remote" then
+      started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary))
+      if typeof(started) == "error" then return started end if
+      this.streaming = true
+      return true
+    end if
     while true
       loaded = try(this.prepareMedia())
       if typeof(loaded) == "error" then return loaded end if
@@ -547,8 +654,11 @@ struct Chat
       return _bad("generation cancelled")
     end if
     raw = this.session.resultText()
-    calls = try(parseToolCalls(raw))
-    if typeof(calls) == "error" then this.messages.pop() return calls end if
+    calls = []
+    if this.profile != "remote" then
+      calls = try(parseToolCalls(raw))
+      if typeof(calls) == "error" then this.messages.pop() return calls end if
+    end if
     this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
     this.pendingCalls = calls
     this.pendingIndex = 0
@@ -712,64 +822,14 @@ struct Chat
   // GGUF allocation when the desktop UI switches between conversations.
   function restore(path)
     if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("restore requires an idle conversation") end if
-    if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
-    source = try(fs.readAllText(path))
-    if typeof(source) == "error" then return source end if
-    if len(source) > 10000000 then return _bad("chat file exceeds 10 MB") end if
-    root = try(json.parse(source))
-    if typeof(root) == "error" or root.kind != "object" then return _bad("invalid chat file") end if
-    version = json.get(root, "version")
-    modelPath = json.get(root, "modelPath")
-    profile = json.get(root, "profile")
-    summary = json.get(root, "summary")
-    entries = json.get(root, "messages")
-    if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or modelPath.stringValue != this.settings.modelPath or profile is void or profile.kind != "string" or profile.stringValue != this.profile or summary is void or summary.kind != "string" or len(summary.stringValue) > this.settings.maxSummaryChars or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
-    restored = []
-    if len(entries.arrayItems) > 0 then
-      for i = 0 to len(entries.arrayItems) - 1
-        item = entries.arrayItems[i]
-        if item.kind != "object" then return _bad("invalid saved message") end if
-        role = json.get(item, "role")
-        content = json.get(item, "content")
-        media = json.get(item, "mediaPaths")
-        if role is void or content is void or media is void or role.kind != "string" or content.kind != "string" or media.kind != "array" then return _bad("invalid saved message") end if
-        if role.stringValue != "user" and role.stringValue != "assistant" and role.stringValue != "tool" then return _bad("invalid saved role") end if
-        if not _safeContent(content.stringValue) then return _bad("unsafe saved message") end if
-        mediaPaths = []
-        if len(media.arrayItems) > 0 then
-          for j = 0 to len(media.arrayItems) - 1
-            if media.arrayItems[j].kind != "string" then return _bad("invalid saved media path") end if
-            mediaPaths = mediaPaths + [media.arrayItems[j].stringValue]
-          end for
-        end if
-        display = json.get(item, "displayContent")
-        visible = content.stringValue
-        if display is not void then
-          if display.kind != "string" then return _bad("invalid saved display content") end if
-          visible = display.stringValue
-        end if
-        fileItems = json.get(item, "filePaths")
-        filePaths = []
-        if fileItems is not void then
-          if fileItems.kind != "array" or len(fileItems.arrayItems) > 8 then return _bad("invalid saved file paths") end if
-          if len(fileItems.arrayItems) > 0 then
-            for j = 0 to len(fileItems.arrayItems) - 1
-              if fileItems.arrayItems[j].kind != "string" then return _bad("invalid saved file path") end if
-              filePaths = filePaths + [fileItems.arrayItems[j].stringValue]
-            end for
-          end if
-        end if
-        restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)]
-      end for
-    end if
-    cleared = try(this.reset())
-    if typeof(cleared) == "error" then return cleared end if
-    this.summary = summary.stringValue
-    if len(restored) > 0 then
-      for i = 0 to len(restored) - 1
-        this.messages.add(restored[i])
-      end for
-    end if
+    history = try(readHistory(path))
+    if typeof(history) == "error" then return history end if
+    if history.modelPath != this.settings.modelPath or history.profile != this.profile or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    cleared = this.reset()
+    this.summary = history.summary
+    for each message in history.messages
+      this.messages.add(message)
+    end for
     return true
   end function
 
@@ -960,9 +1020,8 @@ struct Agent
             if thoughtEnd < 0 then continue end if
             if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
           end if
-          marker = str.indexOf(this.streamRaw, "<tool_call>", 0)
-          safeEnd = len(this.streamRaw) - 10
-          if marker >= 0 then safeEnd = marker end if
+          safeEnd = len(this.streamRaw)
+          if this.chat.profile != "remote" then safeEnd = _streamTextEnd(this.streamRaw, false) end if
           if safeEnd > this.streamEmitted then
             visible = str.substr(this.streamRaw, this.streamEmitted, safeEnd - this.streamEmitted)
             this.streamEmitted = safeEnd
@@ -978,9 +1037,8 @@ struct Agent
           if thoughtEnd < 0 then this.streamEmitted = len(this.streamRaw)
           else if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
         end if
-        marker = str.indexOf(this.streamRaw, "<tool_call>", 0)
         safeEnd = len(this.streamRaw)
-        if marker >= 0 then safeEnd = marker end if
+        if this.chat.profile != "remote" then safeEnd = _streamTextEnd(this.streamRaw, true) end if
         if safeEnd > this.streamEmitted then
           visible = str.substr(this.streamRaw, this.streamEmitted, safeEnd - this.streamEmitted)
           this.streamEmitted = safeEnd

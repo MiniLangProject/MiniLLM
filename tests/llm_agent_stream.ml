@@ -1,13 +1,51 @@
 // Native Qwen streaming agent, persistence and summary integration.
 import std.llm_chat as chat
+import std.llm_engine as engine
 import std.llm_settings as cfg
 import std.string as strings
+
+struct StreamFixture
+  profile
+  parts
+  index
+
+  function nextPiece()
+    if this.index >= len(this.parts) then return end if
+    piece = this.parts[this.index]
+    this.index = this.index + 1
+    return piece
+  end function
+
+  function streamResponse()
+    return chat.Response("", [], "", void)
+  end function
+end struct
+
+function checkStreamText(parts, expected)
+  fixture = StreamFixture("chatml", parts, 0)
+  agent = chat.Agent(fixture, "generating", 0, 0, "", 0, void, 0, void, void)
+  text = ""
+  while true
+    event = agent.nextEvent()
+    if event.kind == "done" then break end if
+    if event.kind != "text" then return error(1785, "unexpected stream fixture event") end if
+    data = bytes(event.text)
+    complete = try(engine._completePrefix(data))
+    if typeof(complete) == "error" or complete != len(data) then
+      return error(1785, "agent event cuts through a UTF-8 character")
+    end if
+    text = text + event.text
+  end while
+  if text != expected then return error(1785, "agent stream changed visible text or leaked a tool marker") end if
+end function
 
 function addNumbers(call)
   return str(toNumber(call.get("a")) + toNumber(call.get("b")))
 end function
 
 function main(args)
+  checked = checkStreamText(["groß123456789", " und Fähigkeiten 東京 🌍 <to", "ast>\n<to", "ol_", "call>", "hidden"], "groß123456789 und Fähigkeiten 東京 🌍 <toast>\n")
+  checked = checkStreamText(["Grüße <tool_"], "Grüße <tool_")
   if len(args) < 2 then return error(1785, "pass model and save path") end if
   settings = cfg.Settings.defaults(args[0])
   settings.contextTokens = 1536

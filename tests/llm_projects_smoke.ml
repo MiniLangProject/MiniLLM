@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.llm_projects as projects
 import std.fs as fs
+import std.io.file as files
+import std.path as paths
 import std.string as strings
 
 function main(args)
@@ -45,6 +47,46 @@ function main(args)
   if loaded.chats[0].lastTokensPerSecond != 37.5 then return 1 end if
   if loaded.chats[0].policy.allows("write_project_file") or not loaded.defaultPolicy.allows("write_project_file") then return 1 end if
   if loaded.theme != "dark" or loaded.activeProjectId != project.id or loaded.activeChatId != chat.id then return 1 end if
+
+  folderB = paths.join(folder, "Zielprojekt")
+  made = files.createDirectory(folderB)
+  other = workspace.addProject(folderB)
+  workspace.activeProjectId = project.id
+  workspace.activeChatId = chat.id
+  renamed = workspace.renameChat(chat.id, "  Grüße aus dem Projekt  ")
+  moved = workspace.moveChat(chat.id, other.id)
+  if workspace.activeProjectId != other.id or workspace.activeChatId != chat.id then return 1 end if
+  if strings.contains(workspace.searchChats(project.id, "Alpha", ""), "Projekt Alpha") then return 1 end if
+  found = workspace.searchChats(other.id, "Alpha", "")
+  if not strings.contains(found, "Grüße aus dem Projekt") or not strings.contains(found, "Projekt Alpha") then return 1 end if
+  loaded = projects.Workspace.load()
+  entry = loaded.findChat(chat.id)
+  if entry.projectId != other.id or entry.lastTokensPerSecond != 37.5 or entry.policy.allows("write_project_file") then return 1 end if
+
+  staged = location + ".deleting"
+  parked = files.atomicMove(location, staged, false)
+  loaded = projects.Workspace.load()
+  if not fs.isFile(location) or fs.exists(staged) or loaded.findChat(chat.id) is void then return 1 end if
+
+  blocker = paths.join(workspace.root, "workspace.json.tmp")
+  made = files.createDirectory(blocker)
+  rejectedRename = try(workspace.renameChat(chat.id, "Should not persist"))
+  rejectedMove = try(workspace.moveChat(chat.id, project.id))
+  rejectedDelete = try(workspace.deleteChat(chat.id))
+  cleared = files.removeDirectory(blocker)
+  if typeof(rejectedRename) != "error" or typeof(rejectedMove) != "error" or typeof(rejectedDelete) != "error" then return 1 end if
+  entry = workspace.findChat(chat.id)
+  if entry.title != "Grüße aus dem Projekt" or entry.projectId != other.id or workspace.activeChatId != chat.id or not fs.isFile(location) or fs.exists(staged) then return 1 end if
+
+  removedAssignment = workspace.moveChat(chat.id, "")
+  if workspace.activeProjectId != "" or workspace.findChat(chat.id).projectId != "" then return 1 end if
+  kept = workspace.newChat("Bleibt erhalten")
+  deleted = workspace.deleteChat(chat.id)
+  if fs.exists(location) or fs.exists(staged) or workspace.findChat(chat.id) is not void or workspace.activeChatId != kept.id then return 1 end if
+  reloaded = projects.Workspace.load()
+  if reloaded.findChat(chat.id) is not void or reloaded.activeChatId != kept.id then return 1 end if
+  deleted = workspace.deleteChat(kept.id)
+  if workspace.activeChatId != "" or len(workspace.chats) != 0 then return 1 end if
   print("projects ok")
   return 0
 end function

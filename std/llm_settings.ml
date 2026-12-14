@@ -38,12 +38,18 @@ struct Settings
   systemPrompt
   reasoningMode
   backend
+  remoteEndpoint
+  remoteModel
+  keyEnvironment
+  protectedApiKey
+  remoteSampling
+  remoteUsage
 
   static function defaults(modelPath = "")
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto")
+    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true)
 #else
-    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto")
+    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true)
 #endif
   end function
 
@@ -54,12 +60,19 @@ struct Settings
         stops = stops + [json.string(this.stopSequences[i])]
       end for
     end if
-    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode", "backend"]
-    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode), json.string(this.backend)]
+    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode", "backend", "remoteEndpoint", "remoteModel", "keyEnvironment", "protectedApiKey", "remoteSampling", "remoteUsage"]
+    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode), json.string(this.backend), json.string(this.remoteEndpoint), json.string(this.remoteModel), json.string(this.keyEnvironment), json.string(this.protectedApiKey), json.bool(this.remoteSampling), json.bool(this.remoteUsage)]
     return json.stringify(json.object(keys, values))
   end function
 
   function validate()
+    if typeof(this.remoteEndpoint) != "string" or typeof(this.remoteModel) != "string" or typeof(this.keyEnvironment) != "string" or typeof(this.protectedApiKey) != "string" then return _bad("remote settings must be text") end if
+    if typeof(this.remoteSampling) != "bool" or typeof(this.remoteUsage) != "bool" then return _bad("remote options must be boolean") end if
+    if this.remoteEndpoint != "" then
+      if this.remoteModel == "" then return _bad("remoteModel is required for a remote endpoint") end if
+      if len(this.remoteEndpoint) > 2048 or len(this.remoteModel) > 256 or len(this.keyEnvironment) > 128 or len(this.protectedApiKey) > 16384 then return _bad("remote settings exceed the size limit") end if
+      this.modelPath = "remote:" + this.remoteEndpoint + "|" + this.remoteModel
+    end if
     if typeof(this.modelPath) != "string" or len(this.modelPath) == 0 then return _bad("modelPath must be a non-empty string") end if
     if typeof(this.projectorPath) != "string" then return _bad("projectorPath must be string") end if
     if typeof(this.requireGpu) != "bool" then return _bad("requireGpu must be boolean") end if
@@ -198,6 +211,12 @@ function _xmlDecode(value)
 end function
 
 function _apply(settings, key, value)
+  if key == "remoteSampling" then settings.remoteSampling = _boolValue(value) return true end if
+  if key == "remoteUsage" then settings.remoteUsage = _boolValue(value) return true end if
+  if key == "remoteEndpoint" then settings.remoteEndpoint = value return true end if
+  if key == "remoteModel" then settings.remoteModel = value return true end if
+  if key == "protectedApiKey" then settings.protectedApiKey = value return true end if
+  if key == "keyEnvironment" then settings.keyEnvironment = value return true end if
   if key == "modelPath" then settings.modelPath = value return true end if
   if key == "projectorPath" then settings.projectorPath = value return true end if
   if key == "requireGpu" then settings.requireGpu = _boolValue(value) return true end if

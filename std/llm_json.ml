@@ -7,6 +7,7 @@ package std.llm_json
 
 import std.ds.list as list
 import std.string as str
+import std.bytes as raw
 import std.string_builder as sb
 
 /// Represents the json value data used by the LLM JSON module.
@@ -171,6 +172,53 @@ function expect(p, ch, msg)
   return true
 end function
 
+function _hexEscape(p)
+  if p.pos + 4 > len(p.text) then return -1 end if
+  scalar = 0
+  for i = 0 to 3
+    digit = str.indexOf("0123456789abcdef", str.toLowerAscii(advance(p)), 0)
+    if digit < 0 then return -1 end if
+    scalar = scalar * 16 + digit
+  end for
+  return scalar
+end function
+
+function _escapedScalar(p)
+  scalar = _hexEscape(p)
+  if scalar < 0 then return -1 end if
+  if scalar >= 0xD800 and scalar <= 0xDBFF then
+    if advance(p) != "\\" or advance(p) != "u" then return -1 end if
+    low = _hexEscape(p)
+    if low < 0xDC00 or low > 0xDFFF then return -1 end if
+    return 0x10000 + (scalar - 0xD800) * 1024 + low - 0xDC00
+  end if
+  if scalar >= 0xDC00 and scalar <= 0xDFFF then return -1 end if
+  return scalar
+end function
+
+function _scalarText(scalar)
+  value = bytes(4)
+  size = 1
+  if scalar <= 0x7F then value[0] = scalar
+  else if scalar <= 0x7FF then
+    value[0] = 0xC0 | (scalar >> 6)
+    value[1] = 0x80 | (scalar & 63)
+    size = 2
+  else if scalar <= 0xFFFF then
+    value[0] = 0xE0 | (scalar >> 12)
+    value[1] = 0x80 | ((scalar >> 6) & 63)
+    value[2] = 0x80 | (scalar & 63)
+    size = 3
+  else
+    value[0] = 0xF0 | (scalar >> 18)
+    value[1] = 0x80 | ((scalar >> 12) & 63)
+    value[2] = 0x80 | ((scalar >> 6) & 63)
+    value[3] = 0x80 | (scalar & 63)
+    size = 4
+  end if
+  return raw.decodeUtf8(slice(value, 0, size))
+end function
+
 /// Parses string value for the LLM JSON workflow.
 /// @param p p value consumed by this operation.
 function parseStringValue(p)
@@ -197,8 +245,9 @@ function parseStringValue(p)
       else if esc == "r" then result.appendString("\r")
       else if esc == "t" then result.appendString("\t")
       else if esc == "u" then
-        setError(p, "use UTF-8 text instead of JSON Unicode escapes")
-        return
+        scalar = _escapedScalar(p)
+        if scalar < 0 then setError(p, "invalid Unicode escape") return end if
+        result.appendString(_scalarText(scalar))
       else
         setError(p, "invalid escape sequence")
         return

@@ -10,6 +10,7 @@ import std.io.file as files
 import std.path as paths
 import std.string as strings
 import std.llm_access as access
+import std.ds.list as lists
 
 extern function _projectOpen(path as wstr, access as u32, sharing as u32, security as ptr, creation as u32, flags as u32, template as ptr) from "kernel32.dll" symbol "CreateFileW" returns ptr
 extern function _projectFinalPath(handle as ptr, output as bytes, capacity as u32, flags as u32) from "kernel32.dll" symbol "GetFinalPathNameByHandleW" returns u32
@@ -30,6 +31,7 @@ struct ChatRecord
   projectId
   lastTokensPerSecond
   policy
+  modelId
 end struct
 
 struct Workspace
@@ -83,7 +85,14 @@ struct Workspace
         if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then
           policy = try(access.Policy.fromJsonValue(json.get(item, "policy")))
           if typeof(policy) == "error" then return policy end if
-          workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate, policy)]
+          chatFile = workspace.chatPath(id)
+          staged = chatFile + ".deleting"
+          // The index still owns this file if the app closed during deletion.
+          if fs.isFile(staged) and not fs.exists(chatFile) then
+            restored = try(files.atomicMove(staged, chatFile, false))
+            if typeof(restored) == "error" then return restored end if
+          end if
+          workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate, policy, json.asString(json.get(item, "modelId"), ""))]
         end if
       end for
     end if
@@ -106,7 +115,7 @@ struct Workspace
     if len(this.chats) > 0 then
       for i = 0 to len(this.chats) - 1
         item = this.chats[i]
-        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "policy"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), item.policy.toJsonValue()])]
+        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), item.policy.toJsonValue(), json.string(item.modelId)])]
       end for
     end if
     document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue()])
@@ -168,23 +177,87 @@ struct Workspace
     return project
   end function
 
-  function newChat(title)
+  function newChat(title, modelId = "")
     id = try(uuid.v4())
     if typeof(id) == "error" then return id end if
-    chat = ChatRecord(id, title, this.activeProjectId, 0.0, this.defaultPolicy.copy())
+    chat = ChatRecord(id, title, this.activeProjectId, 0.0, this.defaultPolicy.copy(), modelId)
+    previousChats = this.chats
+    previousId = this.activeChatId
     this.chats = this.chats + [chat]
     this.activeChatId = id
     saved = try(this.save())
-    if typeof(saved) == "error" then return saved end if
+    if typeof(saved) == "error" then
+      this.chats = previousChats
+      this.activeChatId = previousId
+      return saved
+    end if
     return chat
   end function
 
   function renameChat(id, title)
-    if typeof(title) != "string" or title == "" then return _bad("Chat-Titel fehlt.") end if
+    if typeof(title) != "string" then return _bad("Chatname ist ungültig.") end if
+    title = strings.trim(title)
+    if title == "" or len(title) > 512 or strings.contains(title, "\n") or strings.contains(title, "\r") then
+      return _bad("Der Chatname muss einzeilig sein und darf höchstens 512 UTF-8-Bytes umfassen.")
+    end if
     chat = this.findChat(id)
     if chat is void then return _bad("Chat nicht gefunden.") end if
+    previous = chat.title
+    if previous == title then return true end if
     chat.title = title
-    return this.save()
+    saved = try(this.save())
+    if typeof(saved) == "error" then chat.title = previous end if
+    return saved
+  end function
+
+  function moveChat(id, projectId)
+    if typeof(projectId) != "string" or (projectId != "" and this.findProject(projectId) is void) then return _bad("Zielprojekt nicht gefunden.") end if
+    chat = this.findChat(id)
+    if chat is void then return _bad("Chat nicht gefunden.") end if
+    previous = chat.projectId
+    if previous == projectId then return true end if
+    filter = this.activeProjectId
+    chat.projectId = projectId
+    if this.activeChatId == id and filter != "" then this.activeProjectId = projectId end if
+    saved = try(this.save())
+    if typeof(saved) == "error" then
+      chat.projectId = previous
+      this.activeProjectId = filter
+    end if
+    return saved
+  end function
+
+  function deleteChat(id)
+    if this.findChat(id) is void then return _bad("Chat nicht gefunden.") end if
+    location = this.chatPath(id)
+    staged = location + ".deleting"
+    if fs.exists(location) and not fs.isFile(location) then return _bad("Chatdatei ist ungültig.") end if
+    moved = fs.isFile(location)
+    if moved then
+      stagedFile = try(files.atomicMove(location, staged, false))
+      if typeof(stagedFile) == "error" then return stagedFile end if
+    end if
+    before = this.chats
+    active = this.activeChatId
+    kept = lists.List.new()
+    for each record in before
+      if record.id != id then kept.add(record) end if
+    end for
+    this.chats = kept.toArray()
+    if active == id then this.activeChatId = "" end if
+    saved = try(this.save())
+    if typeof(saved) == "error" then
+      this.chats = before
+      this.activeChatId = active
+      if moved then
+        restored = try(files.atomicMove(staged, location, false))
+        if typeof(restored) == "error" then return _bad("Chat konnte nicht gelöscht werden. Seine Daten liegen in " + staged) end if
+      end if
+      return saved
+    end if
+    removed = try(files.deletePath(staged))
+    if typeof(removed) == "error" then return _bad("Chat wurde aus der Liste entfernt. Seine Datei konnte nicht gelöscht werden: " + staged) end if
+    return true
   end function
 
   function chatPath(id)
@@ -220,9 +293,10 @@ struct Workspace
     needle = strings.toLowerAscii(query)
     output = ""
     matches = 0
-    if len(this.chats) > 0 then
-      for i = 0 to len(this.chats) - 1
-        record = this.chats[i]
+    chats = this.chats
+    if len(chats) > 0 then
+      for i = 0 to len(chats) - 1
+        record = chats[i]
         if record.projectId == projectId and record.id != excludeChatId then
           location = this.chatPath(record.id)
           if typeof(location) == "string" and fs.isFile(location) then

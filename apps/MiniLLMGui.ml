@@ -2,8 +2,13 @@
 // Native Windows chat UI. Inference and event handling stay in MiniLang.
 import std.llm_chat as chat
 import std.llm_settings as cfg
+import std.llm_model_profiles as profiles
+import std.llm_remote as remote
+import std.uuid as uuid
 import std.llm_backend as backends
 import std.concurrent.channel as channels
+import std.ds.list as list
+import std.ds.hashmap as map
 import std.string as strings
 import std.bytes as rawbytes
 import std.fs as fs
@@ -15,6 +20,7 @@ import std.math as math
 import std.llm_access as access
 import std.llm_modules as modules
 import std.llm_json as json
+import std.llm_markdown_rtf as markdown
 
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
@@ -30,6 +36,8 @@ extern function DestroyWindow(hwnd as ptr) from "user32.dll" returns bool
 extern function PostQuitMessage(code as i32) from "user32.dll" returns void
 extern function GetClientRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
 extern function GetWindowRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
+extern function ScreenToClient(hwnd as ptr, point as bytes) from "user32.dll" returns bool
+extern function ClientToScreen(hwnd as ptr, point as bytes) from "user32.dll" returns bool
 extern function MoveWindow(hwnd as ptr, x as i32, y as i32, width as i32, height as i32, repaint as bool) from "user32.dll" returns bool
 extern function SetWindowTextW(hwnd as ptr, text as wstr) from "user32.dll" returns bool
 extern function GetWindowTextW(hwnd as ptr, text as bytes, capacity as i32) from "user32.dll" returns i32
@@ -42,6 +50,15 @@ extern function SendMessageBufferW(hwnd as ptr, message as u32, wParam as ptr, l
 extern function SetTimer(hwnd as ptr, id as ptr, interval as u32, callback as ptr) from "user32.dll" returns ptr
 extern function KillTimer(hwnd as ptr, id as ptr) from "user32.dll" returns bool
 extern function MessageBoxW(hwnd as ptr, text as wstr, caption as wstr, style as u32) from "user32.dll" returns i32
+extern function CreatePopupMenu() from "user32.dll" returns ptr
+extern function AppendMenuW(menu as ptr, flags as u32, item as ptr, text as wstr) from "user32.dll" returns bool
+extern function DestroyMenu(menu as ptr) from "user32.dll" returns bool
+extern function GetSubMenu(menu as ptr, index as i32) from "user32.dll" returns ptr
+extern function GetMenuItemID(menu as ptr, index as i32) from "user32.dll" returns u32
+extern function TrackPopupMenuEx(menu as ptr, flags as u32, x as i32, y as i32, owner as ptr, options as ptr) from "user32.dll" returns i32
+extern function DialogBoxIndirectParamW(instance as ptr, template as bytes, parent as ptr, procedure as ptr, parameter as ptr) from "user32.dll" returns i64
+extern function GetDlgItem(dialog as ptr, id as i32) from "user32.dll" returns ptr
+extern function EndDialog(dialog as ptr, result as ptr) from "user32.dll" returns bool
 extern function LoadCursorW(instance as ptr, name as ptr) from "user32.dll" returns ptr
 extern function GetStockObject(index as i32) from "gdi32.dll" returns ptr
 extern function GetOpenFileNameW(options as bytes) from "comdlg32.dll" returns bool
@@ -108,6 +125,8 @@ const WM_PAINT = 0x0F
 const WM_ERASEBKGND = 0x14
 const WM_DRAWITEM = 0x2B
 const WM_MEASUREITEM = 0x2C
+const WM_CONTEXTMENU = 0x7B
+const WM_INITDIALOG = 0x110
 const WM_CTLCOLOREDIT = 0x133
 const WM_CTLCOLORLISTBOX = 0x134
 const WM_CTLCOLORBTN = 0x135
@@ -115,14 +134,19 @@ const WM_CTLCOLORSTATIC = 0x138
 const WM_KEYDOWN = 0x100
 const WM_VSCROLL = 0x115
 const EM_SETSEL = 0xB1
+const EM_POSFROMCHAR = 0xD6
 const EM_GETFIRSTVISIBLELINE = 0xCE
+const EM_LIMITTEXT = 0xC5
 const EM_REPLACESEL = 0xC2
 const EM_SETREADONLY = 0xCF
 const EM_SETMARGINS = 0xD3
+const EM_EXGETSEL = 0x434
 const EM_SETTEXTEX = 0x461
 const EM_EXLIMITTEXT = 0x435
 const EM_SETBKGNDCOLOR = 0x443
 const EM_SETCHARFORMAT = 0x444
+const EM_GETCHARFORMAT = 0x43A
+const EM_FINDTEXTEXW = 0x47C
 const SB_BOTTOM = 7
 const SB_VERT = 1
 const BM_GETCHECK = 0xF0
@@ -169,6 +193,24 @@ const ID_MODULE_TOGGLE = 139
 const ID_HUB_REPO = 140
 const ID_HUB_FILE = 141
 const ID_HUB_PROJECTOR = 142
+const ID_CHAT_NAME = 201
+const ID_PROFILE_PICK = 250
+const ID_PROFILE_NEW = 251
+const ID_PROFILE_DEFAULT = 252
+const ID_PROFILE_KIND = 253
+const ID_CHAT_MODEL = 254
+const ID_CHAT_FILTER = 255
+const ID_PROFILE_DELETE = 256
+const MENU_CHAT_OPEN = 301
+const MENU_CHAT_RENAME = 302
+const MENU_CHAT_EXPORT = 303
+const MENU_CHAT_DELETE = 304
+const MENU_CHAT_PROJECT = 1000
+const MF_GRAYED = 1
+const MF_CHECKED = 8
+const MF_POPUP = 0x10
+const MF_SEPARATOR = 0x800
+const TPM_CHAT_MENU = 0x182
 const EN_CHANGE = 0x300
 const LBS_NOTIFY = 1
 const LBS_OWNERDRAWFIXED = 0x10
@@ -179,6 +221,8 @@ const LB_SETCURSEL = 0x186
 const LB_GETCURSEL = 0x188
 const LB_GETTEXT = 0x189
 const LB_GETTEXTLEN = 0x18A
+const LB_GETITEMRECT = 0x198
+const LB_ITEMFROMPOINT = 0x1A9
 const CBS_DROPDOWNLIST = 3
 const CBS_OWNERDRAWFIXED = 0x10
 const CBS_HASSTRINGS = 0x0200
@@ -381,17 +425,56 @@ struct GuiState
   smokeOutput
   smokeMode
   smokeChatPath
-  responseStart
+  markdownStart
+  markdownText
 end struct
 
-struct RunRequest
-  agent
+struct QueuedTurn
+  chatId
+  settings
   text
   displayText
   mediaPath
   filePath
-  events
+  projectId
+  policy
+  journal
+  modules
 end struct
+
+struct InferenceQueue
+  pending
+  running
+  boundChatId
+  modelKey
+  drafts
+  outcomes
+end struct
+
+struct ProfileControls
+  listBox
+  chatCombo
+  nameEdit
+  kindCombo
+  endpoint
+  remoteModel
+  keyEnvironment
+  apiKey
+  clearKey
+  remoteSampling
+  remoteUsage
+  backend
+  localFields
+  remoteFields
+  editingId
+  chosenId
+  filterEdit
+  pageStatus
+end struct
+
+gProfiles = void
+gProfileUi = void
+gInference = void
 
 function _putPointer(buffer, offset, value)
   rawbytes.writeU32LE(buffer, offset, value & 0xFFFFFFFF)
@@ -533,75 +616,69 @@ function _paint()
   oldBitmap = SelectObject(memoryDC, bitmap)
   hdc = memoryDC
   FillRect(hdc, _rect(0, 0, width, height), gSkin.canvasBrush)
-  FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
-  FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
-  FillRect(hdc, _rect(247, 91, width, 92), gSkin.borderBrush)
-  SelectObject(hdc, gSkin.accentBrush)
-  SelectObject(hdc, GetStockObject(8))
-  RoundRect(hdc, 20, 23, 58, 61, 14, 14)
-  _drawText(hdc, "M", 20, 25, 58, 58, gSkin.strongFont, gPalette.sidebar, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-  _drawText(hdc, "MiniLLM", 70, 23, 226, 49, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  _drawText(hdc, "LOCAL STUDIO", 72, 50, 225, 70, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-  _drawText(hdc, "PROJEKTE", 24, 88, 220, 107, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-  _drawText(hdc, "CHATS", 24, 289, 220, 310, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-  _drawText(hdc, "MODELL", 24, height - 157, 220, height - 137, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-  SelectObject(hdc, gSkin.panelBrush)
-  RoundRect(hdc, 16, height - 132, 229, height - 28, 18, 18)
-  modelName = gApp.settings.modelPath
-  if modelName == "" then modelName = "Noch kein Modell" end if
-  slash = strings.lastIndexOf(modelName, "\\")
-  forward = strings.lastIndexOf(modelName, "/")
-  if forward > slash then slash = forward end if
-  if slash >= 0 then modelName = strings.substr(modelName, slash + 1, len(modelName) - slash - 1) end if
-  _drawText(hdc, modelName, 29, height - 114, 215, height - 89, gSkin.strongFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
-  device = "GGUF lokal laden"
-  if gApp.conversation is not void then device = gApp.conversation.model.device + " / " + gApp.conversation.profile end if
-  _drawText(hdc, device, 29, height - 82, 215, height - 58, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
-  mainRight = width
-  if gLayout.drawerOpen then mainRight = width - 350 end if
-  chatTitle = "Dein lokaler Chat"
-  if gWorkspace.activeProjectId != "" then
-    project = gWorkspace.findProject(gWorkspace.activeProjectId)
-    if project is not void then chatTitle = project.name end if
-  end if
-  _drawText(hdc, chatTitle, 278, 22, mainRight - 262, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
-  if gApp.transcript == "" then
-    centerX = 247 + ((mainRight - 247) >> 1)
-    centerY = 130 + ((height - 330) >> 1)
-    _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-    hint = "Dein Modell läuft lokal auf deinem Rechner."
-    if gApp.conversation is void then hint = "Öffne Einstellungen unten rechts und lade ein Modell." end if
-    _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-  end if
-  chatWidth = mainRight - 247 - 56
-  chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
-  SelectObject(hdc, gSkin.inputBrush)
-  RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
   if gLayout.drawerOpen then
-    FillRect(hdc, _rect(width - 351, 0, width, height), gSkin.borderBrush)
-    FillRect(hdc, _rect(width - 350, 0, width, height), gSkin.panelBrush)
-    drawerTitle = "Einstellungen"
-    if gLayout.drawerPage == 4 then drawerTitle = "Projektgedächtnis" end if
-    _drawText(hdc, drawerTitle, width - 326, 26, width - 60, 62, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-    drawerHint = "Änderungen gelten beim Laden des Modells."
-    if gLayout.drawerPage == 4 then drawerHint = "Notizen für alle Chats dieses Projekts." end if
-    if gLayout.drawerPage == 5 then drawerHint = "Prompt und Reasoning für neue Antworten." end if
-    if gLayout.drawerPage == 6 then
-      drawerHint = "Vorgaben für neue Chats einstellen."
-      if gWorkspace.activeChatId != "" then drawerHint = "Werkzeuge für diesen Chat freigeben." end if
+    _paintSettings(hdc, width, height)
+  else
+    FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
+    FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
+    FillRect(hdc, _rect(247, 91, width, 92), gSkin.borderBrush)
+    SelectObject(hdc, gSkin.accentBrush)
+    SelectObject(hdc, GetStockObject(8))
+    RoundRect(hdc, 20, 23, 58, 61, 14, 14)
+    _drawText(hdc, "M", 20, 25, 58, 58, gSkin.strongFont, gPalette.sidebar, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    _drawText(hdc, "MiniLLM", 70, 23, 226, 49, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+    _drawText(hdc, "PROJEKTE", 24, 79, 220, 99, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+    _drawText(hdc, "CHATS", 24, 240, 220, 263, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+    _drawText(hdc, "MODELL", 24, height - 121, 220, height - 101, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
+    SelectObject(hdc, gSkin.panelBrush)
+    RoundRect(hdc, 16, height - 98, 229, height - 28, 18, 18)
+    profile = _chatModel(gWorkspace.activeChatId)
+    device = "In Einstellungen hinzufügen"
+    if profile is not void then
+      device = "Lokal · " + profile.settings.backend
+      if profile.settings.remoteEndpoint != "" then device = profile.settings.remoteModel + " · Remote" end if
     end if
-    if gLayout.drawerPage == 7 then drawerHint = "Erweiterungen aus MiniLang hinzufügen." end if
-    _drawText(hdc, drawerHint, width - 326, 65, width - 25, 88, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-    detail = ""
-    if gLayout.drawerPage == 6 then detail = "Ohne Chat gelten Rechte für neue Chats." end if
-    if gLayout.drawerPage == 7 then detail = "Module haben deine Windows-Rechte." end if
-    if detail != "" then _drawText(hdc, detail, width - 326, 544, width - 24, 568, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS) end if
+    _drawText(hdc, device, 29, height - 59, 215, height - 35, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
+    mainRight = width
+    chatTitle = "Neuer Chat"
+    selected = gWorkspace.findChat(gWorkspace.activeChatId)
+    if selected is not void then chatTitle = selected.title
+    else if gWorkspace.activeProjectId != "" then
+      project = gWorkspace.findProject(gWorkspace.activeProjectId)
+      if project is not void then chatTitle = project.name end if
+    end if
+    _drawText(hdc, chatTitle, 278, 22, mainRight - 262, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+    if gApp.transcript == "" then
+      centerX = 247 + ((mainRight - 247) >> 1)
+      centerY = 130 + ((height - 330) >> 1)
+      _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+      hint = "Wähle links ein Modell und sende eine Nachricht."
+      if profile is void then hint = "Lege in den Einstellungen ein lokales oder ein Remote-Modell an." end if
+      _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    end if
+    chatWidth = mainRight - 247 - 56
+    chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
+    SelectObject(hdc, gSkin.inputBrush)
+    RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
   end if
   BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
   SelectObject(memoryDC, oldBitmap)
   DeleteObject(bitmap)
   DeleteDC(memoryDC)
   EndPaint(gApp.hwnd, paint)
+end function
+
+function _paintSettings(hdc, width, height)
+  global gSkin, gPalette, gLayout
+  FillRect(hdc, _rect(0, 0, 247, height), gSkin.sidebarBrush)
+  FillRect(hdc, _rect(247, 0, 248, height), gSkin.borderBrush)
+  FillRect(hdc, _rect(248, 83, width, 84), gSkin.borderBrush)
+  _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+  titles = ["Modellprofile", "Inferenz und Sampling", "Modelldownloads", "Projektgedächtnis", "System-Prompt und Reasoning", "Werkzeugrechte und Ordnerfreigaben", "MiniLang-Module"]
+  hints = ["Profile für lokale GGUF-Dateien oder OpenAI-kompatible Server.", "Werte pro Modellprofil einstellen und speichern.", "Installierte Modelle auswählen und neue von Hugging Face laden.", "Gemeinsame Notizen für alle Chats des Projekts.", "Die Einstellungen gelten ab der nächsten Anfrage des Profils.", "Zugriff für den ausgewählten Chat oder als Standard für neue Chats.", "Installierte Werkzeuge und ihre Freigaben verwalten."]
+  index = gLayout.drawerPage - 1
+  _drawText(hdc, titles[index], 279, 22, width - 24, 55, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
+  _drawText(hdc, hints[index], 280, 56, width - 24, 79, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
 end function
 
 function _drawButton(pointer)
@@ -664,7 +741,7 @@ function _drawCombo(pointer)
 end function
 
 function _drawList(pointer)
-  global gSkin, gPalette
+  global gSkin, gPalette, gNav
   item = bytes(64, 0)
   MoveNativeBytes(item, pointer, 64)
   index = rawbytes.readU32LE(item, 8)
@@ -677,7 +754,12 @@ function _drawList(pointer)
   bottom = rawbytes.readU32LE(item, 52)
   brush = gSkin.sidebarBrush
   color = gPalette.text
-  if (state & 1) != 0 then brush = gSkin.buttonBrush end if
+  heading = hwnd == gNav.chatList and index < len(gNav.chatIds) and gNav.chatIds[index] == ""
+  font = gSkin.normalFont
+  if heading then
+    color = gPalette.muted
+    font = gSkin.smallFont
+  else if (state & 1) != 0 then brush = gSkin.buttonBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), brush)
   if index == 0xFFFFFFFF then return end if
   length = SendMessageW(hwnd, LB_GETTEXTLEN, index, 0)
@@ -685,7 +767,7 @@ function _drawList(pointer)
   buffer = bytes((length + 1) * 2, 0)
   SendMessageBufferW(hwnd, LB_GETTEXT, index, buffer)
   label = decode16Z(buffer)
-  if typeof(label) == "string" then _drawText(hdc, label, left + 10, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
+  if typeof(label) == "string" then _drawText(hdc, label, left + 10, top, right - 4, bottom, font, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
 end function
 
 function _measureCombo(pointer)
@@ -719,7 +801,8 @@ function _controlColor(hdc, child, message)
 end function
 
 function _status(value)
-  global gApp
+  global gApp, gProfileUi
+  if gProfileUi is not void and gProfileUi.pageStatus != 0 then SetWindowTextW(gProfileUi.pageStatus, value) end if
   if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
 end function
 
@@ -764,7 +847,7 @@ function _append(value)
   _scrollTranscript()
 end function
 
-function _insertRtf(rtf, target = void)
+function _insertRtf(rtf, target = void, replaceFrom = -1)
   global gApp
   if target is void then target = gApp.transcriptEdit end if
   data = bytes(rtf)
@@ -773,7 +856,8 @@ function _insertRtf(rtf, target = void)
   options = bytes(8, 0)
   rawbytes.writeU32LE(options, 0, 2)
   rawbytes.writeU32LE(options, 4, 65001)
-  _selectTextEnd(target)
+  if replaceFrom < 0 then _selectTextEnd(target)
+  else SendMessageW(target, EM_SETSEL, replaceFrom, GetWindowTextLengthW(target)) end if
   before = GetWindowTextLengthW(target)
   SendMessageW(target, EM_SETREADONLY, 0, 0)
   inserted = SendMessageBufferW(target, EM_SETTEXTEX, nativeBytesPtr(options), terminated)
@@ -781,7 +865,75 @@ function _insertRtf(rtf, target = void)
   after = GetWindowTextLengthW(target)
   _formatTranscript(target)
   if target == gApp.transcriptEdit then _scrollTranscript() end if
-  return inserted > 0 and after > before
+  return inserted > 0 and (replaceFrom >= 0 or after > before)
+end function
+
+function _appendMarkdown(value)
+  global gApp
+  if gApp.markdownStart < 0 then
+    _selectTextEnd(gApp.transcriptEdit)
+    span = bytes(8)
+    SendMessageBufferW(gApp.transcriptEdit, EM_EXGETSEL, 0, span)
+    gApp.markdownStart = rawbytes.readU32LE(span, 4)
+  end if
+  gApp.markdownText = gApp.markdownText + value
+  _append(value)
+end function
+
+function _finishMarkdown()
+  global gApp
+  if gApp.markdownStart < 0 then return end if
+  start = gApp.markdownStart
+  text = gApp.markdownText
+  gApp.markdownStart = -1
+  gApp.markdownText = ""
+  rect = bytes(16)
+  GetClientRect(gApp.transcriptEdit, rect)
+  width = math.max(120, rawbytes.readU32LE(rect, 8) - 48)
+  formatted = markdown.render(text, width * 15)
+  if formatted is void then return end if
+  if not _insertRtf(formatted, gApp.transcriptEdit, start) then
+    SendMessageW(gApp.transcriptEdit, EM_SETSEL, start, GetWindowTextLengthW(gApp.transcriptEdit))
+    SendMessageTextW(gApp.transcriptEdit, EM_REPLACESEL, 0, text)
+    _scrollTranscript()
+  end if
+end function
+
+function _chatTextPosition(needle)
+  global gApp
+  query = bytes(32)
+  rawbytes.writeU32LE(query, 4, 0xFFFFFFFF)
+  wide = _wideAscii(needle)
+  _putPointer(query, 8, nativeBytesPtr(wide))
+  index = SendMessageBufferW(gApp.transcriptEdit, EM_FINDTEXTEXW, 1, query)
+  if index == -1 then return end if
+  point = bytes(8)
+  SendMessageW(gApp.transcriptEdit, EM_POSFROMCHAR, nativeBytesPtr(point), index)
+  return [rawbytes.readU32LE(point, 0), rawbytes.readU32LE(point, 4)]
+end function
+
+function _smokeMarkdown()
+  global gApp
+  _append("DU\r\nÜbersicht bitte.\r\n\r\nMINILLM\r\n")
+  _handleEvent(chat.AgentEvent("text", "**Übersicht** 🌍\n\n| Planet | Typ | Beschreibung |\n| --- | :---: | --- |\n", void, void, void))
+  start = gApp.markdownStart
+  _handleEvent(chat.AgentEvent("text", "| **Merkur** | Gestein | Heiß und kalt |\n| Venus | Gestein | a\\|b |\n\n", void, void, void))
+  _handleEvent(chat.AgentEvent("text", "### Beispiel\n```text\n{\\rtf1}\n```\n- Grüße", void, void, void))
+  _finishMarkdown()
+  _append("\r\n\r\nDU\r\nNächste Nachricht.")
+  UpdateWindow(gApp.transcriptEdit)
+  content = _readText(gApp.transcriptEdit)
+  first = _chatTextPosition("Planet")
+  second = _chatTextPosition("Typ")
+  SendMessageW(gApp.transcriptEdit, EM_SETSEL, start, start + 1)
+  format = bytes(92)
+  rawbytes.writeU32LE(format, 0, 92)
+  SendMessageBufferW(gApp.transcriptEdit, EM_GETCHARFORMAT, 1, format)
+  bold = (rawbytes.readU32LE(format, 8) & 1) != 0
+  table = first is not void and second is not void and first[1] == second[1] and second[0] > first[0]
+  clean = not strings.contains(content, "**") and not strings.contains(content, ":---:") and strings.contains(content, "Übersicht 🌍") and strings.contains(content, "Heiß und kalt") and strings.contains(content, "{\\rtf1}") and strings.contains(content, "a|b") and strings.contains(content, "Nächste Nachricht.")
+  if bold and table and clean then return "markdown ok" end if
+  return "markdown failed, bold=" + str(bold) + ", table=" + str(table) + "\n" + content
 end function
 
 function _imageRtf(path, maxWidth = 420, maxHeight = 260)
@@ -942,7 +1094,7 @@ function _updateSpeedLabel()
 end function
 
 function _refreshSidebar()
-  global gWorkspace, gNav, gAccess
+  global gWorkspace, gNav, gAccess, gInference, gProfileUi
   if gNav.projectList == 0 then return end if
   SendMessageW(gNav.projectList, LB_RESETCONTENT, 0, 0)
   SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, "Alle Chats")
@@ -959,47 +1111,104 @@ function _refreshSidebar()
   SendMessageW(gNav.chatList, LB_RESETCONTENT, 0, 0)
   gNav.chatIds = []
   chatSelected = -1
-  if len(gWorkspace.chats) > 0 then
-    for i = 0 to len(gWorkspace.chats) - 1
-      record = gWorkspace.chats[i]
-      if gWorkspace.activeProjectId == "" or record.projectId == gWorkspace.activeProjectId then
-        SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, record.title)
-        if record.id == gWorkspace.activeChatId then chatSelected = len(gNav.chatIds) end if
-        gNav.chatIds = gNav.chatIds + [record.id]
-      end if
+  query = strings.toLowerAscii(strings.trim(_readText(gProfileUi.filterEdit)))
+  groups = [[gWorkspace.activeProjectId, ""]]
+  if gWorkspace.activeProjectId == "" then
+    groups = []
+    for each project in gWorkspace.projects
+      groups = groups + [[project.id, project.name]]
     end for
+    groups = groups + [["", "Ohne Projekt"]]
   end if
+  for each group in groups
+    showedGroup = false
+    for each record in gWorkspace.chats
+      if record.projectId != group[0] then continue end if
+      if query != "" and not strings.contains(strings.toLowerAscii(record.title), query) then continue end if
+      if not showedGroup and group[1] != "" then
+        gNav.chatIds = gNav.chatIds + [""]
+        SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, group[1])
+        showedGroup = true
+      end if
+      label = "   " + record.title
+      if gInference.running is not void and gInference.running.chatId == record.id then label = "●  " + record.title
+      else if _chatTurn(record.id) is not void then label = "◷  " + record.title end if
+      if record.id == gWorkspace.activeChatId then chatSelected = len(gNav.chatIds) end if
+      gNav.chatIds = gNav.chatIds + [record.id]
+      SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, label)
+    end for
+  end for
   SendMessageW(gNav.chatList, LB_SETCURSEL, chatSelected, 0)
+  _syncChatModel()
   if gAccess.folderList != 0 then _syncRightsControls() end if
   if gAccess.moduleList != 0 then _refreshModuleList() end if
 end function
 
 function _autosaveChat()
-  global gWorkspace, gApp
-  if gWorkspace.activeChatId == "" or gApp.conversation is void then return true end if
+  global gWorkspace, gApp, gInference
+  if gWorkspace.activeChatId == "" or gApp.conversation is void or gApp.worker is not void or gInference.boundChatId != gWorkspace.activeChatId then return true end if
   location = try(gWorkspace.chatPath(gWorkspace.activeChatId))
   if typeof(location) == "error" then return location end if
   return gApp.conversation.save(location)
 end function
 
+function _chatTurn(id)
+  global gInference
+  if id == "" or gInference is void then return end if
+  if gInference.running is not void and gInference.running.chatId == id then return gInference.running end if
+  for each turn in gInference.pending.toArray()
+    if turn.chatId == id then return turn end if
+  end for
+end function
+
+function _draftKey()
+  global gWorkspace
+  if gWorkspace.activeChatId != "" then return gWorkspace.activeChatId end if
+  return "draft:" + gWorkspace.activeProjectId
+end function
+
+function _rememberDraft()
+  global gApp, gInference
+  key = _draftKey()
+  value = _readText(gApp.inputEdit)
+  if value == "" and gApp.mediaPath == "" and gApp.filePath == "" then gInference.drafts.remove(key)
+  else gInference.drafts.set(key, [value, gApp.mediaPath, gApp.filePath]) end if
+end function
+
+function _restoreDraft()
+  global gApp, gInference
+  draft = gInference.drafts.get(_draftKey())
+  if draft is void then draft = ["", "", ""] end if
+  SetWindowTextW(gApp.inputEdit, draft[0])
+  gApp.mediaPath = draft[1]
+  gApp.filePath = draft[2]
+  _updatePendingLabel()
+end function
+
 function _newChat()
-  global gWorkspace, gApp
+  global gWorkspace
   saved = try(_autosaveChat())
   if typeof(saved) == "error" then return saved end if
+  _rememberDraft()
+  previous = gWorkspace.activeChatId
   gWorkspace.activeChatId = ""
   persisted = try(gWorkspace.save())
-  if typeof(persisted) == "error" then return persisted end if
-  if gApp.conversation is not void then gApp.conversation.reset() end if
-  updated = try(_rebuildTools())
-  if typeof(updated) == "error" then return updated end if
-  gApp.mediaPath = ""
-  gApp.filePath = ""
-  _updatePendingLabel()
+  if typeof(persisted) == "error" then gWorkspace.activeChatId = previous return persisted end if
+  return _clearChatView()
+end function
+
+function _clearChatView()
+  global gApp
+  _restoreDraft()
+  gApp.markdownStart = -1
+  gApp.markdownText = ""
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
   _refreshSidebar()
   _updateSpeedLabel()
+  _setBusy(false)
+  _status("Neuer Chat")
   InvalidateRect(gApp.hwnd, 0, false)
   return true
 end function
@@ -1016,37 +1225,299 @@ function _selectProject()
   gWorkspace.activeProjectId = id
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
-  updated = try(_rebuildTools())
-  if typeof(updated) == "error" then return updated end if
+  _restoreDraft()
   _refreshSidebar()
   return true
 end function
 
 function _selectChat()
-  global gWorkspace, gNav, gApp
+  global gNav
   index = SendMessageW(gNav.chatList, LB_GETCURSEL, 0, 0)
   if index < 0 or index >= len(gNav.chatIds) then return true end if
-  id = gNav.chatIds[index]
+  if gNav.chatIds[index] == "" then _refreshSidebar() return true end if
+  return _selectChatById(gNav.chatIds[index])
+end function
+
+function _selectChatById(id)
+  global gWorkspace
   if id == gWorkspace.activeChatId then return true end if
-  if gApp.conversation is void then return error(1785, "Zum Öffnen eines Chats zuerst das passende Modell laden.") end if
-  saved = try(_autosaveChat())
-  if typeof(saved) == "error" then return saved end if
-  location = try(gWorkspace.chatPath(id))
-  if typeof(location) == "error" then return location end if
-  restored = try(gApp.conversation.restore(location))
-  if typeof(restored) == "error" then _refreshSidebar() return restored end if
-  gApp.mediaPath = ""
-  gApp.filePath = ""
-  _updatePendingLabel()
+  if gWorkspace.findChat(id) is void then return error(1785, "Chat nicht gefunden.") end if
+  _rememberDraft()
+  former = gWorkspace.activeChatId
   gWorkspace.activeChatId = id
   persisted = try(gWorkspace.save())
-  if typeof(persisted) == "error" then return persisted end if
-  updated = try(_rebuildTools())
-  if typeof(updated) == "error" then return updated end if
+  if typeof(persisted) == "error" then gWorkspace.activeChatId = former return persisted end if
+  _restoreDraft()
   _showHistory()
+  _setBusy(_chatTurn(id) is not void)
+  _showTurnStatus(id)
   _refreshSidebar()
   _updateSpeedLabel()
   return true
+end function
+
+gChatTitle = ""
+
+function _chatNameDialog(hwnd, message, wParam, lParam)
+  global gApp, gSkin, gChatTitle
+  if message == WM_INITDIALOG then
+    bounds = bytes(16)
+    GetClientRect(hwnd, bounds)
+    width = rawbytes.readU32LE(bounds, 8)
+    bottom = rawbytes.readU32LE(bounds, 12)
+    field = CreateWindowExW(0, "EDIT", gChatTitle, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | 0x80, 16, 16, width - 32, 30, hwnd, ID_CHAT_NAME, gApp.instance, 0)
+    save = CreateWindowExW(0, "BUTTON", "Speichern", WS_CHILD | WS_VISIBLE | WS_TABSTOP | 1, width - 205, bottom - 46, 90, 30, hwnd, 1, gApp.instance, 0)
+    cancel = CreateWindowExW(0, "BUTTON", "Abbrechen", WS_CHILD | WS_VISIBLE | WS_TABSTOP, width - 106, bottom - 46, 90, 30, hwnd, 2, gApp.instance, 0)
+    for each child in [field, save, cancel]
+      SendMessageW(child, WM_SETFONT, gSkin.normalFont, 1)
+    end for
+    SendMessageW(field, EM_LIMITTEXT, 120, 0)
+    SetFocus(field)
+    SendMessageW(field, EM_SETSEL, 0, -1)
+    return 0
+  end if
+  if message == WM_COMMAND then
+    id = wParam & 0xFFFF
+    if id == 1 then
+      title = strings.trim(_readText(GetDlgItem(hwnd, ID_CHAT_NAME)))
+      if title == "" then
+        MessageBoxW(hwnd, "Bitte gib einen Chatnamen ein.", "Chat umbenennen", 0x30)
+      else
+        gChatTitle = title
+        EndDialog(hwnd, 1)
+      end if
+      return 1
+    end if
+    if id == 2 then EndDialog(hwnd, 0) return 1 end if
+  end if
+  return 0
+end function
+
+function _askChatName(current)
+  global gApp, gChatTitle
+  caption = _wideAscii("Chat umbenennen")
+  template = bytes(22 + len(caption))
+  // Standard DLGTEMPLATE with controls created by the dialog procedure.
+  rawbytes.writeU32LE(template, 0, 0x80C80880)
+  rawbytes.writeU16LE(template, 14, 228)
+  rawbytes.writeU16LE(template, 16, 74)
+  copyBytes(template, 22, caption, 0, len(caption))
+  gChatTitle = current
+  result = DialogBoxIndirectParamW(gApp.instance, template, gApp.hwnd, nativeCallback(_chatNameDialog, "wndproc"), 0)
+  title = gChatTitle
+  gChatTitle = ""
+  if result == -1 then return error(1785, "Dialog zum Umbenennen konnte nicht geöffnet werden.") end if
+  if result == 1 then return title end if
+end function
+
+function _moveSidebarChat(id, projectId)
+  global gApp, gWorkspace, gLayout
+  moved = gWorkspace.moveChat(id, projectId)
+  _refreshSidebar()
+  InvalidateRect(gApp.hwnd, 0, false)
+  if id == gWorkspace.activeChatId then
+    if gLayout.drawerOpen and gLayout.drawerPage == 4 then
+      if gWorkspace.activeProjectId == "" then _selectDrawerPage(1)
+      else _selectDrawerPage(4) end if
+    end if
+  end if
+  _status("Chat verschoben.")
+  return moved
+end function
+
+function _deleteSidebarChat(id)
+  global gWorkspace
+  active = gWorkspace.activeChatId == id
+  deleted = try(gWorkspace.deleteChat(id))
+  cleared = true
+  if active and gWorkspace.activeChatId == "" then cleared = try(_clearChatView())
+  else _refreshSidebar() end if
+  if typeof(deleted) == "error" then return deleted end if
+  if typeof(cleared) == "error" then return cleared end if
+  _status("Chat gelöscht.")
+  return true
+end function
+
+function _exportSidebarChat(id, destination)
+  global gApp, gWorkspace
+  source = gWorkspace.chatPath(id)
+  if not fs.isFile(source) then return error(1785, "Dieser Chat enthält noch keinen gespeicherten Verlauf.") end if
+  if strings.toLowerAscii(source) != strings.toLowerAscii(destination) then copied = fs.copyFile(source, destination, true) end if
+  _status("Chat gespeichert: " + destination)
+  return true
+end function
+
+function _runChatMenu(id, action)
+  global gApp, gWorkspace
+  if action == 0 then return end if
+  record = gWorkspace.findChat(id)
+  if record is void then return end if
+  if action == MENU_CHAT_OPEN then return _selectChatById(id) end if
+  if action == MENU_CHAT_RENAME then
+    title = _askChatName(record.title)
+    if title is void then return end if
+    saved = gWorkspace.renameChat(id, title)
+    _refreshSidebar()
+    _status("Chat umbenannt.")
+    return saved
+  end if
+  if _chatTurn(id) is not void then return error(1785, "Bitte diesen Chat zuerst beenden oder abbrechen.") end if
+  if action == MENU_CHAT_EXPORT then
+    destination = _fileDialog(true, "Chat als JSON exportieren")
+    if destination == "" then return end if
+    return _exportSidebarChat(id, destination)
+  end if
+  if action == MENU_CHAT_DELETE then
+    confirmed = MessageBoxW(gApp.hwnd, "„" + record.title + "“ endgültig aus dem Chatverlauf löschen?", "Chat löschen", 0x134)
+    if confirmed == 6 then return _deleteSidebarChat(id) end if
+    return
+  end if
+  index = action - MENU_CHAT_PROJECT
+  if index == 0 then return _moveSidebarChat(id, "") end if
+  if index > 0 and index <= len(gWorkspace.projects) then return _moveSidebarChat(id, gWorkspace.projects[index - 1].id) end if
+end function
+
+function _signedCoordinate(value, sign)
+  if value >= sign then return value - sign * 2 end if
+  return value
+end function
+
+function _chatContextTarget(position)
+  global gNav
+  list = gNav.chatList
+  bounds = bytes(16)
+  point = bytes(8)
+  keyboard = (position & 0xFFFFFFFF) == 0xFFFFFFFF
+  index = -1
+  x = 0
+  y = 0
+  if keyboard then index = SendMessageW(list, LB_GETCURSEL, 0, 0)
+  else
+    x = _signedCoordinate(position & 65535, 32768)
+    y = _signedCoordinate((position >> 16) & 65535, 32768)
+    rawbytes.writeU32LE(point, 0, x & 0xFFFFFFFF)
+    rawbytes.writeU32LE(point, 4, y & 0xFFFFFFFF)
+    if not ScreenToClient(list, point) then return end if
+    px = rawbytes.readU32LE(point, 0)
+    py = rawbytes.readU32LE(point, 4)
+    if px > 32767 or py > 32767 then return end if
+    hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, px | (py << 16))
+    if (hit >> 16) != 0 then return end if
+    index = hit & 65535
+  end if
+  if index < 0 or index >= len(gNav.chatIds) then return end if
+  if gNav.chatIds[index] == "" then return end if
+  if SendMessageBufferW(list, LB_GETITEMRECT, index, bounds) == -1 then return end if
+  if keyboard then
+    rawbytes.writeU32LE(point, 0, rawbytes.readU32LE(bounds, 0) + 10)
+    rawbytes.writeU32LE(point, 4, rawbytes.readU32LE(bounds, 12))
+    if not ClientToScreen(list, point) then return end if
+    x = _signedCoordinate(rawbytes.readU32LE(point, 0), 0x80000000)
+    y = _signedCoordinate(rawbytes.readU32LE(point, 4), 0x80000000)
+  else
+    px = rawbytes.readU32LE(point, 0)
+    py = rawbytes.readU32LE(point, 4)
+    top = _signedCoordinate(rawbytes.readU32LE(bounds, 4), 0x80000000)
+    bottom = _signedCoordinate(rawbytes.readU32LE(bounds, 12), 0x80000000)
+    if px >= rawbytes.readU32LE(bounds, 8) or py < top or py >= bottom then return end if
+  end if
+  return [gNav.chatIds[index], x, y]
+end function
+
+function _chatPopupMenu(record)
+  global gApp, gWorkspace
+  menu = CreatePopupMenu()
+  if menu == 0 then return 0 end if
+  destinations = CreatePopupMenu()
+  if destinations == 0 then DestroyMenu(menu) return 0 end if
+  withoutProject = 0
+  if record.projectId == "" then withoutProject = MF_CHECKED | MF_GRAYED end if
+  AppendMenuW(destinations, withoutProject, MENU_CHAT_PROJECT, "&Ohne Projekt")
+  if len(gWorkspace.projects) > 0 then
+    for i = 0 to len(gWorkspace.projects) - 1
+      project = gWorkspace.projects[i]
+      flags = 0
+      if project.id == record.projectId then flags = MF_CHECKED | MF_GRAYED end if
+      AppendMenuW(destinations, flags, MENU_CHAT_PROJECT + i + 1, "&" + strings.replaceAll(project.name, "&", "&&"))
+    end for
+  end if
+  openFlags = 0
+  if record.id == gWorkspace.activeChatId then openFlags = MF_GRAYED end if
+  AppendMenuW(menu, openFlags, MENU_CHAT_OPEN, "&Öffnen")
+  AppendMenuW(menu, 0, MENU_CHAT_RENAME, "&Umbenennen…")
+  moveFlags = MF_POPUP
+  locked = 0
+  if _chatTurn(record.id) is not void then locked = MF_GRAYED end if
+  if len(gWorkspace.projects) == 0 or locked != 0 then moveFlags = moveFlags | MF_GRAYED end if
+  if not AppendMenuW(menu, moveFlags, destinations, "&Verschieben nach") then DestroyMenu(destinations) end if
+  AppendMenuW(menu, locked, MENU_CHAT_EXPORT, "&Exportieren…")
+  AppendMenuW(menu, MF_SEPARATOR, 0, "")
+  AppendMenuW(menu, locked, MENU_CHAT_DELETE, "&Löschen…")
+  return menu
+end function
+
+function _showChatContextMenu(position)
+  global gApp, gWorkspace
+  target = _chatContextTarget(position)
+  if target is void then return end if
+  record = gWorkspace.findChat(target[0])
+  if record is void then return end if
+  menu = _chatPopupMenu(record)
+  if menu == 0 then return end if
+  action = TrackPopupMenuEx(menu, TPM_CHAT_MENU, target[1], target[2], gApp.hwnd, 0)
+  DestroyMenu(menu)
+  return _runChatMenu(record.id, action)
+end function
+
+function _smokeChatMenu(folder)
+  global gWorkspace, gNav
+  unassigned = gWorkspace.newChat("Chat ohne Projekt", "")
+  menu = _chatPopupMenu(unassigned)
+  if menu == 0 then return "empty projects menu failed" end if
+  targets = GetSubMenu(menu, 2)
+  removeAssignment = GetMenuItemID(targets, 0)
+  DestroyMenu(menu)
+  if removeAssignment != MENU_CHAT_PROJECT then return "empty projects submenu failed" end if
+  deleted = gWorkspace.deleteChat(unassigned.id)
+  firstProject = gWorkspace.addProject(folder)
+  destination = paths.join(folder, "Zielprojekt")
+  created = files.createDirectory(destination)
+  secondProject = gWorkspace.addProject(destination)
+  gWorkspace.activeProjectId = firstProject.id
+  active = gWorkspace.newChat("Aktiver Chat", "")
+  other = gWorkspace.newChat("Anderer Chat", "")
+  gWorkspace.activeChatId = active.id
+  source = gWorkspace.chatPath(other.id)
+  payload = "{\"version\":1,\"messages\":[]}"
+  written = fs.writeAllText(source, payload)
+  _refreshSidebar()
+  keyboard = _chatContextTarget(-1)
+  if keyboard is void or keyboard[0] != active.id then return "keyboard target failed" end if
+  bounds = bytes(16)
+  SendMessageBufferW(gNav.chatList, LB_GETITEMRECT, 1, bounds)
+  point = bytes(8)
+  rawbytes.writeU32LE(point, 0, 10)
+  rawbytes.writeU32LE(point, 4, rawbytes.readU32LE(bounds, 4) + 2)
+  if not ClientToScreen(gNav.chatList, point) then return "chat row missing" end if
+  position = (rawbytes.readU32LE(point, 0) & 65535) | ((rawbytes.readU32LE(point, 4) & 65535) << 16)
+  clicked = _chatContextTarget(position)
+  if clicked is void or clicked[0] != other.id then return "mouse target failed" end if
+  menu = _chatPopupMenu(other)
+  targets = GetSubMenu(menu, 2)
+  action = GetMenuItemID(targets, 2)
+  removeAssignment = GetMenuItemID(targets, 0)
+  DestroyMenu(menu)
+  if action != MENU_CHAT_PROJECT + 2 or removeAssignment != MENU_CHAT_PROJECT then return "project submenu failed" end if
+  moved = _runChatMenu(clicked[0], action)
+  if other.projectId != secondProject.id or gWorkspace.activeChatId != active.id or fs.readAllText(source) != payload then return "move changed history or selection" end if
+  exported = paths.join(gWorkspace.root, "exported.json")
+  exportedChat = _exportSidebarChat(other.id, exported)
+  if fs.readAllText(exported) != payload then return "export changed history" end if
+  moved = _runChatMenu(active.id, removeAssignment)
+  if active.projectId != "" or gWorkspace.activeProjectId != "" then return "unassign failed" end if
+  deleted = _deleteSidebarChat(other.id)
+  if fs.exists(source) or gWorkspace.findChat(other.id) is not void or gWorkspace.activeChatId != active.id then return "delete changed another chat" end if
+  return "chat menu ok"
 end function
 
 function _control(className, title, style, x, y, width, height, id)
@@ -1070,9 +1541,31 @@ function _tuningField(label, value, x, y)
 end function
 
 function _showSettings()
-  global gApp, gPrompt
+  global gApp, gPrompt, gProfileUi
   settings = gApp.settings
-  SetWindowTextW(gApp.modelEdit, settings.modelPath)
+  kind = 0
+  if gApp.settings.remoteEndpoint != "" then kind = 1 end if
+  SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, kind, 0)
+  SetWindowTextW(gProfileUi.endpoint, gApp.settings.remoteEndpoint)
+  SetWindowTextW(gProfileUi.remoteModel, gApp.settings.remoteModel)
+  SetWindowTextW(gProfileUi.keyEnvironment, gApp.settings.keyEnvironment)
+  SetWindowTextW(gProfileUi.apiKey, "")
+  cue = "Optional bei lokalen Servern"
+  if gApp.settings.protectedApiKey != "" then cue = "Schlüssel gespeichert"
+  end if
+  SendMessageTextW(gProfileUi.apiKey, 0x1501, 1, cue)
+  SendMessageW(gProfileUi.clearKey, BM_SETCHECK, 0, 0)
+  sampling = 0
+  usage = 0
+  if settings.remoteSampling then sampling = 1 end if
+  if settings.remoteUsage then usage = 1 end if
+  SendMessageW(gProfileUi.remoteSampling, BM_SETCHECK, sampling, 0)
+  SendMessageW(gProfileUi.remoteUsage, BM_SETCHECK, usage, 0)
+  SetWindowTextW(gProfileUi.backend, gApp.settings.backend)
+  settings = gApp.settings
+  localPath = settings.modelPath
+  if kind == 1 then localPath = "" end if
+  SetWindowTextW(gApp.modelEdit, localPath)
   SetWindowTextW(gApp.projectorEdit, settings.projectorPath)
   SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
   SetWindowTextW(gApp.maxEdit, str(settings.maxTokens))
@@ -1099,13 +1592,16 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview
+  global gApp, gLayout, gHub, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
   gNav.memoryButton = _control("BUTTON", "Projektgedächtnis", WS_TABSTOP | BS_OWNERDRAW, 16, 249, 213, 32, ID_PROJECT_MEMORY)
   gApp.clearButton = _control("BUTTON", "+ Neuer Chat", WS_TABSTOP | BS_OWNERDRAW, 16, 316, 213, 38, ID_CLEAR)
   gNav.chatList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 362, 213, 180, ID_CHAT_LIST)
+  gProfileUi.filterEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 16, 362, 213, 30, ID_CHAT_FILTER)
+  SendMessageTextW(gProfileUi.filterEdit, 0x1501, 1, "Chats suchen")
+  gProfileUi.chatCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 26, 550, 192, 175, ID_CHAT_MODEL)
   gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 548, 103, 32, ID_OPEN)
   gApp.saveButton = _control("BUTTON", "Exportieren", WS_TABSTOP | BS_OWNERDRAW, 126, 548, 103, 32, ID_SAVE)
   gLayout.drawerButton = _control("BUTTON", "Einstellungen", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 150, 36, ID_DRAWER)
@@ -1129,30 +1625,56 @@ function _buildControls(hwnd)
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
-  gLayout.modelTab = _control("BUTTON", "Modell", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 96, 34, ID_MODEL_TAB)
+  gLayout.modelTab = _control("BUTTON", "Modelle", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 96, 34, ID_MODEL_TAB)
   gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 125, 96, 96, 34, ID_TUNING_TAB)
   gPrompt.tab = _control("BUTTON", "Prompt", WS_TABSTOP | BS_OWNERDRAW, 228, 96, 96, 34, ID_PROMPT_TAB)
   gAccess.rightsTab = _control("BUTTON", "Rechte", WS_TABSTOP | BS_OWNERDRAW, 22, 135, 96, 34, ID_RIGHTS_TAB)
   gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 125, 135, 96, 34, ID_MODULES_TAB)
   gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 228, 135, 96, 34, ID_HUB_TAB)
-  gApp.settingsButton = _control("BUTTON", "JSON / XML laden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 34, ID_SETTINGS)
-  gApp.modelLoad = _control("BUTTON", "Modell laden", WS_TABSTOP | BS_OWNERDRAW, 22, 628, 302, 40, ID_LOAD_MODEL)
-  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 679, 302, 36, ID_THEME)
+  gApp.settingsButton = _control("BUTTON", "JSON / XML importieren", WS_TABSTOP | BS_OWNERDRAW, 20, 485, 210, 34, ID_SETTINGS)
+  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 20, 531, 210, 34, ID_THEME)
+  gProfileUi.pageStatus = _control("STATIC", "", 0, 20, 575, 210, 62, 0)
   gLayout.buildingPage = 1
-  _control("STATIC", "GGUF-MODELL", 0, 22, 191, 300, 20, 0)
-  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 214, 302, 34, 0)
-  gApp.modelBrowse = _control("BUTTON", "GGUF wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 254, 130, 32, ID_BROWSE_MODEL)
-  _control("STATIC", "PROJEKTOR FÜR BILD / AUDIO", 0, 22, 300, 300, 20, 0)
-  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 323, 302, 34, 0)
-  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 362, 130, 32, ID_BROWSE_PROJECTOR)
-  gpuBackend = backends.availableGpu()
-  cpuLabel = "Nur CPU"
-  if gpuBackend != "" then cpuLabel = "CPU statt " + backends.label(gpuBackend) end if
-  gApp.cpuCheck = _control("BUTTON", cpuLabel, WS_TABSTOP | 0x3, 22, 407, 148, 27, ID_CPU)
-  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 180, 407, 144, 27, ID_DEMO)
-  gApp.contextEdit = _tuningField("Kontext", "4096", 22, 453)
-  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 453)
-  gApp.tempEdit = _tuningField("Temperatur", "0.0", 22, 512)
+  _control("STATIC", "MODELLPROFILE", 0, -238, 191, 210, 20, 0)
+  gProfileUi.listBox = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, -238, 215, 210, 142, ID_PROFILE_PICK)
+  _control("BUTTON", "+ Neu", WS_TABSTOP | BS_OWNERDRAW, -238, 367, 100, 34, ID_PROFILE_NEW)
+  _control("BUTTON", "Löschen", WS_TABSTOP | BS_OWNERDRAW, -128, 367, 100, 34, ID_PROFILE_DELETE)
+  _control("STATIC", "Profilname", 0, 22, 191, 280, 20, 0)
+  gProfileUi.nameEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 214, 300, 30, 0)
+  _control("STATIC", "Anbieter", 0, 344, 191, 300, 20, 0)
+  gProfileUi.kindCombo = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 344, 214, 255, 125, ID_PROFILE_KIND)
+  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Lokal · GGUF")
+  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Remote · OpenAI-kompatibel")
+  localLabel = _control("STATIC", "GGUF-Datei", 0, 22, 266, 300, 20, 0)
+  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 289, 454, 30, 0)
+  gApp.modelBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 490, 289, 110, 30, ID_BROWSE_MODEL)
+  projectorLabel = _control("STATIC", "Projektor für Bild und Audio", 0, 22, 335, 300, 20, 0)
+  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 358, 454, 30, 0)
+  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 490, 358, 110, 30, ID_BROWSE_PROJECTOR)
+  backendLabel = _control("STATIC", "Backend · auto / cpu / vulkan / cuda / opencl", 0, 22, 402, 310, 20, 0)
+  gProfileUi.backend = _control("EDIT", "auto", WS_TABSTOP | 0x80, 22, 423, 142, 28, 0)
+  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 184, 423, 135, 27, ID_CPU)
+  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 344, 423, 144, 27, ID_DEMO)
+  gProfileUi.localFields = [localLabel, gApp.modelEdit, gApp.modelBrowse, projectorLabel, gApp.projectorEdit, gApp.projectorBrowse, backendLabel, gProfileUi.backend, gApp.cpuCheck, gApp.demoCheck]
+  endpointLabel = _control("STATIC", "API-Adresse · z. B. https://api.openai.com/v1", 0, 22, 266, 560, 20, 0)
+  gProfileUi.endpoint = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 289, 578, 30, 0)
+  remoteModelLabel = _control("STATIC", "Modell-ID beim Anbieter", 0, 22, 335, 280, 20, 0)
+  gProfileUi.remoteModel = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 358, 300, 30, 0)
+  keyLabel = _control("STATIC", "API-Schlüssel", 0, 344, 335, 275, 20, 0)
+  gProfileUi.apiKey = _control("EDIT", "", WS_TABSTOP | 0x80 | 0x20, 344, 358, 256, 30, 0)
+  envLabel = _control("STATIC", "Alternativ: Umgebungsvariable, z. B. OPENAI_API_KEY", 0, 22, 402, 320, 20, 0)
+  gProfileUi.keyEnvironment = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 423, 300, 30, 0)
+  gProfileUi.clearKey = _control("BUTTON", "Gespeicherten Schlüssel entfernen", WS_TABSTOP | 0x3, 344, 423, 260, 30, 0)
+  gProfileUi.remoteSampling = _control("BUTTON", "Sampling senden", WS_TABSTOP | 0x3, 22, 490, 153, 27, 0)
+  gProfileUi.remoteUsage = _control("BUTTON", "Tokenstatistik", WS_TABSTOP | 0x3, 22, 520, 153, 24, 0)
+  gProfileUi.remoteFields = [gProfileUi.remoteSampling, gProfileUi.remoteUsage, endpointLabel, gProfileUi.endpoint, remoteModelLabel, gProfileUi.remoteModel, keyLabel, gProfileUi.apiKey, envLabel, gProfileUi.keyEnvironment, gProfileUi.clearKey]
+  contextLabel = _control("STATIC", "Kontext", 0, 22, 468, 142, 20, 0)
+  gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 22, 489, 142, 28, 0)
+  gProfileUi.localFields = gProfileUi.localFields + [contextLabel, gApp.contextEdit]
+  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 468)
+  gApp.tempEdit = _tuningField("Temperatur", "0.0", 344, 468)
+  gApp.modelLoad = _control("BUTTON", "Profil speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 548, 220, 38, ID_LOAD_MODEL)
+  _control("BUTTON", "Speichern und als Standard", WS_TABSTOP | BS_OWNERDRAW, 255, 548, 252, 38, ID_PROFILE_DEFAULT)
   gLayout.buildingPage = 2
   gApp.tuning = TuningControls(
     _tuningField("GPU-Layer", "-1", 22, 191),
@@ -1234,6 +1756,7 @@ function _buildControls(hwnd)
   ShowWindow(gApp.stopButton, 0)
   ShowWindow(gApp.transcriptEdit, 0)
   _showSettings()
+  _refreshProfiles()
   _populateHubCatalog()
   _refreshInstalled()
   _refreshSidebar()
@@ -1246,22 +1769,20 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
-  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview
+  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
   height = size[1]
   if width < 960 then width = 960 end if
   if height < 620 then height = 620 end if
-  drawerWidth = 0
-  if gLayout.drawerOpen then drawerWidth = 350 end if
-  gLayout.drawerX = width - 350
-  mainRight = width - drawerWidth
+  gLayout.drawerX = 258
+  mainRight = width
   contentWidth = mainRight - 247 - 56
   contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
   composerTop = height - COMPOSER_TOP_OFFSET
   transcriptBottom = composerTop - 16
-  attached = gApp.mediaPath != "" or gApp.filePath != ""
+  attached = not gLayout.drawerOpen and (gApp.mediaPath != "" or gApp.filePath != "")
   if attached then
     labelTop = composerTop - 32
     previewTop = labelTop - 82
@@ -1281,38 +1802,78 @@ function _layout()
   MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
-  projectHeight = 86
-  chatHeight = height - 594
-  if chatHeight < 90 then chatHeight = 90 end if
-  MoveWindow(gNav.projectList, 16, 157, 213, projectHeight, true)
-  MoveWindow(gNav.chatList, 16, 362, 213, chatHeight, true)
-  MoveWindow(gApp.openButton, 16, height - 210, 103, 32, true)
-  MoveWindow(gApp.saveButton, 126, height - 210, 103, 32, true)
+  MoveWindow(gNav.newProjectButton, 16, 103, 213, 34, true)
+  MoveWindow(gNav.projectList, 16, 144, 213, 56, true)
+  MoveWindow(gNav.memoryButton, 16, 205, 213, 28, true)
+  MoveWindow(gApp.clearButton, 16, 268, 213, 34, true)
+  MoveWindow(gProfileUi.filterEdit, 16, 309, 213, 29, true)
+  MoveWindow(gNav.chatList, 16, 345, 213, height - 517, true)
+  MoveWindow(gProfileUi.chatCombo, 26, height - 89, 193, 176, true)
+  MoveWindow(gApp.openButton, 16, height - 160, 103, 32, true)
+  MoveWindow(gApp.saveButton, 126, height - 160, 103, 32, true)
   MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
   MoveWindow(gSpeedLabel, mainRight - 250, 28, 230, 25, true)
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
-    MoveWindow(item.hwnd, gLayout.drawerX + item.x, item.y, item.width, item.height, true)
+    x = gLayout.drawerX + item.x
+    y = item.y - 82
+    fieldWidth = item.width
+    if item.page == 0 or item.x < 0 then
+      y = item.y
+      if item.page == 0 then x = item.x end if
+      if item.page == 0 and item.x >= 125 then
+        x = 132
+        if item.x >= 228 then
+          x = 20
+          y += 84
+          if item.y == 96 then x = 20 y = 176 else x = 132 y = 176 end if
+        end if
+      end if
+      if item.x < 0 then y += 22 end if
+    else if item.width == 302 and item.page >= 3 then
+      fieldWidth = width - 330
+      if fieldWidth > 840 then fieldWidth = 840 end if
+    end if
+    MoveWindow(item.hwnd, x, y, fieldWidth, item.height, true)
   end for
   _scrollTranscript()
   InvalidateRect(gApp.hwnd, 0, false)
 end function
 
 function _showDrawerItems()
-  global gLayout, gApp, gNav
+  global gLayout, gApp, gNav, gProfileUi
+  remoteMode = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
     showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton)) and (gLayout.drawerPage != 5 or not footer) and (gLayout.drawerPage != 6 or not footer) and (gLayout.drawerPage != 7 or not footer)
-    if gLayout.drawerOpen and (item.page == gLayout.drawerPage or showCommon) then ShowWindow(item.hwnd, 5)
-    else ShowWindow(gLayout.drawerItems[i].hwnd, 0) end if
+    profilesPage = gLayout.drawerPage == 1 or gLayout.drawerPage == 2 or gLayout.drawerPage == 5
+    show = item.page == gLayout.drawerPage or showCommon or (item.x < 0 and profilesPage)
+    if item.hwnd == gApp.modelLoad and gLayout.drawerPage == 2 then show = true end if
+    if gLayout.drawerPage == 1 then
+      for each child in gProfileUi.localFields
+        if item.hwnd == child then show = not remoteMode end if
+      end for
+      for each child in gProfileUi.remoteFields
+        if item.hwnd == child then show = remoteMode end if
+      end for
+    end if
+    if gLayout.drawerOpen and show then ShowWindow(item.hwnd, 5)
+    else ShowWindow(item.hwnd, 0) end if
     if item.page == 0 then InvalidateRect(item.hwnd, 0, true) end if
   end for
 end function
 
 function _toggleDrawer()
-  global gLayout, gApp, gHub, gNav, gPrompt, gAccess
+  global gLayout, gApp, gHub, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
   gLayout.drawerOpen = not gLayout.drawerOpen
+  showChat = 5
+  if gLayout.drawerOpen then showChat = 0 end if
+  for each control in [gNav.newProjectButton, gNav.projectList, gNav.chatList, gNav.memoryButton, gApp.clearButton, gApp.openButton, gApp.saveButton, gApp.transcriptEdit, gApp.inputEdit, gApp.imageButton, gApp.audioButton, gApp.fileButton, gApp.statusLabel, gSpeedLabel, gApp.sendButton, gApp.stopButton, gProfileUi.chatCombo, gProfileUi.filterEdit]
+    ShowWindow(control, showChat)
+  end for
+  SetWindowTextW(gLayout.drawerButton, "Einstellungen")
+  if gLayout.drawerOpen then SetWindowTextW(gLayout.drawerButton, "Zurück zum Chat") end if
   _showDrawerItems()
   _layout()
   if gLayout.drawerOpen then
@@ -1323,7 +1884,12 @@ function _toggleDrawer()
     else if gLayout.drawerPage == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
     else if gLayout.drawerPage == 7 then _refreshModuleList() SetFocus(gAccess.moduleList)
     else SetFocus(gHub.installedCombo) end if
-  else SetFocus(gApp.inputEdit) end if
+  else
+    _showHistory()
+    _setBusy(_chatTurn(gWorkspace.activeChatId) is not void)
+    _showTurnStatus(gWorkspace.activeChatId)
+    SetFocus(gApp.inputEdit)
+  end if
 end function
 
 function _selectDrawerPage(page)
@@ -1379,8 +1945,6 @@ function _applyRightsControls()
   end for
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
-  rebuilt = try(_rebuildTools())
-  if typeof(rebuilt) == "error" then return rebuilt end if
   return true
 end function
 
@@ -1398,8 +1962,6 @@ function _changeFolderGrant(writing)
   if writing then policy.setTool("write_allowed_file", true) end if
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
-  rebuilt = try(_rebuildTools())
-  if typeof(rebuilt) == "error" then return rebuilt end if
   _syncRightsControls()
   return true
 end function
@@ -1413,8 +1975,6 @@ function _removeFolderGrant()
   if typeof(removed) == "error" then return removed end if
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
-  rebuilt = try(_rebuildTools())
-  if typeof(rebuilt) == "error" then return rebuilt end if
   _syncRightsControls()
   return true
 end function
@@ -1455,8 +2015,6 @@ function _toggleModuleTool()
   if typeof(setTool) == "error" then return setTool end if
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
-  rebuilt = try(_rebuildTools())
-  if typeof(rebuilt) == "error" then return rebuilt end if
   _refreshModuleList()
   SendMessageW(gAccess.moduleList, LB_SETCURSEL, index, 0)
   return true
@@ -1511,7 +2069,7 @@ function _refreshInstalled()
 end function
 
 function _selectInstalled()
-  global gApp, gHub
+  global gApp, gHub, gProfileUi
   selected = SendMessageW(gHub.installedCombo, CB_GETCURSEL, 0, 0)
   if selected < 0 or selected >= len(gHub.installedPaths) then _error("Noch kein Modell installiert.") return end if
   model = gHub.installedPaths[selected]
@@ -1524,12 +2082,12 @@ function _selectInstalled()
       if strings.startsWith(lower, "mmproj") and strings.endsWith(lower, ".gguf") then projector = paths.join(folder, names[i]) break end if
     end for
   end if
+  _editProfile("")
+  SetWindowTextW(gProfileUi.nameEdit, paths.fileName(model))
   SetWindowTextW(gApp.modelEdit, model)
   SetWindowTextW(gApp.projectorEdit, projector)
-  saved = try(_saveAppSettings())
-  if typeof(saved) == "error" then _status(saved.message) end if
   _selectDrawerPage(1)
-  _status("Modell ausgewählt. Mit 'Modell laden' aktivieren.")
+  _status("Modell ausgewählt. Speichere das neue Profil.")
 end function
 
 function _downloadHubWorker(request)
@@ -1589,7 +2147,6 @@ function _startHubDownload()
     else _status("Download wird abgebrochen ...") end if
     return
   end if
-  if gApp.busy then _error("Bitte Chat-Antwort abwarten.") return end if
   repo = strings.trim(_readText(gHub.repoEdit))
   filename = strings.trim(_readText(gHub.fileEdit))
   projector = strings.trim(_readText(gHub.projectorEdit))
@@ -1680,12 +2237,10 @@ function _handleHubEvent(event)
     projector = event.message
     if event.kind == "partial" then projector = "" end if
     SetWindowTextW(gApp.projectorEdit, projector)
-    saved = try(_saveAppSettings())
-    if typeof(saved) == "error" then _status(saved.message) end if
     _refreshInstalled()
     _selectDrawerPage(1)
     if event.kind == "partial" then _status("Modell geladen; Projektor fehlgeschlagen: " + event.message)
-    else _status("Download fertig. Modell laden, um zu chatten.") end if
+    else _status("Download fertig. Wähle die Datei für ein Modellprofil aus.") end if
   end if
 end function
 
@@ -1734,7 +2289,10 @@ function _pollHub()
     if gHub.previewWarning then button = "Trotzdem herunterladen" end if
   end if
   SetWindowTextW(gHub.downloadButton, button)
-  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) return end if
+  if gApp.closing then
+    if gApp.worker is void then DestroyWindow(gApp.hwnd) end if
+    return
+  end if
   if gApp.smokeMode == "--smoke-hub" or gApp.smokeMode == "--smoke-hub-preview" then
     if gApp.smokeMode == "--smoke-hub-preview" then
       fs.writeAllText(gApp.smokeOutput, _readText(gHub.previewEdit))
@@ -1765,43 +2323,58 @@ end function
 
 function _listProjectFiles(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("list_project_files") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  if not _toolPolicy().allows("list_project_files") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   relative = call.get("directory")
   if relative is void then relative = "" end if
-  return gWorkspace.listProjectFiles(_currentProjectId(), relative)
+  return gWorkspace.listProjectFiles(_toolProjectId(), relative)
 end function
 
 function _readProjectFile(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("read_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
-  return gWorkspace.readProjectFile(_currentProjectId(), call.get("path"))
+  if not _toolPolicy().allows("read_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.readProjectFile(_toolProjectId(), call.get("path"))
 end function
 
 function _writeProjectFile(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("write_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
-  return gWorkspace.writeProjectFile(_currentProjectId(), call.get("path"), call.get("content"))
+  if not _toolPolicy().allows("write_project_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.writeProjectFile(_toolProjectId(), call.get("path"), call.get("content"))
 end function
 
 function _searchProjectChats(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("search_project_chats") then return error(1788, "Werkzeug im Chat gesperrt.") end if
-  return gWorkspace.searchChats(_currentProjectId(), call.get("query"), gWorkspace.activeChatId)
+  if not _toolPolicy().allows("search_project_chats") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.searchChats(_toolProjectId(), call.get("query"), _toolChatId())
 end function
 
 function _readProjectMemory(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("read_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
-  return gWorkspace.readMemory(_currentProjectId())
+  if not _toolPolicy().allows("read_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  return gWorkspace.readMemory(_toolProjectId())
 end function
 
 function _writeProjectMemory(call)
   global gWorkspace
-  if not gWorkspace.activePolicy().allows("write_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
+  if not _toolPolicy().allows("write_project_memory") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   content = call.get("content")
-  saved = try(gWorkspace.writeMemory(_currentProjectId(), content))
+  saved = try(gWorkspace.writeMemory(_toolProjectId(), content))
   if typeof(saved) == "error" then return saved end if
   return "Projektgedächtnis gespeichert."
+end function
+
+function _toolProjectId()
+  global gInference
+  return gInference.running.projectId
+end function
+
+function _toolChatId()
+  global gInference
+  return gInference.running.chatId
+end function
+
+function _toolPolicy()
+  global gInference
+  return gInference.running.policy
 end function
 
 function _currentProjectId()
@@ -1813,7 +2386,7 @@ end function
 
 function _listAllowedFiles(call)
   global gWorkspace
-  policy = gWorkspace.activePolicy()
+  policy = _toolPolicy()
   if not policy.allows("list_allowed_files") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   relative = call.get("directory")
   if relative is void then relative = "" end if
@@ -1822,25 +2395,26 @@ end function
 
 function _readAllowedFile(call)
   global gWorkspace
-  policy = gWorkspace.activePolicy()
+  policy = _toolPolicy()
   if not policy.allows("read_allowed_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   return policy.readFolderFile(toNumber(call.get("folder")), call.get("path"))
 end function
 
 function _writeAllowedFile(call)
   global gWorkspace
-  policy = gWorkspace.activePolicy()
+  policy = _toolPolicy()
   if not policy.allows("write_allowed_file") then return error(1788, "Werkzeug im Chat gesperrt.") end if
   return policy.writeFolderFile(toNumber(call.get("folder")), call.get("path"), call.get("content"))
 end function
 
 function _runModuleTool(call)
-  global gWorkspace, gInstalledModules
-  policy = gWorkspace.activePolicy()
+  global gInference
+  installed = gInference.running.modules
+  policy = _toolPolicy()
   if not policy.allows(call.name) then return error(1788, "Modulwerkzeug im Chat gesperrt.") end if
-  if len(gInstalledModules) > 0 then
-    for i = 0 to len(gInstalledModules) - 1
-      module = gInstalledModules[i]
+  if len(installed) > 0 then
+    for i = 0 to len(installed) - 1
+      module = installed[i]
       definition = module.tool(call.name)
       if definition is not void then
         if not policy.allowsModule(module.id) then return error(1788, "Modul im Chat gesperrt.") end if
@@ -1873,14 +2447,13 @@ function _runModuleTool(call)
   return error(1789, "Modulwerkzeug nicht installiert.")
 end function
 
-function _rebuildTools()
-  global gApp, gWorkspace, gInstalledModules
-  if gApp.conversation is void then return true end if
-  conversation = gApp.conversation
+function _setupTurnTools(conversation, turn)
   conversation.tools.clear()
-  policy = gWorkspace.activePolicy()
+  if conversation.profile == "qwen3asr" or conversation.profile == "remote" then return true end if
+  policy = turn.policy
+  installed = turn.modules
   toolsToAdd = []
-  if _currentProjectId() != "" then toolsToAdd = [
+  if turn.projectId != "" then toolsToAdd = [
     ["list_project_files", "List files in the selected project folder. Use a relative directory path; empty lists the root.", [chat.TypedParameter("directory", "Relative directory, or empty for project root", false, "string")], _listProjectFiles],
     ["read_project_file", "Read a UTF-8 text file in the selected project folder, up to 64 KB. Only relative paths allowed.", [chat.TypedParameter("path", "Relative file path", true, "string")], _readProjectFile],
     ["write_project_file", "Create or replace a UTF-8 text file in the selected project folder, up to 64 KB.", [chat.TypedParameter("path", "Relative file path", true, "string"), chat.TypedParameter("content", "Complete UTF-8 file content", true, "string")], _writeProjectFile],
@@ -1910,9 +2483,9 @@ function _rebuildTools()
       end if
     end for
   end if
-  if len(gInstalledModules) > 0 then
-    for i = 0 to len(gInstalledModules) - 1
-      module = gInstalledModules[i]
+  if len(installed) > 0 then
+    for i = 0 to len(installed) - 1
+      module = installed[i]
       if policy.allowsModule(module.id) then
         for j = 0 to len(module.tools) - 1
           spec = module.tools[j]
@@ -1941,8 +2514,11 @@ function _rebuildTools()
 end function
 
 function _settingsFromControls()
-  global gApp, gPrompt
-  settings = gApp.settings
+  global gApp, gPrompt, gProfileUi
+  settings = cfg.Settings.defaults()
+  settings.chatProfile = gApp.settings.chatProfile
+  settings.maxToolArgumentChars = gApp.settings.maxToolArgumentChars
+  settings.maxToolResultChars = gApp.settings.maxToolResultChars
   settings.modelPath = strings.trim(_readText(gApp.modelEdit))
   settings.projectorPath = strings.trim(_readText(gApp.projectorEdit))
   settings.contextTokens = toNumber(strings.trim(_readText(gApp.contextEdit)))
@@ -1966,46 +2542,51 @@ function _settingsFromControls()
   settings.reasoningMode = "auto"
   if reasoningIndex == 1 then settings.reasoningMode = "off" end if
   if reasoningIndex == 2 then settings.reasoningMode = "on" end if
-  settings.requireGpu = backends.availableGpu() != "" and SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
-  if settings.requireGpu then
-    settings.backend = "auto"
-    if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
+  if SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1 then
+    settings.remoteEndpoint = strings.trim(_readText(gProfileUi.endpoint))
+    settings.remoteModel = strings.trim(_readText(gProfileUi.remoteModel))
+    settings.keyEnvironment = strings.trim(_readText(gProfileUi.keyEnvironment))
+    settings.remoteSampling = SendMessageW(gProfileUi.remoteSampling, BM_GETCHECK, 0, 0) == 1
+    settings.remoteUsage = SendMessageW(gProfileUi.remoteUsage, BM_GETCHECK, 0, 0) == 1
+    settings.projectorPath = ""
+    if settings.remoteEndpoint == "" then return error(1784, "Bitte eine API-Adresse eingeben.") end if
+    endpoint = try(remote.endpoint(settings.remoteEndpoint))
+    if typeof(endpoint) == "error" then return endpoint end if
+    if settings.remoteEndpoint == gApp.settings.remoteEndpoint then settings.protectedApiKey = gApp.settings.protectedApiKey end if
+    key = strings.trim(_readText(gProfileUi.apiKey))
+    if SendMessageW(gProfileUi.clearKey, BM_GETCHECK, 0, 0) == 1 then settings.protectedApiKey = ""
+    else if key != "" then
+      cipher = try(remote.protectKey(key))
+      if typeof(cipher) == "error" then return cipher end if
+      settings.protectedApiKey = cipher
+    end if
   else
-    settings.backend = "cpu"
-    settings.gpuLayers = 0
+    settings.backend = strings.toLowerAscii(strings.trim(_readText(gProfileUi.backend)))
+    if settings.backend != "auto" and settings.backend != "cpu" and settings.backend != backends.availableGpu() then return error(1784, "Dieses Programm enthält den GPU-Backend " + settings.backend + " nicht.") end if
+    settings.requireGpu = backends.availableGpu() != "" and settings.backend != "cpu" and SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
+    if settings.requireGpu then
+      if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
+    else
+      settings.backend = "cpu"
+      settings.gpuLayers = 0
+    end if
   end if
-  return try(settings.validate())
+  valid = try(settings.validate())
+  if typeof(valid) == "error" then return valid end if
+  return settings
 end function
 
 function _applyPromptControls()
-  global gApp, gPrompt
-  prompt = _readText(gPrompt.systemEdit)
-  if len(prompt) > 16000 then return error(1784, "System-Prompt darf höchstens 16000 Zeichen enthalten.") end if
-  selected = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
-  mode = "auto"
-  if selected == 1 then mode = "off" end if
-  if selected == 2 then mode = "on" end if
-  if gApp.conversation is not void and gApp.conversation.profile != "qwen35" and mode != "auto" then return error(1785, "Dieses Modell unterstützt die Reasoning-Wahl nicht.") end if
-  gApp.settings.systemPrompt = prompt
-  gApp.settings.reasoningMode = mode
-  if strings.trim(_readText(gApp.modelEdit)) != "" then
-    saved = try(_persistAppSettings())
-    if typeof(saved) == "error" then return saved end if
+  global gApp, gPrompt, gProfileUi
+  if _readText(gApp.modelEdit) == "" and _readText(gApp.projectorEdit) == "" and _readText(gProfileUi.endpoint) == "" then
+    gApp.settings.systemPrompt = _readText(gPrompt.systemEdit)
+    index = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
+    gApp.settings.reasoningMode = "auto"
+    if index == 1 then gApp.settings.reasoningMode = "off" end if
+    if index == 2 then gApp.settings.reasoningMode = "on" end if
+    return true
   end if
-  if gApp.conversation is not void then
-    gApp.conversation.settings.systemPrompt = prompt
-    gApp.conversation.settings.reasoningMode = mode
-  end if
-  return true
-end function
-
-function _saveAppSettings()
-  global gApp
-  if gApp.smokeOutput != "" and gApp.smokeMode != "--smoke-appdata" then return true end if
-  if strings.trim(_readText(gApp.modelEdit)) == "" then return true end if
-  valid = try(_settingsFromControls())
-  if typeof(valid) == "error" then return valid end if
-  return _persistAppSettings()
+  return _saveProfile(false)
 end function
 
 function _persistAppSettings()
@@ -2029,71 +2610,30 @@ function _persistAppSettings()
 end function
 
 function _setBusy(busy)
-  global gApp, gNav, gWorkspace, gPrompt, gAccess
+  global gApp, gLayout
   gApp.busy = busy
   EnableWindow(gApp.sendButton, not busy)
-  EnableWindow(gApp.modelLoad, not busy)
+  EnableWindow(gApp.stopButton, busy)
   EnableWindow(gApp.saveButton, not busy)
-  EnableWindow(gApp.openButton, not busy)
-  EnableWindow(gApp.clearButton, not busy)
-  EnableWindow(gApp.modelEdit, not busy)
-  EnableWindow(gApp.modelBrowse, not busy)
-  EnableWindow(gApp.cpuCheck, not busy and backends.availableGpu() != "")
-  EnableWindow(gApp.contextEdit, not busy)
-  EnableWindow(gApp.maxEdit, not busy)
-  EnableWindow(gApp.tempEdit, not busy)
-  EnableWindow(gApp.projectorEdit, not busy)
-  EnableWindow(gApp.projectorBrowse, not busy)
-  EnableWindow(gApp.settingsButton, not busy)
+  EnableWindow(gApp.openButton, gApp.worker is void)
   EnableWindow(gApp.imageButton, not busy)
   EnableWindow(gApp.audioButton, not busy)
   EnableWindow(gApp.fileButton, not busy)
-  EnableWindow(gApp.demoCheck, not busy)
-  EnableWindow(gNav.projectList, not busy)
-  EnableWindow(gNav.chatList, not busy)
-  EnableWindow(gNav.newProjectButton, not busy)
-  EnableWindow(gNav.memoryButton, not busy and gWorkspace.activeProjectId != "")
-  EnableWindow(gNav.memoryEdit, not busy)
-  EnableWindow(gNav.saveMemoryButton, not busy)
-  EnableWindow(gPrompt.systemEdit, not busy)
-  EnableWindow(gPrompt.applyButton, not busy)
-  for i = 0 to len(gAccess.toggles) - 1
-    EnableWindow(gAccess.toggles[i][1], not busy)
-  end for
-  EnableWindow(gAccess.apply, not busy)
-  EnableWindow(gAccess.addRead, not busy)
-  EnableWindow(gAccess.addWrite, not busy)
-  EnableWindow(gAccess.removeFolder, not busy)
-  EnableWindow(gAccess.install, not busy)
-  EnableWindow(gAccess.toggleModule, not busy)
-  if gApp.conversation is void then EnableWindow(gPrompt.reasoningCombo, not busy)
-  else EnableWindow(gPrompt.reasoningCombo, not busy and gApp.conversation.profile == "qwen35") end if
-  EnableWindow(gApp.tuning.gpuLayers, not busy)
-  EnableWindow(gApp.tuning.batch, not busy)
-  EnableWindow(gApp.tuning.threads, not busy)
-  EnableWindow(gApp.tuning.topK, not busy)
-  EnableWindow(gApp.tuning.topP, not busy)
-  EnableWindow(gApp.tuning.seed, not busy)
-  EnableWindow(gApp.tuning.repeatPenalty, not busy)
-  EnableWindow(gApp.tuning.timeout, not busy)
-  EnableWindow(gApp.tuning.stopSequences, not busy)
-  EnableWindow(gApp.tuning.contextOverflow, not busy)
-  EnableWindow(gApp.tuning.maxToolCalls, not busy)
-  EnableWindow(gApp.tuning.maxSummaryChars, not busy)
-  EnableWindow(gApp.stopButton, busy)
+  if gLayout.drawerOpen then return end if
   if busy then ShowWindow(gApp.sendButton, 0) ShowWindow(gApp.stopButton, 5)
   else ShowWindow(gApp.stopButton, 0) ShowWindow(gApp.sendButton, 5) end if
 end function
 
 function _loadModel()
-  global gApp, gLayout, gHub, gWorkspace, gPrompt
-  if gApp.busy then return end if
+  global gApp, gLayout, gHub, gWorkspace, gPrompt, gInference
+  if gApp.worker is not void then return end if
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
   savedPrevious = try(_autosaveChat())
   if typeof(savedPrevious) == "error" then _error(savedPrevious.message) return end if
   valid = try(_settingsFromControls())
   if typeof(valid) == "error" then _error(valid.message) return end if
-  if not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
+  gApp.settings = valid
+  if gApp.settings.remoteEndpoint == "" and not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
   _status("Modell wird geladen ...")
   UpdateWindow(gApp.hwnd)
   if gApp.conversation is not void then gApp.conversation.close() end if
@@ -2102,43 +2642,20 @@ function _loadModel()
   opened = try(chat.Chat.open(gApp.settings))
   if typeof(opened) == "error" then _error(opened.message) return end if
   gApp.conversation = opened
-  installedProjects = try(_rebuildTools())
-  if typeof(installedProjects) == "error" then opened.close() gApp.conversation = void _error(installedProjects.message) return end if
-  gApp.agent = chat.Agent.create(opened)
-  EnableWindow(gPrompt.reasoningCombo, opened.profile == "qwen35")
-  gApp.mediaPath = ""
-  gApp.filePath = ""
-  _updatePendingLabel()
-  gApp.transcript = ""
-  SetWindowTextW(gApp.transcriptEdit, "")
-  ShowWindow(gApp.transcriptEdit, 0)
-  _updateSpeedLabel()
-  if gWorkspace.activeChatId != "" then
-    location = gWorkspace.chatPath(gWorkspace.activeChatId)
-    if typeof(location) == "string" and fs.isFile(location) then
-      restored = try(opened.restore(location))
-      if typeof(restored) == "error" then
-        gWorkspace.activeChatId = ""
-        persisted = try(gWorkspace.save())
-        _refreshSidebar()
-        _updateSpeedLabel()
-        _status("Chat konnte mit diesem Modell nicht geöffnet werden: " + restored.message)
-      else _showHistory() end if
-    end if
-  end if
+  gInference.boundChatId = ""
+  gInference.modelKey = _runtimeKey(gApp.settings)
+  _showHistory()
   _status("Geladen: " + opened.model.device + " / " + opened.profile)
-  saved = try(_saveAppSettings())
-  if typeof(saved) == "error" then _status("Modell geladen; Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
+  saved = try(_persistAppSettings())
   if gLayout.drawerOpen then _toggleDrawer() end if
   SetFocus(gApp.inputEdit)
 end function
 
 function _attachMedia(kind, path)
   global gApp
-  if gApp.conversation is void then return error(1785, "Bitte zuerst ein Modell laden.") end if
-  if gApp.settings.projectorPath == "" then return error(1785, "Fuer Bild und Audio zuerst einen passenden Projektor waehlen und das Modell neu laden.") end if
-  if kind == "image" and not gApp.conversation.model.supportsVision() then return error(1785, "Dieses Modell unterstuetzt keine Bilder.") end if
-  if kind == "audio" and not gApp.conversation.model.supportsAudio() then return error(1785, "Dieses Modell unterstuetzt kein Audio.") end if
+  settings = try(_activeModelSettings())
+  if typeof(settings) == "error" then return settings end if
+  if settings.projectorPath == "" then return error(1785, "Für Bild und Audio braucht das lokale Modellprofil einen passenden Projektor.") end if
   if path != "" then
     if not fs.exists(path) then return error(1785, "Anhang nicht gefunden: " + path) end if
     gApp.mediaPath = path
@@ -2151,9 +2668,8 @@ end function
 
 function _attachFile(path)
   global gApp
-  if gApp.conversation is void then return error(1785, "Bitte zuerst ein Modell laden.") end if
   if not fs.isFile(path) then return error(1785, "Datei nicht gefunden: " + path) end if
-  if _isImageFile(path) and gApp.settings.projectorPath != "" and gApp.conversation.model.supportsVision() then return _attachMedia("image", path) end if
+  if _isImageFile(path) then return _attachMedia("image", path) end if
   gApp.filePath = path
   gApp.mediaPath = ""
   _updatePendingLabel()
@@ -2191,36 +2707,78 @@ function _fileExcerpt(path)
   return content
 end function
 
+function _runtimeKey(settings)
+  return json.stringify(json.array([json.string(settings.modelPath), json.string(settings.projectorPath), json.string(settings.backend), json.number(settings.gpuLayers), json.bool(settings.requireGpu), json.number(settings.contextTokens), json.number(settings.batchTokens), json.number(settings.threads), json.string(settings.chatProfile), json.string(settings.reasoningMode)]))
+end function
+
+function _prepareTurn(turn)
+  global gApp, gInference, gWorkspace
+  settings = turn.settings
+  key = _runtimeKey(settings)
+  if gApp.conversation is void or gInference.modelKey != key then
+    if gApp.conversation is not void then gApp.conversation.close() end if
+    gApp.conversation = void
+    gInference.boundChatId = ""
+    opened = try(chat.Chat.open(settings))
+    if typeof(opened) == "error" then return opened end if
+    gApp.conversation = opened
+    gInference.modelKey = key
+  end if
+  conversation = gApp.conversation
+  conversation.settings = settings
+  configured = try(conversation.session.configure(settings.timeoutMs, settings.stopSequences))
+  if typeof(configured) == "error" then return configured end if
+  if gInference.boundChatId != turn.chatId then
+    gInference.boundChatId = ""
+    location = try(gWorkspace.chatPath(turn.chatId))
+    if typeof(location) == "error" then return location end if
+    restored = true
+    if fs.isFile(location) then restored = try(conversation.restore(location))
+    else restored = try(conversation.reset()) end if
+    if typeof(restored) == "error" then return restored end if
+    gInference.boundChatId = turn.chatId
+  end if
+  installed = try(_setupTurnTools(conversation, turn))
+  if typeof(installed) == "error" then return installed end if
+  gApp.agent = chat.Agent.create(conversation)
+  return gApp.agent
+end function
+
 function _worker(request)
+  turn = request[0]
+  events = request[1]
+  agent = try(_prepareTurn(turn))
+  if typeof(agent) == "error" then events.Send(chat.AgentEvent("error", agent.message, void, void, void)) return agent end if
+  if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
   paths = []
-  if request.mediaPath != "" then paths = [request.mediaPath] end if
+  if turn.mediaPath != "" then paths = [turn.mediaPath] end if
   filePaths = []
-  if request.filePath != "" then filePaths = [request.filePath] end if
-  started = try(request.agent.beginMediaStreamWithAttachments(request.text, paths, request.displayText, filePaths))
-  if typeof(started) == "error" then request.events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
+  if turn.filePath != "" then filePaths = [turn.filePath] end if
+  started = try(agent.beginMediaStreamWithAttachments(turn.text, paths, turn.displayText, filePaths))
+  if typeof(started) == "error" then events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
   while true
     if threadStopRequested() then
-      request.agent.cancelStream()
-      request.events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+      agent.cancelStream()
+      events.Send(chat.AgentEvent("cancelled", "", void, void, void))
       return true
     end if
-    event = try(request.agent.nextEvent())
+    event = try(agent.nextEvent())
     if threadStopRequested() then
-      request.agent.cancelStream()
-      request.events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+      agent.cancelStream()
+      events.Send(chat.AgentEvent("cancelled", "", void, void, void))
       return true
     end if
-    if typeof(event) == "error" then request.events.Send(chat.AgentEvent("error", event.message, void, void, void)) return event end if
-    request.events.Send(event)
+    if typeof(event) == "error" then events.Send(chat.AgentEvent("error", event.message, void, void, void)) return event end if
+    events.Send(event)
     if event.kind == "done" then return true end if
   end while
 end function
 
 function _send()
-  global gApp, gHub, gWorkspace
-  if gApp.busy then return end if
-  if gHub.downloading then _error("Bitte Download abwarten.") return end if
-  if gApp.agent is void then _error("Bitte zuerst ein Modell laden.") return end if
+  global gApp, gWorkspace, gInference, gInstalledModules
+  if gApp.busy or gApp.closing then return end if
+  settings = try(_activeModelSettings())
+  if typeof(settings) == "error" then _error(settings.message) return end if
   text = strings.trim(_readText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
   if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error("Anhang nicht gefunden: " + gApp.mediaPath) return end if
@@ -2241,48 +2799,301 @@ function _send()
     else modelText = text + "\n\nDatei " + fileName + ":\n" + excerpt end if
   end if
   if not chat._safeContent(modelText) then _error("Die Nachricht oder Datei enthält reservierte Modell-Steuerzeichen.") return end if
+  oldDraft = _draftKey()
   if gWorkspace.activeChatId == "" then
+    if gApp.smokeOutput == "" then
+      savedProfiles = try(_saveProfilesForChat())
+      if typeof(savedProfiles) == "error" then _error(savedProfiles.message) return end if
+    end if
     title = strings.replaceAll(text, "\n", " ")
     if len(title) > 48 then title = strings.substr(title, 0, 48) + "…" end if
-    created = try(gWorkspace.newChat(title))
+    created = try(gWorkspace.newChat(title, _defaultModelId()))
     if typeof(created) == "error" then _error(created.message) return end if
-    _refreshSidebar()
-    installed = try(_rebuildTools())
-    if typeof(installed) == "error" then _error(installed.message) return end if
   end if
-  events = try(channels.Channel.new(256))
-  if typeof(events) == "error" then _error(events.message) return end if
-  request = RunRequest(gApp.agent, modelText, text, gApp.mediaPath, gApp.filePath, events)
-  worker = Thread(_worker, "MiniLLMGui-inference")
-  if not worker.Start(request) then events.Dispose() _error("Inferenz-Thread konnte nicht starten.") return end if
-  gApp.events = events
-  gApp.worker = worker
-  _append("DU\r\n" + text + "\r\n")
-  if gApp.mediaPath != "" then
-    kind = "audio"
-    if _isImageFile(gApp.mediaPath) then kind = "image" end if
-    _appendAttachment(gApp.mediaPath, kind)
+  id = gWorkspace.activeChatId
+  record = gWorkspace.findChat(id)
+  if record.modelId == "" then
+    profile = _chatModel(id)
+    if profile is not void then
+      record.modelId = profile.id
+      saved = try(gWorkspace.save())
+      if typeof(saved) == "error" then record.modelId = "" _error(saved.message) return end if
+    end if
   end if
-  if gApp.filePath != "" then _appendAttachment(gApp.filePath, "file") end if
-  _append("\r\nMINILLM\r\n")
-  gApp.responseStart = len(gApp.transcript)
-  gApp.mediaPath = ""
-  gApp.filePath = ""
-  _updatePendingLabel()
-  SetWindowTextW(gApp.inputEdit, "")
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules)
+  gInference.pending.add(turn)
+  gInference.outcomes.remove(id)
+  gInference.drafts.remove(oldDraft)
+  _restoreDraft()
+  _paintTurn(turn)
   _setBusy(true)
-  _status("Generierung läuft ...")
+  _refreshSidebar()
+  _showTurnStatus(id)
+  _startNextTurn()
+end function
+
+function _defaultModelId()
+  global gProfiles, gProfileUi
+  if gProfiles.find(gProfileUi.chosenId) is not void then return gProfileUi.chosenId end if
+  return gProfiles.defaultId
+end function
+
+function _chatModel(id)
+  global gProfiles, gWorkspace
+  record = gWorkspace.findChat(id)
+  if record is not void then
+    if record.modelId != "" then return gProfiles.find(record.modelId) end if
+    location = try(gWorkspace.chatPath(id))
+    if typeof(location) == "string" and fs.isFile(location) then
+      history = try(chat.readHistory(location))
+      if typeof(history) == "error" then return end if
+      for each profile in gProfiles.entries
+        if profile.settings.modelPath == history.modelPath then return profile end if
+      end for
+      return
+    end if
+  end if
+  return gProfiles.find(_defaultModelId())
+end function
+
+function _syncChatModel()
+  global gProfiles, gProfileUi, gWorkspace
+  if gProfileUi.chatCombo == 0 then return end if
+  record = gWorkspace.findChat(gWorkspace.activeChatId)
+  selected = _chatModel(gWorkspace.activeChatId)
+  index = -1
+  if selected is not void and len(gProfiles.entries) > 0 then
+    for i = 0 to len(gProfiles.entries) - 1
+      if gProfiles.entries[i].id == selected.id then index = i break end if
+    end for
+  end if
+  SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
+  EnableWindow(gProfileUi.chatCombo, record is void and len(gProfiles.entries) > 0)
+end function
+
+function _refreshProfiles()
+  global gProfiles, gProfileUi
+  SendMessageW(gProfileUi.listBox, LB_RESETCONTENT, 0, 0)
+  SendMessageW(gProfileUi.chatCombo, CB_RESETCONTENT, 0, 0)
+  selected = -1
+  index = 0
+  for each profile in gProfiles.entries
+    suffix = " · lokal"
+    if profile.settings.remoteEndpoint != "" then suffix = " · remote" end if
+    label = profile.name + suffix
+    if profile.id == gProfiles.defaultId then label = "★ " + label end if
+    SendMessageTextW(gProfileUi.listBox, LB_ADDSTRING, 0, label)
+    SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, profile.name)
+    if profile.id == gProfileUi.editingId then selected = index end if
+    index += 1
+  end for
+  SendMessageW(gProfileUi.listBox, LB_SETCURSEL, selected, 0)
+  _syncChatModel()
+end function
+
+function _editProfile(id)
+  global gApp, gProfiles, gProfileUi
+  profile = gProfiles.find(id)
+  gProfileUi.editingId = id
+  if profile is void then
+    gApp.settings = cfg.Settings.defaults()
+    SetWindowTextW(gProfileUi.nameEdit, "")
+  else
+    gApp.settings = cfg.Settings.fromJson(profile.settings.toJson())
+    SetWindowTextW(gProfileUi.nameEdit, profile.name)
+  end if
+  _showSettings()
+  _refreshProfiles()
+  _showDrawerItems()
+end function
+
+function _selectProfile()
+  global gProfiles, gProfileUi
+  index = SendMessageW(gProfileUi.listBox, LB_GETCURSEL, 0, 0)
+  if index >= 0 and index < len(gProfiles.entries) then _editProfile(gProfiles.entries[index].id) end if
+end function
+
+function _saveProfile(makeDefault)
+  global gApp, gProfiles, gProfileUi, gWorkspace
+  settings = try(_settingsFromControls())
+  if typeof(settings) == "error" then return settings end if
+  name = strings.trim(_readText(gProfileUi.nameEdit))
+  if name == "" or len(name) > 80 then return error(1784, "Bitte einen Profilnamen mit bis zu 80 Zeichen eingeben.") end if
+  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, "GGUF-Datei nicht gefunden.") end if
+  previous = gProfiles.find(gProfileUi.editingId)
+  if previous is not void and previous.settings.modelPath != settings.modelPath then
+    if _profileInUse(previous) then return error(1784, "Dieses Profil gehört zu bestehenden Chats. Lege für ein anderes Modell ein neues Profil an.") end if
+  end if
+  id = gProfileUi.editingId
+  if id == "" then id = uuid.v4() end if
+  saved = try(gProfiles.put(profiles.ModelProfile(id, name, settings), makeDefault))
+  if typeof(saved) == "error" then return saved end if
+  gProfileUi.editingId = id
+  gApp.settings = settings
+  _showSettings()
+  if makeDefault or gProfileUi.chosenId == "" then gProfileUi.chosenId = id end if
+  _refreshProfiles()
+  if makeDefault then _status("Standardmodell gespeichert.") else _status("Modellprofil gespeichert.") end if
+  return true
+end function
+
+function _profileInUse(profile)
+  global gWorkspace
+  for each record in gWorkspace.chats
+    if record.modelId == profile.id then return true end if
+    if record.modelId != "" then continue end if
+    path = try(gWorkspace.chatPath(record.id))
+    if typeof(path) != "string" or not fs.isFile(path) then continue end if
+    history = try(chat.readHistory(path))
+    if typeof(history) != "error" and history.modelPath == profile.settings.modelPath then return true end if
+  end for
+  return false
+end function
+
+function _deleteProfile()
+  global gProfiles, gProfileUi, gApp
+  profile = gProfiles.find(gProfileUi.editingId)
+  if profile is void then return true end if
+  if _profileInUse(profile) then return error(1784, "Dieses Profil wird noch von Chats verwendet.") end if
+  confirmed = MessageBoxW(gApp.hwnd, "Modellprofil „" + profile.name + "“ löschen?", "Profil löschen", 0x134)
+  if confirmed != 6 then return true end if
+  oldEntries = gProfiles.entries
+  oldDefault = gProfiles.defaultId
+  kept = []
+  for each item in oldEntries
+    if item.id != profile.id then kept = kept + [item] end if
+  end for
+  gProfiles.entries = kept
+  if oldDefault == profile.id then
+    gProfiles.defaultId = ""
+    if len(kept) > 0 then gProfiles.defaultId = kept[0].id end if
+  end if
+  saved = try(gProfiles.save())
+  if typeof(saved) == "error" then
+    gProfiles.entries = oldEntries
+    gProfiles.defaultId = oldDefault
+    return saved
+  end if
+  if gProfileUi.chosenId == profile.id then gProfileUi.chosenId = gProfiles.defaultId end if
+  _editProfile(gProfiles.defaultId)
+  _status("Modellprofil gelöscht.")
+  return true
+end function
+
+function _saveProfilesForChat()
+  global gProfiles
+  if fs.isFile(gProfiles.path) then return true end if
+  return gProfiles.save()
+end function
+
+function _activeModelSettings()
+  global gWorkspace
+  profile = _chatModel(gWorkspace.activeChatId)
+  if profile is void then return error(1784, "Für diesen Chat fehlt ein passendes Modellprofil. Lege es in den Einstellungen an.") end if
+  return cfg.Settings.fromJson(profile.settings.toJson())
+end function
+
+function _paintTurn(turn)
+  _append("DU\r\n" + turn.displayText + "\r\n")
+  if turn.mediaPath != "" then
+    kind = "audio"
+    if _isImageFile(turn.mediaPath) then kind = "image" end if
+    _appendAttachment(turn.mediaPath, kind)
+  end if
+  if turn.filePath != "" then _appendAttachment(turn.filePath, "file") end if
+  _append("\r\nMINILLM\r\n")
+  for each event in turn.journal.toArray()
+    _handleEvent(event)
+  end for
+end function
+
+function _showTurnStatus(id)
+  global gInference
+  if gInference.running is not void and gInference.running.chatId == id then _status("Generierung läuft ...") return end if
+  index = 0
+  for each turn in gInference.pending.toArray()
+    index += 1
+    if turn.chatId == id then _status("In Warteschlange · Position " + str(index)) return end if
+  end for
+  last = gInference.outcomes.get(id)
+  if last is void then _status("Chat bereit") else _status(last) end if
+end function
+
+function _startNextTurn()
+  global gApp, gInference, gWorkspace
+  if gApp.worker is not void or gApp.closing then return end if
+  while gInference.pending.len() > 0
+    turn = gInference.pending.removeAt(0)
+    events = try(channels.Channel.new(256))
+    if typeof(events) != "error" then
+      worker = Thread(_worker, "MiniLLMGui-inference")
+      gInference.running = turn
+      if worker.Start([turn, events]) then
+        gApp.events = events
+        gApp.worker = worker
+        _refreshSidebar()
+        _showTurnStatus(gWorkspace.activeChatId)
+        return
+      end if
+      events.Dispose()
+      gInference.running = void
+    end if
+    _restoreTurnDraft(turn)
+    gInference.outcomes.set(turn.chatId, "Inferenz-Thread konnte nicht starten.")
+    if gWorkspace.activeChatId == turn.chatId then _showHistory() _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
+  end while
+end function
+
+function _restoreTurnDraft(turn)
+  global gInference
+  gInference.drafts.set(turn.chatId, [turn.displayText, turn.mediaPath, turn.filePath])
+end function
+
+function _stopSelectedTurn()
+  global gApp, gWorkspace, gInference
+  id = gWorkspace.activeChatId
+  if gInference.running is not void and gInference.running.chatId == id then
+    gApp.worker.Stop()
+    _status("Abbruch angefordert ...")
+    return
+  end if
+  count = gInference.pending.len()
+  if count == 0 then return end if
+  for i = 0 to count - 1
+    if gInference.pending.get(i).chatId == id then
+      turn = gInference.pending.removeAt(i)
+      _restoreTurnDraft(turn)
+      _showHistory()
+      _restoreDraft()
+      _setBusy(false)
+      _refreshSidebar()
+      _status("Aus Warteschlange entfernt.")
+      return
+    end if
+  end for
+end function
+
+function _receiveTurnEvent(turn, event)
+  global gWorkspace, gInference, gLayout
+  turn.journal.add(event)
+  if event.kind == "done" then
+    record = gWorkspace.findChat(turn.chatId)
+    if record is not void then record.lastTokensPerSecond = chat.tokensPerSecond(event.response.stats) end if
+    gInference.outcomes.set(turn.chatId, _doneStatus(event.response.stats))
+  else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
+  else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, "Generierung abgebrochen")
+  end if
+  if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _handleEvent(event) end if
 end function
 
 function _poll()
-  global gApp
-  if not gApp.busy then return end if
-  cancelledSeen = false
+  global gApp, gHub, gInference, gWorkspace
+  if gApp.worker is void then return end if
+  turn = gInference.running
   for i = 0 to 99
     received = gApp.events.TryReceive()
     if not received.received then break end if
-    if received.value.kind == "cancelled" then cancelledSeen = true end if
-    _handleEvent(received.value)
+    _receiveTurnEvent(turn, received.value)
   end for
   if gApp.worker.IsAlive() then return end if
   gApp.worker.Join()
@@ -2291,19 +3102,46 @@ function _poll()
   while true
     received = gApp.events.TryReceive()
     if not received.received then break end if
-    if received.value.kind == "cancelled" then cancelledSeen = true end if
-    _handleEvent(received.value)
+    _receiveTurnEvent(turn, received.value)
   end while
-  if workerStatus == "Stopped" then
-    gApp.agent.cancelStream()
-    if not cancelledSeen then _handleEvent(chat.AgentEvent("cancelled", "", void, void, void)) end if
+  if workerStatus == "Stopped" and gApp.agent is not void then gApp.agent.cancelStream() end if
+  if gInference.outcomes.get(turn.chatId) is void then
+    if workerStatus == "Stopped" then _receiveTurnEvent(turn, chat.AgentEvent("cancelled", "", void, void, void))
+    else _receiveTurnEvent(turn, chat.AgentEvent("error", "Inferenz ohne Antwort beendet.", void, void, void)) end if
   end if
+  retryable = gInference.boundChatId != turn.chatId
+  tail = turn.journal.get(turn.journal.len() - 1)
+  if tail is not void and tail.kind == "error" then retryable = true end if
+  if retryable then _restoreTurnDraft(turn) end if
+  if gInference.boundChatId == turn.chatId then
+    persisted = try(gApp.conversation.save(gWorkspace.chatPath(turn.chatId)))
+    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Chat konnte nicht gespeichert werden: " + persisted.message) end if
+  end if
+  saved = try(gWorkspace.save())
   gApp.events.Dispose()
   gApp.worker = void
   gApp.events = void
-  _setBusy(false)
-  persisted = try(_autosaveChat())
-  if typeof(persisted) == "error" then _status("Chat konnte nicht gespeichert werden: " + persisted.message) end if
+  gInference.running = void
+  _refreshSidebar()
+  _setBusy(_chatTurn(gWorkspace.activeChatId) is not void)
+  if gWorkspace.activeChatId == turn.chatId then
+    if retryable then _restoreDraft() end if
+    if gInference.boundChatId == turn.chatId and gApp.conversation.profile == "qwen3asr" then _showHistory() end if
+    _updateSpeedLabel()
+  end if
+  _showTurnStatus(gWorkspace.activeChatId)
+  if gApp.closing then
+    if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
+    return
+  end if
+  if gApp.smokeMode == "--smoke-queue" then
+    if gInference.pending.len() > 0 then _startNextTurn() return end if
+    result = try(_checkQueueSmoke())
+    if typeof(result) == "error" then result = result.message end if
+    fs.writeAllText(gApp.smokeOutput, result)
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
   if gApp.smokeOutput != "" then
     if gApp.smokeMode == "--smoke-cancel" then
       gApp.smokeMode = "--smoke"
@@ -2333,45 +3171,109 @@ function _poll()
     DestroyWindow(gApp.hwnd)
     return
   end if
-  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) end if
+  _startNextTurn()
+end function
+
+function _setupRemoteSmoke(settings)
+  global gProfiles, gProfileUi, gWorkspace, gApp
+  _toggleDrawer()
+  _editProfile("")
+  SetWindowTextW(gProfileUi.nameEdit, "Remote test")
+  SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
+  _showDrawerItems()
+  if not IsWindowVisible(gProfileUi.endpoint) or IsWindowVisible(gApp.modelEdit) then return error(1785, "wrong remote controls") end if
+  SetWindowTextW(gProfileUi.endpoint, settings.remoteEndpoint)
+  SetWindowTextW(gProfileUi.remoteModel, settings.remoteModel)
+  SetWindowTextW(gProfileUi.apiKey, "minillm-smoke-key")
+  saved = try(_saveProfile(true))
+  if typeof(saved) == "error" then return saved end if
+  reloaded = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
+  if typeof(reloaded) == "error" then return reloaded end if
+  profile = reloaded.find(reloaded.defaultId)
+  if profile is void or profile.name != "Remote test" or profile.settings.protectedApiKey == "" then return error(1785, "remote profile was not saved") end if
+  gProfiles = reloaded
+  _toggleDrawer()
+  return true
+end function
+
+function _startQueueSmoke()
+  global gApp, gWorkspace, gInference
+  SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+  _send()
+  first = gWorkspace.activeChatId
+  if gApp.worker is void or first == "" then return error(1785, "first turn failed to start") end if
+  _newChat()
+  SetWindowTextW(gApp.inputEdit, "Say only the word moonlight.")
+  _send()
+  second = gWorkspace.activeChatId
+  if second == "" or second == first or gInference.pending.len() != 1 then return error(1785, "second turn did not queue") end if
+  _newChat()
+  SetWindowTextW(gApp.inputEdit, "Cancel this queued prompt.")
+  _send()
+  if gInference.pending.len() != 2 then return error(1785, "third turn did not queue") end if
+  _stopSelectedTurn()
+  if gInference.pending.len() != 1 or _readText(gApp.inputEdit) != "Cancel this queued prompt." then return error(1785, "queued cancellation lost its draft") end if
+  _selectChatById(first)
+  if not strings.contains(_readText(gApp.transcriptEdit), "sunrise") or not gApp.busy then return error(1785, "first active chat did not repaint") end if
+  _selectChatById(second)
+  if not strings.contains(_readText(gApp.transcriptEdit), "moonlight") or not gApp.busy then return error(1785, "queued chat did not repaint") end if
+  return true
+end function
+
+function _checkQueueSmoke()
+  global gApp, gWorkspace
+  if len(gWorkspace.chats) != 3 then return "wrong number of chats" end if
+  expected = ["sunrise", "moonlight"]
+  for i = 0 to 1
+    record = gWorkspace.chats[i]
+    history = chat.readHistory(gWorkspace.chatPath(record.id))
+    if len(history.messages) != 2 or not strings.contains(history.messages[0].content, expected[i]) or not strings.contains(strings.toLowerAscii(history.messages[1].content), expected[i]) then return "mixed or missing messages for " + expected[i] end if
+    if record.lastTokensPerSecond <= 0 then return "missing generation stats" end if
+  end for
+  if fs.isFile(gWorkspace.chatPath(gWorkspace.chats[2].id)) then return "cancelled chat was executed" end if
+  response = _readText(gApp.transcriptEdit)
+  if not strings.contains(response, "moonlight") or strings.contains(response, "sunrise") then return "visible transcript switched incorrectly" end if
+  return "queue ok"
+end function
+
+function _doneStatus(stats)
+  if stats.outputTokens <= 0 then return "Fertig · " + str(stats.elapsedMs) + " ms · " + stats.finishReason end if
+  return "Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + stats.finishReason
 end function
 
 function _handleEvent(event)
   global gApp, gWorkspace
-  if event.kind == "text" then _append(event.text) return end if
+  if event.kind == "text" then _appendMarkdown(event.text) return end if
+  _finishMarkdown()
   if event.kind == "tool_call" then _append("\r\n[Tool: " + event.call.name + "]\r\n") return end if
   if event.kind == "tool_result" then _append("[Ergebnis: " + event.result + "]\r\n") return end if
   if event.kind == "error" then _append("\r\nFehler: " + event.text + "\r\n") _status(event.text) return end if
   if event.kind == "cancelled" then _append("\r\n[Abgebrochen]\r\n") _status("Generierung abgebrochen") return end if
   if event.kind == "done" then
-    if gApp.conversation.profile == "qwen3asr" and gApp.responseStart <= len(gApp.transcript) then
-      _showHistory()
-    end if
     _append("\r\n\r\n")
-    stats = event.response.stats
-    rate = chat.tokensPerSecond(stats)
-    record = gWorkspace.findChat(gWorkspace.activeChatId)
-    if record is not void then
-      record.lastTokensPerSecond = rate
-      saved = try(gWorkspace.save())
-      if typeof(saved) == "error" then _status("Tokenrate konnte nicht gespeichert werden: " + saved.message) end if
-    end if
     _updateSpeedLabel()
-    _status("Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(rate) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + stats.finishReason)
+    _status(_doneStatus(event.response.stats))
   end if
 end function
 
 function _showHistory()
-  global gApp
+  global gApp, gWorkspace, gLayout
+  gApp.markdownStart = -1
+  gApp.markdownText = ""
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
   InvalidateRect(gApp.hwnd, 0, false)
-  if gApp.conversation.messages.len() > 0 then
-    for i = 0 to gApp.conversation.messages.len() - 1
-      message = gApp.conversation.messages.get(i)
+  if gLayout.drawerOpen then return end if
+  id = gWorkspace.activeChatId
+  if id == "" then return end if
+  location = try(gWorkspace.chatPath(id))
+  if typeof(location) == "string" and fs.isFile(location) then
+    history = try(chat.readHistory(location))
+    if typeof(history) == "error" then _append("Verlauf konnte nicht geladen werden: " + history.message) return end if
+    for each message in history.messages
       content = message.displayContent
-      if message.role == "assistant" then content = chat._visible(message.content, gApp.conversation.profile, gApp.conversation.settings.reasoningMode) end if
+      if message.role == "assistant" then content = chat._visible(message.content, history.profile, "auto") end if
       if message.role == "user" then
         _append("DU\r\n" + content + "\r\n")
         if len(message.mediaPaths) > 0 then
@@ -2388,52 +3290,57 @@ function _showHistory()
         end if
         _append("\r\n")
       end if
-      if message.role == "assistant" and content != "" then _append("MINILLM\r\n" + content + "\r\n\r\n") end if
+      if message.role == "assistant" and content != "" then
+        _append("MINILLM\r\n")
+        _appendMarkdown(content)
+        _finishMarkdown()
+        _append("\r\n\r\n")
+      end if
       if message.role == "tool" then _append("[Tool-Ergebnis: " + content + "]\r\n") end if
     end for
   end if
+  turn = _chatTurn(id)
+  if turn is not void then _paintTurn(turn) end if
   _scrollTranscript()
 end function
 
 function _saveChat(path)
-  global gApp
-  if gApp.conversation is void then return error(1785, "Kein Chat geladen.") end if
-  saved = try(gApp.conversation.save(path))
-  if typeof(saved) == "error" then return saved end if
-  _status("Chat gespeichert: " + path)
-  return true
+  global gWorkspace
+  if gWorkspace.activeChatId == "" then return error(1785, "Kein Chat ausgewählt.") end if
+  return _exportSidebarChat(gWorkspace.activeChatId, path)
 end function
 
 function _openChat(path)
-  global gApp, gWorkspace
-  if gApp.conversation is void then return error(1785, "Kein Modell geladen.") end if
-  if not fs.exists(path) then return error(1785, "Chat-Datei nicht gefunden.") end if
-  saved = try(_autosaveChat())
-  if typeof(saved) == "error" then return saved end if
-  gApp.mediaPath = ""
-  gApp.filePath = ""
-  _updatePendingLabel()
-  restored = try(gApp.conversation.restore(path))
-  if typeof(restored) == "error" then return restored end if
-  record = try(gWorkspace.newChat(paths.fileName(path)))
+  global gApp, gWorkspace, gProfiles, gInference
+  if not fs.isFile(path) then return error(1785, "Chat-Datei nicht gefunden.") end if
+  history = try(chat.readHistory(path))
+  if typeof(history) == "error" then return history end if
+  profileId = ""
+  for each profile in gProfiles.entries
+    if profile.settings.modelPath == history.modelPath then profileId = profile.id break end if
+  end for
+  _rememberDraft()
+  record = try(gWorkspace.newChat(paths.fileName(path), profileId))
   if typeof(record) == "error" then return record end if
-  copied = try(_autosaveChat())
-  if typeof(copied) == "error" then return copied end if
+  copied = try(fs.copyFile(path, gWorkspace.chatPath(record.id), true))
+  if typeof(copied) == "error" then
+    rolledBack = try(gWorkspace.deleteChat(record.id))
+    _refreshSidebar()
+    return copied
+  end if
+  _restoreDraft()
   _showHistory()
   _refreshSidebar()
   _updateSpeedLabel()
+  _setBusy(false)
   _status("Chat geladen: " + path)
   return true
 end function
 
 function _command(id)
-  global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules
+  global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
   if id == 0 then return end if
-  if id == ID_STOP then
-    if gApp.busy then gApp.worker.Stop() _status("Abbruch angefordert ...") end if
-    return
-  end if
-  if gApp.busy then return end if
+  if id == ID_STOP then _stopSelectedTurn() return end if
   if id == ID_PROJECT_LIST then
     selected = try(_selectProject())
     if typeof(selected) == "error" then _error(selected.message) _refreshSidebar() end if
@@ -2532,10 +3439,32 @@ function _command(id)
     if path != "" then SetWindowTextW(gApp.projectorEdit, path) end if
     return
   end if
-  if id == ID_LOAD_MODEL then _loadModel() return end if
+  if id == ID_PROFILE_PICK then _selectProfile() return end if
+  if id == ID_PROFILE_NEW then _editProfile("") return end if
+  if id == ID_PROFILE_KIND then _showDrawerItems() return end if
+  if id == ID_PROFILE_DELETE then
+    removed = try(_deleteProfile())
+    if typeof(removed) == "error" then _error(removed.message) end if
+    return
+  end if
+  if id == ID_CHAT_MODEL then
+    index = SendMessageW(gProfileUi.chatCombo, CB_GETCURSEL, 0, 0)
+    if index >= 0 and index < len(gProfiles.entries) then gProfileUi.chosenId = gProfiles.entries[index].id end if
+    return
+  end if
+  if id == ID_LOAD_MODEL or id == ID_PROFILE_DEFAULT then
+    saved = try(_saveProfile(id == ID_PROFILE_DEFAULT))
+    if typeof(saved) == "error" then _error(saved.message) end if
+    return
+  end if
   if id == ID_CPU then
-    if SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) == 1 then SetWindowTextW(gApp.tuning.gpuLayers, "0")
-    else SetWindowTextW(gApp.tuning.gpuLayers, "-1") end if
+    if SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) == 1 then
+      SetWindowTextW(gApp.tuning.gpuLayers, "0")
+      SetWindowTextW(gProfileUi.backend, "cpu")
+    else
+      SetWindowTextW(gApp.tuning.gpuLayers, "-1")
+      SetWindowTextW(gProfileUi.backend, "auto")
+    end if
     return
   end if
   if id == ID_DEMO then
@@ -2545,8 +3474,6 @@ function _command(id)
     if typeof(changed) == "error" then _error(changed.message) return end if
     saved = try(gWorkspace.save())
     if typeof(saved) == "error" then _error(saved.message) return end if
-    rebuilt = try(_rebuildTools())
-    if typeof(rebuilt) == "error" then _error(rebuilt.message) return end if
     _syncRightsControls()
     label = "deaktiviert"
     if enabled then label = "aktiviert" end if
@@ -2559,11 +3486,12 @@ function _command(id)
     if path == "" then return end if
     loaded = try(cfg.Settings.load(path))
     if typeof(loaded) == "error" then _error(loaded.message) return end if
+    _editProfile("")
     gApp.settings = loaded
+    SetWindowTextW(gProfileUi.nameEdit, paths.fileName(path))
     _showSettings()
-    saved = try(_saveAppSettings())
-    if typeof(saved) == "error" then _status("Settings geladen; AppData-Speicherung fehlgeschlagen: " + saved.message) return end if
-    _status("Settings geladen. Mit 'Modell laden' anwenden.")
+    _selectDrawerPage(1)
+    _status("Importiert. Speichere das neue Profil.")
     return
   end if
   if id == ID_IMAGE or id == ID_AUDIO then
@@ -2588,7 +3516,6 @@ function _command(id)
     end if
     return
   end if
-  if gApp.conversation is void then _error("Bitte zuerst ein Modell laden.") return end if
   if id == ID_CLEAR then
     cleared = try(_newChat())
     if typeof(cleared) == "error" then _error(cleared.message) else _status("Neuer Chat") end if
@@ -2611,7 +3538,7 @@ function _command(id)
 end function
 
 function _wndproc(hwnd, message, wParam, lParam)
-  global gApp, gHub, gGdiToken
+  global gApp, gHub, gGdiToken, gNav, gInference
   if message == WM_CREATE then _buildControls(hwnd) return 0 end if
   if message == WM_SIZE then _layout() return 0 end if
   if message == WM_PAINT then _paint() return 0 end if
@@ -2626,25 +3553,37 @@ function _wndproc(hwnd, message, wParam, lParam)
   end if
   if message == WM_MEASUREITEM then _measureCombo(lParam) return 1 end if
   if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
+  if message == WM_CONTEXTMENU and wParam == gNav.chatList then
+    result = try(_showChatContextMenu(lParam))
+    if typeof(result) == "error" then _error(result.message) _refreshSidebar() end if
+    return 0
+  end if
   if message == WM_COMMAND then
     id = wParam & 0xFFFF
     notification = (wParam >> 16) & 0xFFFF
     if id == ID_HUB_REPO or id == ID_HUB_FILE or id == ID_HUB_PROJECTOR then
       if notification == EN_CHANGE then _invalidateHubPreview() end if
-    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST then
+    else if id == ID_CHAT_FILTER then
+      if notification == EN_CHANGE then _refreshSidebar() end if
+    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL then
+      if notification == 1 then _command(id) end if
+    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK then
       if notification == 1 then _command(id) end if
     else _command(id) end if
     return 0
   end if
   if message == WM_TIMER then _pollHub() _poll() return 0 end if
   if message == WM_CLOSE then
-    if gApp.busy then gApp.closing = true gApp.worker.Stop() _status("Beenden nach Abbruch ...")
+    gInference.pending.clear()
+    if gApp.worker is not void then
+      gApp.closing = true
+      gApp.worker.Stop()
+      if gHub.downloading then gHub.worker.Stop() end if
+      _status("Beenden nach Abbruch ...")
     else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
     else
       archived = try(_autosaveChat())
       if typeof(archived) == "error" then _error(archived.message) return 0 end if
-      saved = try(_saveAppSettings())
-      if typeof(saved) == "error" then _status("Einstellungen konnten nicht gespeichert werden: " + saved.message) end if
       DestroyWindow(hwnd)
     end if
     return 0
@@ -2660,8 +3599,25 @@ function _wndproc(hwnd, message, wParam, lParam)
   return DefWindowProcW(hwnd, message, wParam, lParam)
 end function
 
+function _profileForLaunch(settings)
+  global gProfiles
+  valid = try(settings.validate())
+  if typeof(valid) == "error" then return valid end if
+  for each profile in gProfiles.entries
+    if profile.settings.modelPath == settings.modelPath and profile.settings.projectorPath == settings.projectorPath then return profile.id end if
+  end for
+  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, "GGUF-Datei für den Programmstart nicht gefunden.") end if
+  name = paths.fileName(settings.modelPath)
+  if settings.remoteEndpoint != "" then name = settings.remoteModel end if
+  id = try(uuid.v4())
+  if typeof(id) == "error" then return id end if
+  saved = try(gProfiles.put(profiles.ModelProfile(id, name, settings), false))
+  if typeof(saved) == "error" then return saved end if
+  return id
+end function
+
 function main(args)
-  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules
+  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -2677,11 +3633,11 @@ function main(args)
   smokeRepo = ""
   smokeFilename = ""
   if len(args) > 0 then
-    if args[0] == "--smoke-scroll" then
+    if args[0] == "--smoke-scroll" or args[0] == "--smoke-markdown" then
       if len(args) != 2 then return 2 end if
       smokeMode = args[0]
       smokeOutput = args[1]
-    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" then
+    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" then
       if len(args) != 3 then return 2 end if
       smokeMode = args[0]
       smokeMediaPath = args[1]
@@ -2710,12 +3666,12 @@ function main(args)
       smokeMode = "--smoke-layout"
       smokeOutput = args[1]
       if len(args) == 3 then smokeMediaPath = args[2] end if
-    else if args[0] == "--smoke" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
+    else if args[0] == "--smoke" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-queue" or args[0] == "--smoke-remote" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
       smokeMode = args[0]
       if (smokeMode == "--smoke-image" or smokeMode == "--smoke-audio") and len(args) != 5 then return 2 end if
       if smokeMode == "--smoke-save-load" and len(args) != 4 then return 2 end if
-      if smokeMode == "--smoke-settings" and len(args) != 3 then return 2 end if
-      if (smokeMode == "--smoke" or smokeMode == "--smoke-tool" or smokeMode == "--smoke-cancel") and len(args) != 3 then return 2 end if
+      if (smokeMode == "--smoke-settings" or smokeMode == "--smoke-remote") and len(args) != 3 then return 2 end if
+      if (smokeMode == "--smoke" or smokeMode == "--smoke-tool" or smokeMode == "--smoke-cancel" or smokeMode == "--smoke-queue") and len(args) != 3 then return 2 end if
       settings.modelPath = args[1]
       smokeOutput = args[2]
       if smokeMode == "--smoke-save-load" then smokeChatPath = args[3] end if
@@ -2725,7 +3681,7 @@ function main(args)
         smokeOutput = args[4]
       end if
       if smokeMode == "--smoke-audio" then settings.systemPrompt = "" end if
-      if smokeMode == "--smoke-settings" then
+      if smokeMode == "--smoke-settings" or smokeMode == "--smoke-remote" then
         loaded = try(cfg.Settings.load(args[1]))
         if typeof(loaded) == "error" then return 2 end if
         settings = loaded
@@ -2763,7 +3719,27 @@ function main(args)
   rawbytes.writeU32LE(gdiInput, 0, 1)
   gdiSlot = bytes(8, 0)
   if GdiplusStartup(gdiSlot, gdiInput, 0) == 0 then gGdiToken = _readPointer(gdiSlot, 0) end if
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, 0)
+  legacySettings = settings
+  if smokeMode == "--smoke-remote" then legacySettings = cfg.Settings.defaults() end if
+  gProfiles = try(profiles.ModelProfiles.load(gWorkspace.root, legacySettings))
+  if typeof(gProfiles) == "error" then
+    MessageBoxW(0, "Modellprofile konnten nicht gelesen werden: " + gProfiles.message, "MiniLLM", 0x10)
+    return 1
+  end if
+  initialProfileId = gProfiles.defaultId
+  if len(args) > 0 and smokeOutput == "" and settings.modelPath != "" then
+    requested = try(_profileForLaunch(settings))
+    if typeof(requested) == "error" then
+      MessageBoxW(0, requested.message, "MiniLLM", 0x10)
+      return 2
+    end if
+    initialProfileId = requested
+  end if
+  gProfileUi = ProfileControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], initialProfileId, initialProfileId, 0, 0)
+  chosen = gProfiles.find(initialProfileId)
+  if chosen is not void then settings = chosen.settings end if
+  gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new())
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)
@@ -2773,7 +3749,7 @@ function main(args)
   _putPointer(definition, 48, 16)
   _putPointer(definition, 64, nativeBytesPtr(name))
   registered = RegisterClassW(definition)
-  hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Lokaler Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
+  hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
   if hwnd == 0 then MessageBoxW(0, "Fenster konnte nicht erstellt werden (class=" + str(registered) + ", win32=" + str(GetLastError()) + ").", "MiniLLMGui", 0x10) return 1 end if
   dark = bytes(4, 0)
   if gWorkspace.theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
@@ -2782,6 +3758,19 @@ function main(args)
   UpdateWindow(hwnd)
   _layout()
   if smokeOutput != "" then
+    if smokeMode == "--smoke-chat-menu" then
+      result = try(_smokeChatMenu(smokeMediaPath))
+      if typeof(result) == "error" then result = result.message end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "chat menu ok" then return 0 else return 1 end if
+    end if
+    if smokeMode == "--smoke-markdown" then
+      result = _smokeMarkdown()
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "markdown ok" then return 0 else return 1 end if
+    end if
     if smokeMode == "--smoke-scroll" then
       _append("DU\r\nHello from the user.\r\n\r\nMINILLM\r\n")
       _handleEvent(chat.AgentEvent("text", "Hello from MiniLLM.", void, void, void))
@@ -2832,7 +3821,7 @@ function main(args)
       if result == "attachment ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-appdata" then
-      saved = try(_saveAppSettings())
+      saved = try(_persistAppSettings())
       result = "appdata failed"
       if typeof(saved) != "error" then
         storedPath = hub.settingsPath()
@@ -2861,7 +3850,7 @@ function main(args)
       _command(ID_THEME)
       themeRestored = gWorkspace.theme == initialTheme
       _command(ID_DRAWER)
-      firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gNav.chatList) and not IsWindowVisible(gApp.inputEdit)
       _command(ID_TUNING_TAB)
       secondPage = not IsWindowVisible(gApp.modelEdit) and IsWindowVisible(gApp.tuning.gpuLayers)
       _command(ID_PROMPT_TAB)
@@ -2894,7 +3883,24 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
-    if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" then
+    if smokeMode == "--smoke-remote" then
+      saved = try(_setupRemoteSmoke(settings))
+      if typeof(saved) == "error" then
+        fs.writeAllText(smokeOutput, saved.message)
+        DestroyWindow(hwnd)
+        return 1
+      end if
+      SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+      _send()
+    else if smokeMode == "--smoke-queue" then
+      started = try(_startQueueSmoke())
+      if typeof(started) == "error" then
+        fs.writeAllText(smokeOutput, started.message)
+        if gApp.worker is not void then gApp.worker.Stop() gApp.worker.Join() end if
+        DestroyWindow(hwnd)
+        return 1
+      end if
+    else if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" then
       if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) _command(ID_DEMO) end if
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
@@ -2918,7 +3924,10 @@ function main(args)
       if smokeMode == "--smoke-cancel" and gApp.busy then gApp.worker.Stop() end if
     end if
   else
-    if settings.modelPath != "" then _loadModel() end if
+    _editProfile(gProfileUi.chosenId)
+    _showHistory()
+    _setBusy(false)
+    _showTurnStatus(gWorkspace.activeChatId)
   end if
   message = bytes(48, 0)
   while GetMessageW(message, 0, 0, 0) > 0

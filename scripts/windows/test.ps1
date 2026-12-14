@@ -169,7 +169,9 @@ try {
   foreach ($case in @(
     @{ Mode = '--smoke-preview'; Input = $previewImage },
     @{ Mode = '--smoke-file'; Input = (Join-Path $fixture 'notes.txt') },
-    @{ Mode = '--smoke-scroll'; Input = '' }
+    @{ Mode = '--smoke-scroll'; Input = '' },
+    @{ Mode = '--smoke-markdown'; Input = '' },
+    @{ Mode = '--smoke-chat-menu'; Input = $fixture }
   )) {
     $resultPath = Join-Path $repo ("$outputFolder/" + $case.Mode.TrimStart('-') + '-result.txt')
     Remove-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue
@@ -179,9 +181,11 @@ try {
     $process = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
     $expected = 'attachment ok'
     if ($case.Mode -eq '--smoke-scroll') { $expected = 'scroll ok' }
+    if ($case.Mode -eq '--smoke-markdown') { $expected = 'markdown ok' }
+    if ($case.Mode -eq '--smoke-chat-menu') { $expected = 'chat menu ok' }
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultPath) -or
         -not ((Get-Content -LiteralPath $resultPath -Raw).Contains($expected))) {
-      throw "MiniLLMGui attachment/scroll smoke test failed: $($case.Mode)"
+      throw "MiniLLMGui smoke test failed: $($case.Mode)"
     }
   }
 } finally {
@@ -202,6 +206,20 @@ if ($guiAppDataProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Pat
     -not ((Get-Content -LiteralPath $guiAppDataOutput -Raw).Contains('appdata ok'))) {
   throw 'MiniLLMGui AppData settings smoke test failed.'
 }
+$queueRoot = Join-Path $repo "$outputFolder/queue-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $queueRoot | Out-Null
+$queueOutput = Join-Path $queueRoot 'result.txt'
+try {
+  $env:APPDATA = $queueRoot
+  $queueProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-queue', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $queueOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+} finally {
+  $env:APPDATA = $previousAppData
+}
+if ($queueProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $queueOutput) -or
+    (Get-Content -LiteralPath $queueOutput -Raw).Trim() -ne 'queue ok') {
+  throw 'MiniLLMGui multi-chat queue smoke test failed.'
+}
+& (Join-Path $repo 'tests/llm_gui_remote.ps1') -Gui $gui -OutputDirectory (Join-Path $repo $outputFolder)
 if ($WithHubDownload) {
   $hubAppData = Join-Path $repo "$outputFolder/hub-smoke-appdata"
   New-Item -ItemType Directory -Force -Path $hubAppData | Out-Null
