@@ -43,6 +43,7 @@ $server = Start-Job -ArgumentList $port, $ready, $requestSeen -ScriptBlock {
     )
     $newline = [string][char]10
     $data = [Text.Encoding]::UTF8.GetBytes(($frames -join ($newline + $newline)) + $newline)
+    $context.Response.ContentLength64 = $data.Length
     $context.Response.OutputStream.Write($data, 0, $data.Length)
     $context.Response.Close()
   } finally { $http.Close() }

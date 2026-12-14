@@ -229,6 +229,11 @@ if ($WithHubDownload) {
   Remove-Item -LiteralPath $previewOutput -ErrorAction SilentlyContinue
   try {
     $env:APPDATA = $hubAppData
+    $modelScopeTest = Join-Path $repo "$outputFolder/llm_hub_modelscope.exe"
+    & $compiler (Join-Path $repo 'tests/llm_hub_modelscope.ml') $modelScopeTest -I $imports --target windows-x64 @gpuOptions
+    if ($LASTEXITCODE -ne 0) { throw 'MiniLang ModelScope smoke compilation failed.' }
+    & $modelScopeTest
+    if ($LASTEXITCODE -ne 0) { throw 'MiniLang ModelScope catalog smoke test failed.' }
     $previewProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-hub-preview', 'bartowski/Qwen_Qwen3.5-2B-GGUF', 'Qwen_Qwen3.5-2B-Q4_K_M.gguf', ('"' + $previewOutput + '"'), 'mmproj-Qwen_Qwen3.5-2B-bf16.gguf') -Wait -PassThru -WindowStyle Hidden
     if ($previewProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $previewOutput) -or
         (Get-Content -LiteralPath $previewOutput -Raw) -notmatch '(?s)GGUF-Index geprüft.*qwen35.*Projektor.*Q4_K.*VRAM.*Bildfragen') {

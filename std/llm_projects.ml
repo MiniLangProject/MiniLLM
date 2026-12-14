@@ -42,13 +42,14 @@ struct Workspace
   activeChatId
   theme
   defaultPolicy
+  streamResponses
 
   static function load()
     root = try(hub.appDirectory())
     if typeof(root) == "error" then return root end if
     prepared = try(_prepare(root))
     if typeof(prepared) == "error" then return prepared end if
-    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults())
+    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true)
     location = paths.join(root, "workspace.json")
     if not fs.isFile(location) then return workspace end if
     source = try(files.readAllText(location, 1000000))
@@ -59,6 +60,8 @@ struct Workspace
     if version is void or version.kind != "number" or version.numberValue != 1 then return _bad("Unbekannte Projektindex-Version.") end if
     theme = json.asString(json.get(document, "theme"), "dark")
     if theme == "light" then workspace.theme = "light" end if
+    streamResponses = json.get(document, "streamResponses")
+    if streamResponses is not void and streamResponses.kind == "bool" then workspace.streamResponses = streamResponses.boolValue end if
     defaultPolicy = try(access.Policy.fromJsonValue(json.get(document, "defaultPolicy")))
     if typeof(defaultPolicy) == "error" then return defaultPolicy end if
     workspace.defaultPolicy = defaultPolicy
@@ -118,7 +121,7 @@ struct Workspace
         chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), item.policy.toJsonValue(), json.string(item.modelId)])]
       end for
     end if
-    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue()])
+    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses)])
     content = try(json.stringify(document))
     if typeof(content) == "error" then return content end if
     temporary = paths.join(this.root, "workspace.json.tmp")

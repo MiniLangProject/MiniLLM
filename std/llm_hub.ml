@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Windows Hugging Face GGUF downloader. No external runtime or process.
+// Windows GGUF catalog and downloader for Hugging Face and ModelScope.
 package std.llm_hub
 
 import std.process as process
@@ -10,6 +10,8 @@ import std.string as strings
 import std.bytes as rawbytes
 import std.llm_gguf as gguf
 import std.llm_loaders as loaders
+import std.llm_json as json
+import std.ds.list as lists
 import std.math as math
 
 extern function WinHttpOpen(agent as wstr, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" returns ptr
@@ -30,7 +32,10 @@ const WINHTTP_QUERY_CONTENT_LENGTH = 5
 const WINHTTP_QUERY_CONTENT_RANGE = 53
 const WINHTTP_QUERY_ETAG = 54
 const CHUNK_BYTES = 65536
+const MAX_CATALOG_BYTES = 2097152
 const FILE_CHANGED = "Die Datei hat sich seit der Prüfung geändert. Bitte erneut prüfen."
+const HUGGING_FACE = "huggingface"
+const MODEL_SCOPE = "modelscope"
 
 struct HubEvent
   kind
@@ -86,8 +91,33 @@ struct FileStamp
   etag
 end struct
 
+struct CatalogModel
+  repo
+  revision
+  task
+  downloads
+  license
+  source
+end struct
+
+struct CatalogFile
+  name
+  size
+  projector
+  revision
+end struct
+
 function _bad(message)
   return error(HUB_ERROR, message)
+end function
+
+function sourceLabel(source)
+  if source == MODEL_SCOPE then return "ModelScope" end if
+  return "Hugging Face"
+end function
+
+function _validSource(source)
+  return source == HUGGING_FACE or source == MODEL_SCOPE
 end function
 
 function appDirectory()
@@ -133,19 +163,26 @@ function _safeSegment(value)
   return true
 end function
 
-function _validate(repo, filename, revision)
+function _validRepo(repo)
+  if typeof(repo) != "string" then return false end if
   parts = strings.split(repo, "/")
-  if len(parts) != 2 or not _safeSegment(parts[0]) or not _safeSegment(parts[1]) then return _bad("Repository als Autor/Name angeben.") end if
+  return len(parts) == 2 and _safeSegment(parts[0]) and _safeSegment(parts[1])
+end function
+
+function _validate(repo, filename, revision)
+  if not _validRepo(repo) then return _bad("Repository als Autor/Name angeben.") end if
   if not _safeSegment(filename) or not strings.endsWith(strings.toLowerAscii(filename), ".gguf") then return _bad("Dateiname muss eine GGUF-Datei ohne Unterordner sein.") end if
-  if not _safeSegment(revision) then return _bad("Ungültige Hugging-Face-Revision.") end if
+  if not _safeSegment(revision) then return _bad("Ungültige Modellrevision.") end if
   return true
 end function
 
-function modelPath(repo, filename)
+function modelPath(repo, filename, source = HUGGING_FACE)
+  if not _validSource(source) then return _bad("Unbekannte Modellquelle.") end if
   valid = try(_validate(repo, filename, "main"))
   if typeof(valid) == "error" then return valid end if
   models = try(modelsDirectory())
   if typeof(models) == "error" then return models end if
+  if source == MODEL_SCOPE then models = path.join(models, "ModelScope") end if
   parts = strings.split(repo, "/")
   return path.join(path.join(models, parts[0] + "--" + parts[1]), filename)
 end function
@@ -153,6 +190,21 @@ end function
 function installed()
   models = try(ensureDirectories())
   if typeof(models) == "error" then return models end if
+  local = try(_installedIn(models))
+  if typeof(local) == "error" then return local end if
+  modelScope = path.join(models, "ModelScope")
+  if not fs.isDir(modelScope) then return local end if
+  more = try(_installedIn(modelScope))
+  if typeof(more) == "error" then return more end if
+  return local + more
+end function
+
+function isProjector(filename)
+  lower = strings.toLowerAscii(filename)
+  return strings.startsWith(lower, "mmproj") or strings.contains(lower, "-mmproj") or strings.contains(lower, "_mmproj")
+end function
+
+function _installedIn(models)
   folders = fs.listDir(models)
   if typeof(folders) == "error" then return folders end if
   result = []
@@ -165,7 +217,7 @@ function installed()
           for j = 0 to len(names) - 1
             candidate = path.join(folder, names[j])
             lower = strings.toLowerAscii(names[j])
-            if strings.endsWith(lower, ".gguf") and not strings.startsWith(lower, "mmproj") and fs.isFile(candidate) then result = result + [candidate] end if
+            if strings.endsWith(lower, ".gguf") and not isProjector(lower) and fs.isFile(candidate) then result = result + [candidate] end if
           end for
         end if
       end if
@@ -187,15 +239,25 @@ function _fail(state, message)
   return _bad(message)
 end function
 
-function _request(state, repo, filename, revision, range)
+function _request(state, repo, filename, revision, range, source)
+  resource = "/" + repo + "/resolve/" + revision + "/" + filename + "?download=true"
+  if source == MODEL_SCOPE then
+    resource = "/api/v1/models/" + repo + "/repo?Revision=" + revision + "&FilePath=" + filename
+  end if
+  return _get(state, resource, range, 30000, source)
+end function
+
+function _get(state, resource, range, receiveTimeout, source)
+  hostname = "huggingface.co"
+  if source == MODEL_SCOPE then hostname = "www.modelscope.ai" end if
+  label = sourceLabel(source)
   state.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
   if state.session == 0 then return _bad("WinHTTP konnte nicht gestartet werden.") end if
-  WinHttpSetTimeouts(state.session, 15000, 15000, 15000, 30000)
-  state.connection = WinHttpConnect(state.session, "huggingface.co", 443, 0)
-  if state.connection == 0 then return _bad("Hugging Face ist nicht erreichbar.") end if
-  resource = "/" + repo + "/resolve/" + revision + "/" + filename + "?download=true"
+  WinHttpSetTimeouts(state.session, 15000, 15000, 15000, receiveTimeout)
+  state.connection = WinHttpConnect(state.session, hostname, 443, 0)
+  if state.connection == 0 then return _bad(label + " ist nicht erreichbar.") end if
   state.request = WinHttpOpenRequest(state.connection, "GET", resource, 0, 0, 0, WINHTTP_FLAG_SECURE)
-  if state.request == 0 then return _bad("Hugging-Face-Anfrage konnte nicht erstellt werden.") end if
+  if state.request == 0 then return _bad("Anfrage an " + label + " konnte nicht erstellt werden.") end if
   if range then
     header = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity"
     if not WinHttpAddRequestHeaders(state.request, header, 0xFFFFFFFF, 0x20000000) then
@@ -203,7 +265,7 @@ function _request(state, repo, filename, revision, range)
     end if
   end if
   if not WinHttpSendRequest(state.request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(state.request, 0) then
-    return _bad("Hugging-Face-Anfrage konnte nicht gestartet werden.")
+    return _bad("Anfrage an " + label + " konnte nicht gestartet werden.")
   end if
   status = bytes(4)
   size = bytes(4)
@@ -213,7 +275,163 @@ function _request(state, repo, filename, revision, range)
   end if
   code = rawbytes.readU32LE(status, 0)
   if code == 200 or (range and code == 206) then return code end if
-  return _bad("Hugging Face antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.")
+  if code == 401 or code == 403 then return _bad(label + " antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.") end if
+  if code == 429 then return _bad(label + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut.") end if
+  return _bad(label + " antwortete mit HTTP " + str(code) + ".")
+end function
+
+function _queryValue(value)
+  data = bytes(value)
+  if len(data) == 0 then return "" end if
+  hex = "0123456789ABCDEF"
+  encoded = ""
+  for i = 0 to len(data) - 1
+    byte = data[i]
+    if (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 45 or byte == 46 or byte == 95 or byte == 126 then
+      encoded = encoded + rawbytes.decodeUtf8(slice(data, i, 1))
+    else encoded = encoded + "%" + hex[byte >> 4] + hex[byte & 15] end if
+  end for
+  return encoded
+end function
+
+function _catalogJson(resource, source)
+  state = DownloadState(0, 0, 0, void, "")
+  status = try(_get(state, resource, false, 12000, source))
+  if typeof(status) == "error" then _cleanup(state) return status end if
+  body = bytes(0)
+  chunk = bytes(16384)
+  received = bytes(4)
+  while true
+    if threadStopRequested() then return _fail(state, "Kataloganfrage abgebrochen.") end if
+    if not WinHttpReadData(state.request, chunk, len(chunk), received) then return _fail(state, "Katalogantwort konnte nicht gelesen werden.") end if
+    count = rawbytes.readU32LE(received, 0)
+    if count == 0 then break end if
+    if len(body) + count > MAX_CATALOG_BYTES then return _fail(state, "Katalogantwort ist zu groß. Suche eingrenzen.") end if
+    body = rawbytes.concat(body, slice(chunk, 0, count))
+  end while
+  _cleanup(state)
+  text = try(rawbytes.decodeUtf8OrError(body))
+  if typeof(text) == "error" then return _bad("Ungültige Kodierung der Katalogantwort.") end if
+  parsed = try(json.parse(text))
+  if typeof(parsed) == "error" then return _bad("Ungültige Katalogantwort von " + sourceLabel(source) + ".") end if
+  return parsed
+end function
+
+function searchModels(query, sort = "downloads", limit = 40, source = HUGGING_FACE)
+  if not _validSource(source) then return _bad("Unbekannte Modellquelle.") end if
+  if typeof(query) != "string" or len(query) > 160 then return _bad("Suche auf 160 UTF-8-Bytes begrenzen.") end if
+  if sort != "downloads" and sort != "lastModified" then return _bad("Ungültige Katalogsortierung.") end if
+  if typeof(limit) != "int" or limit < 1 or limit > 50 then return _bad("Ungültige Trefferzahl.") end if
+  if source == MODEL_SCOPE then return _searchModelScope(query, sort, limit) end if
+  resource = "/api/models?filter=gguf&gated=false&sort=" + sort + "&direction=-1&limit=" + str(limit) + "&expand=downloads&expand=pipeline_tag&expand=sha&expand=gated&expand=tags"
+  if query != "" then resource = resource + "&search=" + _queryValue(query) end if
+  document = try(_catalogJson(resource, source))
+  if typeof(document) == "error" then return document end if
+  if document.kind != "array" then return _bad("Ungültige Katalogantwort von Hugging Face.") end if
+  results = lists.List.new()
+  for each entry in document.arrayItems
+    repo = json.asString(json.get(entry, "id"), "")
+    revision = json.asString(json.get(entry, "sha"), "")
+    if not _validRepo(repo) or not _safeSegment(revision) then continue end if
+    gated = json.get(entry, "gated")
+    if gated is not void and (gated.kind != "bool" or gated.boolValue) then continue end if
+    tags = json.get(entry, "tags")
+    license = ""
+    if tags is not void and tags.kind == "array" then
+      for each tag in tags.arrayItems
+        if tag.kind == "string" and strings.startsWith(tag.stringValue, "license:") then
+          license = strings.substr(tag.stringValue, 8, len(tag.stringValue) - 8)
+          break
+        end if
+      end for
+    end if
+    downloads = json.asNumber(json.get(entry, "downloads"), 0)
+    task = json.asString(json.get(entry, "pipeline_tag"), "")
+    results.add(CatalogModel(repo, revision, task, downloads, license, source))
+  end for
+  return results.toArray()
+end function
+
+function _searchModelScope(query, sort, limit)
+  if sort == "lastModified" then sort = "last_modified" end if
+  owner = ""
+  if _validRepo(query) then
+    parts = strings.split(query, "/")
+    owner = "&owner=" + _queryValue(parts[0])
+    query = parts[1]
+  end if
+  if query == "" then query = "GGUF" end if
+  resource = "/openapi/v1/models?library=gguf&page_size=50&sort=" + sort + "&search=" + _queryValue(query) + owner
+  results = lists.List.new()
+  // The public API can return unfiltered entries, so check the model tags as well.
+  for pageIndex = 1 to 3
+    document = try(_catalogJson(resource + "&page_number=" + str(pageIndex), MODEL_SCOPE))
+    if typeof(document) == "error" then return document end if
+    data = json.get(document, "data")
+    entries = json.get(data, "models")
+    if entries is void or entries.kind != "array" then return _bad("Ungültige Suchantwort von ModelScope.") end if
+    for each entry in entries.arrayItems
+      repo = json.asString(json.get(entry, "id"), "")
+      if not _validRepo(repo) or json.asBool(json.get(entry, "private"), false) or json.asBool(json.get(entry, "gated"), false) then continue end if
+      gguf = strings.contains(strings.toLowerAscii(repo), "gguf")
+      tags = json.get(entry, "tags")
+      if not gguf and tags is not void and tags.kind == "array" then
+        for each tag in tags.arrayItems
+          name = json.asString(tag, "")
+          if name == "library:gguf" or name == "custom_tag:gguf" then gguf = true break end if
+        end for
+      end if
+      if not gguf then continue end if
+      task = ""
+      tasks = json.get(entry, "tasks")
+      if tasks is not void and tasks.kind == "array" and len(tasks.arrayItems) > 0 then task = json.asString(tasks.arrayItems[0], "") end if
+      results.add(CatalogModel(repo, "master", task, json.asNumber(json.get(entry, "downloads"), 0), json.asString(json.get(entry, "license"), ""), MODEL_SCOPE))
+      if results.len() == limit then return results.toArray() end if
+    end for
+    if len(entries.arrayItems) < 50 then break end if
+  end for
+  return results.toArray()
+end function
+
+function _splitGguf(name)
+  start = len(name) - 20
+  if start < 0 or name[start] != "-" or strings.substr(name, start + 6, 4) != "-of-" then return false end if
+  digits = strings.substr(name, start + 1, 5) + strings.substr(name, start + 10, 5)
+  for i = 0 to len(digits) - 1
+    if not strings.contains("0123456789", digits[i]) then return false end if
+  end for
+  return true
+end function
+
+function catalogFiles(repo, revision, source = HUGGING_FACE)
+  if not _validSource(source) or not _validRepo(repo) or not _safeSegment(revision) then return _bad("Ungültiges Modell-Repository.") end if
+  resource = "/api/models/" + repo + "/tree/" + revision + "?recursive=false"
+  if source == MODEL_SCOPE then resource = "/api/v1/models/" + repo + "/repo/files?Revision=" + revision + "&Recursive=False" end if
+  document = try(_catalogJson(resource, source))
+  if typeof(document) == "error" then return document end if
+  entries = document
+  if source == MODEL_SCOPE then entries = json.get(json.get(document, "Data"), "Files") end if
+  if entries is void or entries.kind != "array" then return _bad("Ungültige Dateiliste von " + sourceLabel(source) + ".") end if
+  results = lists.List.new()
+  for each entry in entries.arrayItems
+    name = ""
+    size = 0
+    fileRevision = revision
+    if source == MODEL_SCOPE then
+      if json.asString(json.get(entry, "Type"), "") != "blob" then continue end if
+      name = json.asString(json.get(entry, "Path"), "")
+      size = json.asNumber(json.get(entry, "Size"), 0)
+      fileRevision = json.asString(json.get(entry, "Revision"), revision)
+    else
+      if json.asString(json.get(entry, "type"), "") != "file" then continue end if
+      name = json.asString(json.get(entry, "path"), "")
+      size = json.asNumber(json.get(entry, "size"), 0)
+    end if
+    lower = strings.toLowerAscii(name)
+    if not _safeSegment(name) or not _safeSegment(fileRevision) or not strings.endsWith(lower, ".gguf") or _splitGguf(lower) then continue end if
+    results.add(CatalogFile(name, size, isProjector(lower), fileRevision))
+  end for
+  return results.toArray()
 end function
 
 function _header(request, level)
@@ -234,7 +452,7 @@ function _rangeLength(request)
   header = _header(request, WINHTTP_QUERY_CONTENT_RANGE)
   parts = strings.split(header, "/")
   if len(parts) != 2 or not strings.startsWith(parts[0], "bytes 0-") then
-    return _bad("Hugging Face lieferte keinen gültigen GGUF-Dateianfang.")
+    return _bad("Die Downloadquelle lieferte keinen gültigen GGUF-Dateianfang.")
   end if
   last = toNumber(strings.substr(parts[0], 8, len(parts[0]) - 8))
   total = toNumber(parts[1])
@@ -284,16 +502,16 @@ function _readPrefix(request, status)
   end while
 end function
 
-function _inspectFile(repo, filename, revision)
+function _inspectFile(repo, filename, revision, source)
   valid = _validate(repo, filename, revision)
-  target = modelPath(repo, filename)
+  target = modelPath(repo, filename, source)
   if fs.isFile(target) then
     header = gguf.open(target)
     closed = header.close()
     return [header, FileStamp(header.fileSize, "")]
   end if
   state = DownloadState(0, 0, 0, void, "")
-  status = try(_request(state, repo, filename, revision, true))
+  status = try(_request(state, repo, filename, revision, true, source))
   result = status
   if typeof(status) != "error" then result = try(_readPrefix(state.request, status)) end if
   etag = ""
@@ -303,16 +521,17 @@ function _inspectFile(repo, filename, revision)
   return [result, FileStamp(result.fileSize, etag)]
 end function
 
-function inspect(repo, filename, revision, projectorName, context)
+function inspect(repo, filename, revision, projectorName, context, source = HUGGING_FACE, projectorRevision = "")
   if typeof(context) != "int" or context < 64 or context > 131072 then
     return _bad("Kontextgröße zwischen 64 und 131072 wählen.")
   end if
-  checkedModel = _inspectFile(repo, filename, revision)
+  checkedModel = _inspectFile(repo, filename, revision, source)
   projector = void
   projectorBytes = 0
   projectorStamp = void
   if projectorName != "" then
-    checkedProjector = _inspectFile(repo, projectorName, revision)
+    if projectorRevision == "" then projectorRevision = revision end if
+    checkedProjector = _inspectFile(repo, projectorName, projectorRevision, source)
     projector = checkedProjector[0]
     projectorStamp = checkedProjector[1]
     projectorBytes = projector.fileSize
@@ -320,7 +539,7 @@ function inspect(repo, filename, revision, projectorName, context)
   report = loaders.inspect(checkedModel[0], context, projector)
   tested = []
   preset = matchingPreset(repo, filename)
-  if preset is not void and revision == preset.revision and revision != "main" then
+  if source == HUGGING_FACE and preset is not void and revision == preset.revision and revision != "main" then
     if preset.textTests != "" then tested = [preset.textTests] end if
     if projectorName == preset.projector and preset.projectorTests != "" then tested = tested + [preset.projectorTests] end if
   end if
@@ -334,10 +553,10 @@ function _matchesStamp(expected, size, etag)
   return true
 end function
 
-function download(repo, filename, revision, events, expected = void)
+function download(repo, filename, revision, events, expected = void, source = HUGGING_FACE)
   valid = try(_validate(repo, filename, revision))
   if typeof(valid) == "error" then return valid end if
-  target = try(modelPath(repo, filename))
+  target = try(modelPath(repo, filename, source))
   if typeof(target) == "error" then return target end if
   if fs.isFile(target) then
     size = fs.fileSize(target)
@@ -346,12 +565,16 @@ function download(repo, filename, revision, events, expected = void)
   end if
   models = try(ensureDirectories())
   if typeof(models) == "error" then return models end if
+  if source == MODEL_SCOPE then
+    prepared = try(files.createDirectory(path.join(models, "ModelScope")))
+    if typeof(prepared) == "error" then return prepared end if
+  end if
   folder = path.directoryName(target)
   created = try(files.createDirectory(folder))
   if typeof(created) == "error" then return created end if
   state = DownloadState(0, 0, 0, void, target + ".part")
   if fs.exists(state.partialPath) then fs.delete(state.partialPath) end if
-  status = try(_request(state, repo, filename, revision, false))
+  status = try(_request(state, repo, filename, revision, false, source))
   if typeof(status) == "error" then return _fail(state, status.message) end if
   total = _contentLength(state.request)
   if not _matchesStamp(expected, total, _header(state.request, WINHTTP_QUERY_ETAG)) then return _fail(state, FILE_CHANGED) end if

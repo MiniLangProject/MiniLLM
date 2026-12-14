@@ -17,6 +17,7 @@ extern function WinHttpAddRequestHeaders(request as ptr, headers as wstr, length
 extern function WinHttpSendRequest(request as ptr, headers as ptr, headerLength as u32, optional as ptr, optionalLength as u32, totalLength as u32, context as u64) from "winhttp.dll" returns bool
 extern function WinHttpReceiveResponse(request as ptr, reserved as ptr) from "winhttp.dll" returns bool
 extern function WinHttpQueryHeaders(request as ptr, level as u32, name as ptr, buffer as bytes, length as bytes, index as ptr) from "winhttp.dll" returns bool
+extern function WinHttpQueryDataAvailable(request as ptr, available as bytes) from "winhttp.dll" returns bool
 extern function WinHttpReadData(request as ptr, buffer as bytes, capacity as u32, received as bytes) from "winhttp.dll" returns bool
 extern function WinHttpCloseHandle(handle as ptr) from "winhttp.dll" returns bool
 extern function WideCharToMultiByte(codePage as u32, flags as u32, text as wstr, textLength as i32, data as ptr, length as i32, defaultChar as ptr, usedDefault as ptr) from "kernel32.dll" returns i32
@@ -282,7 +283,12 @@ struct RemoteSession
       end while
       if threadStopRequested() then this.cancel() return end if
       if clock.ticks() - this.startedAt >= this.timeout then return this._fail("Zeitlimit der Remote-Anfrage erreicht.") end if
-      if not WinHttpReadData(this.request, block, len(block), size) then return this._fail("Verbindung zum Remote-Modell unterbrochen.") end if
+      // Read the available bytes so short SSE events reach the chat immediately.
+      if not WinHttpQueryDataAvailable(this.request, size) then return this._fail("Verbindung zum Remote-Modell unterbrochen.") end if
+      requested = raw.readU32LE(size, 0)
+      if requested == 0 then requested = 1 end if
+      if requested > len(block) then requested = len(block) end if
+      if not WinHttpReadData(this.request, block, requested, size) then return this._fail("Verbindung zum Remote-Modell unterbrochen.") end if
       count = raw.readU32LE(size, 0)
       if count == 0 then
         if len(this.buffer) == 0 then return end if

@@ -90,13 +90,20 @@ response is streaming. MiniLLM processes requests in order through a single
 inference queue. Each response goes to the originating chat. Stop cancels the
 selected chat's running or queued request.
 
-Open **Settings** at the bottom right to switch to the full-window settings
-page. Create named model profiles with their own model source, generation
-options, and system prompt. Local profiles support the Qwen3.5 reasoning
-switch. The sidebar model picker applies to new chats, and existing chats
-remember their profile. Settings also includes downloads, permissions,
-modules, and light and dark themes. The chat header shows the last response's
-token rate when the model provides token counts.
+Open **Settings** at the bottom right. The sidebar gives you four sections:
+**General**, **Model profiles**, **Model catalog**, and **Tools and permissions**.
+In **Model profiles**, choose a local GGUF, a remote API, or browse the catalog.
+Set the system prompt and response length on **Basics**. Use **Advanced** for
+execution backend, context size, sampling, and Qwen3.5 reasoning. The path
+toggle shows the full paths of the model and its projector for editing or copying.
+Use **Default for new chats** and save the profile to change the default.
+Existing chats remember their profile. **Tools and permissions** shows whether
+its settings apply to the selected chat or to new chats by default. The chat
+header shows the last response's token rate when the model provides token counts.
+
+Use **Response display** in **General** to stream replies live or show them
+once they are complete. MiniLLM saves your choice for new requests with both
+local and remote models.
 
 For a **Remote** profile, enter an OpenAI-compatible Chat Completions base
 URL and the provider's model ID. Use `https://api.openai.com/v1` for OpenAI
@@ -109,9 +116,13 @@ remote server receives the chat history and any excerpts included with the
 message. Turn off the token statistics option if the server doesn't accept
 streaming usage requests.
 
-The downloads tab includes a list of Hugging Face GGUF models. You can also
-enter a repository and GGUF filename from the root of that repository.
-Use the compatibility check to read the GGUF index first. The preview shows
+The model catalog searches public GGUF repositories on Hugging Face and
+ModelScope. Choose the source, sort by downloads or recent updates, then
+select a repository to list its standalone
+GGUF variants and their download sizes. You can select an optional projector
+from the same repository. The **Local models** view lists installed files
+and lets you enter a Hugging Face repository and filename directly.
+Use **Check model** to read the GGUF index first. The preview shows
 the architecture, tensor formats, compatibility notes, known reference tests,
 and estimated VRAM for full offload at the selected context size. A separate
 action starts the full download. An optional projector from the same
@@ -120,8 +131,10 @@ through WinHTTP in the MiniLang application, report progress, and support
 cancellation. Completed downloads move from the temporary `.part` file into
 place after GGUF header validation.
 
-On Windows, models live under `%APPDATA%\MiniLLM\Models\<author>--<repository>`.
-Installed models appear in the downloads tab and can be selected for a profile.
+On Windows, Hugging Face models live under
+`%APPDATA%\MiniLLM\Models\<author>--<repository>`. ModelScope models live under
+`%APPDATA%\MiniLLM\Models\ModelScope\<author>--<repository>`.
+Both sources appear in **Local models** and can be selected for a profile.
 The GUI saves profiles and the default selection in
 `%APPDATA%\MiniLLM\model-profiles.json`. It can import the previous
 `settings.json` as a profile on first use. The workspace index lives in

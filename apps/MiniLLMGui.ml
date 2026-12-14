@@ -10,6 +10,7 @@ import std.concurrent.channel as channels
 import std.ds.list as list
 import std.ds.hashmap as map
 import std.string as strings
+import std.string_builder as sb
 import std.bytes as rawbytes
 import std.fs as fs
 import std.llm_hub as hub
@@ -163,7 +164,6 @@ const ID_AUDIO = 109
 const ID_SEND = 110
 const ID_STOP = 111
 const ID_DEMO = 112
-const ID_CPU = 113
 const ID_DRAWER = 114
 const ID_DRAWER_CLOSE = 115
 const ID_MODEL_TAB = 116
@@ -179,8 +179,7 @@ const ID_NEW_PROJECT = 125
 const ID_PROJECT_MEMORY = 126
 const ID_SAVE_MEMORY = 127
 const ID_THEME = 128
-const ID_PROMPT_TAB = 129
-const ID_APPLY_PROMPT = 130
+const ID_GENERAL_TAB = 129
 const ID_FILE = 131
 const ID_RIGHTS_TAB = 132
 const ID_MODULES_TAB = 133
@@ -201,6 +200,17 @@ const ID_PROFILE_KIND = 253
 const ID_CHAT_MODEL = 254
 const ID_CHAT_FILTER = 255
 const ID_PROFILE_DELETE = 256
+const ID_RESPONSE_DISPLAY = 257
+const ID_CATALOG_TAB = 258
+const ID_LOCAL_MODELS_TAB = 259
+const ID_CATALOG_SEARCH = 260
+const ID_CATALOG_RESULTS = 261
+const ID_CATALOG_VARIANT = 262
+const ID_CATALOG_PROJECTOR = 263
+const ID_MODELSCOPE_TAB = 264
+const ID_PROFILE_BASIC = 265
+const ID_PROFILE_PATHS = 266
+const ID_TOOL_RULES_TAB = 267
 const MENU_CHAT_OPEN = 301
 const MENU_CHAT_RENAME = 302
 const MENU_CHAT_EXPORT = 303
@@ -294,6 +304,8 @@ struct UiLayout
   modelTab
   tuningTab
   hubTab
+  responseDisplay
+  generalTab
 end struct
 
 struct HubControls
@@ -319,6 +331,42 @@ struct HubControls
   projectorStamp
 end struct
 
+struct CatalogControls
+  catalogTab
+  modelScopeTab
+  localTab
+  query
+  search
+  sort
+  results
+  status
+  details
+  variant
+  projector
+  models
+  variants
+  projectors
+  selected
+  searched
+  source
+end struct
+
+struct CatalogRequest
+  operation
+  query
+  sort
+  model
+  events
+  source
+end struct
+
+struct CatalogEvent
+  kind
+  entries
+end struct
+
+gCatalog = void
+
 struct NavControls
   projectList
   chatList
@@ -331,10 +379,8 @@ struct NavControls
 end struct
 
 struct PromptControls
-  tab
   systemEdit
   reasoningCombo
-  applyButton
 end struct
 
 struct AccessControls
@@ -350,6 +396,7 @@ struct AccessControls
   install
   toggleModule
   moduleEntries
+  scopeLabel
 end struct
 
 struct HubDownloadRequest
@@ -361,6 +408,8 @@ struct HubDownloadRequest
   modelStamp
   projectorStamp
   events
+  source
+  projectorRevision
 end struct
 
 struct HubCheckEvent
@@ -392,7 +441,6 @@ struct GuiState
   modelEdit
   modelBrowse
   modelLoad
-  cpuCheck
   contextEdit
   maxEdit
   tempEdit
@@ -440,6 +488,7 @@ struct QueuedTurn
   policy
   journal
   modules
+  streamResponses
 end struct
 
 struct InferenceQueue
@@ -470,6 +519,12 @@ struct ProfileControls
   chosenId
   filterEdit
   pageStatus
+  defaultCheck
+  modelName
+  projectorName
+  showPathsButton
+  showPaths
+  draftKind
 end struct
 
 gProfiles = void
@@ -676,15 +731,15 @@ function _paintSettings(hdc, width, height)
   FillRect(hdc, _rect(247, 0, 248, height), gSkin.borderBrush)
   FillRect(hdc, _rect(248, 83, width, 84), gSkin.borderBrush)
   _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  titles = ["Modellprofile", "Inferenz und Sampling", "Modelldownloads", "Projektgedächtnis", "System-Prompt und Reasoning", "Werkzeugrechte und Ordnerfreigaben", "MiniLang-Module"]
-  hints = ["Profile für lokale GGUF-Dateien oder OpenAI-kompatible Server.", "Werte pro Modellprofil einstellen und speichern.", "Installierte Modelle auswählen und neue von Hugging Face laden.", "Gemeinsame Notizen für alle Chats des Projekts.", "Die Einstellungen gelten ab der nächsten Anfrage des Profils.", "Zugriff für den ausgewählten Chat oder als Standard für neue Chats.", "Installierte Werkzeuge und ihre Freigaben verwalten."]
+  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload"]
+  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen."]
   index = gLayout.drawerPage - 1
   _drawText(hdc, titles[index], 279, 22, width - 24, 55, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
   _drawText(hdc, hints[index], 280, 56, width - 24, 79, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
 end function
 
 function _drawButton(pointer)
-  global gSkin, gLayout, gPalette
+  global gSkin, gLayout, gPalette, gCatalog
   item = bytes(64, 0)
   MoveNativeBytes(item, pointer, 64)
   id = rawbytes.readU32LE(item, 4)
@@ -695,26 +750,32 @@ function _drawButton(pointer)
   top = rawbytes.readU32LE(item, 44)
   right = rawbytes.readU32LE(item, 48)
   bottom = rawbytes.readU32LE(item, 52)
-  backgroundBrush = gSkin.sidebarBrush
-  if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE or id == ID_SEND or id == ID_STOP then backgroundBrush = gSkin.inputBrush end if
-  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_HUB_TAB or id == ID_PROMPT_TAB or id == ID_RIGHTS_TAB or id == ID_MODULES_TAB or id == ID_RIGHTS_SAVE or id == ID_ADD_READ_FOLDER or id == ID_ADD_WRITE_FOLDER or id == ID_REMOVE_FOLDER or id == ID_MODULE_INSTALL or id == ID_MODULE_TOGGLE or id == ID_SETTINGS or id == ID_LOAD_MODEL or id == ID_BROWSE_MODEL or id == ID_BROWSE_PROJECTOR or id == ID_HUB_SELECT or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_THEME then backgroundBrush = gSkin.panelBrush end if
-  if id == ID_DRAWER then backgroundBrush = gSkin.canvasBrush end if
+  primaryNav = id == ID_GENERAL_TAB or id == ID_MODEL_TAB or id == ID_HUB_TAB or id == ID_RIGHTS_TAB
+  backgroundBrush = gSkin.canvasBrush
+  if primaryNav then backgroundBrush = gSkin.sidebarBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
   brush = gSkin.buttonBrush
   textColor = gPalette.text
-  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_APPLY_PROMPT or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
-  if id == ID_DRAWER and gLayout.drawerOpen then brush = gSkin.panelBrush end if
-  if (id == ID_MODEL_TAB and gLayout.drawerPage == 1) or (id == ID_TUNING_TAB and gLayout.drawerPage == 2) or (id == ID_HUB_TAB and gLayout.drawerPage == 3) or (id == ID_PROMPT_TAB and gLayout.drawerPage == 5) or (id == ID_RIGHTS_TAB and gLayout.drawerPage == 6) or (id == ID_MODULES_TAB and gLayout.drawerPage == 7) then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
-  if (state & 1) != 0 then brush = gSkin.borderBrush end if
-  if (state & 4) != 0 then textColor = gPalette.muted end if
+  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE then brush = gSkin.inputBrush textColor = gPalette.muted end if
+  page = gLayout.drawerPage
+  selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7))
+  selected = selected or (id == ID_PROFILE_BASIC and page == 1) or (id == ID_TUNING_TAB and page == 2) or (id == ID_TOOL_RULES_TAB and page == 6) or (id == ID_MODULES_TAB and page == 7)
+  selected = selected or (id == ID_CATALOG_TAB and page == 3 and gCatalog.source == hub.HUGGING_FACE) or (id == ID_MODELSCOPE_TAB and page == 3 and gCatalog.source == hub.MODEL_SCOPE) or (id == ID_LOCAL_MODELS_TAB and page == 8)
+  if selected then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
+  if (state & 4) != 0 then brush = gSkin.panelBrush textColor = gPalette.muted end if
+  if (state & 1) != 0 then brush = gSkin.borderBrush textColor = gPalette.text end if
   SelectObject(hdc, brush)
   SelectObject(hdc, GetStockObject(8))
   RoundRect(hdc, left, top, right, bottom, 16, 16)
   label = _readText(hwnd)
   if label == "" and id == ID_AUDIO then label = "+ Audio" end if
   font = gSkin.strongFont
-  if id == ID_MODEL_TAB or id == ID_TUNING_TAB or id == ID_PROMPT_TAB or id == ID_RIGHTS_TAB or id == ID_MODULES_TAB or id == ID_HUB_TAB then font = gSkin.smallFont end if
-  _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  if primaryNav then
+    _drawText(hdc, label, left + 16, top, right - 6, bottom, font, textColor, DT_VCENTER | DT_SINGLELINE)
+  else
+    _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+  end if
 end function
 
 function _drawCombo(pointer)
@@ -743,7 +804,7 @@ function _drawCombo(pointer)
 end function
 
 function _drawList(pointer)
-  global gSkin, gPalette, gNav
+  global gSkin, gPalette, gNav, gCatalog
   item = bytes(64, 0)
   MoveNativeBytes(item, pointer, 64)
   index = rawbytes.readU32LE(item, 8)
@@ -764,6 +825,15 @@ function _drawList(pointer)
   else if (state & 1) != 0 then brush = gSkin.buttonBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), brush)
   if index == 0xFFFFFFFF then return end if
+  if hwnd == gCatalog.results and index < len(gCatalog.models) then
+    model = gCatalog.models[index]
+    slash = strings.indexOf(model.repo, "/", 0)
+    title = strings.substr(model.repo, slash + 1, len(model.repo) - slash - 1)
+    subtitle = strings.substr(model.repo, 0, slash) + "  ·  " + _catalogTask(model.task) + "  ·  " + str(model.downloads) + " Downloads"
+    _drawText(hdc, title, left + 10, top + 3, right - 6, top + 24, gSkin.strongFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+    _drawText(hdc, subtitle, left + 10, top + 25, right - 6, bottom - 3, gSkin.smallFont, gPalette.muted, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+    return
+  end if
   length = SendMessageW(hwnd, LB_GETTEXTLEN, index, 0)
   if length < 0 or length > 1024 then return end if
   buffer = bytes((length + 1) * 2, 0)
@@ -790,7 +860,12 @@ function _controlColor(hdc, child, message)
   if child == gApp.statusLabel or child == gSpeedLabel or child == gPendingLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
   if len(gLayout.drawerItems) > 0 then
     for i = 0 to len(gLayout.drawerItems) - 1
-      if child == gLayout.drawerItems[i].hwnd then brush = gSkin.panelBrush background = gPalette.panel textColor = gPalette.text break end if
+      if child == gLayout.drawerItems[i].hwnd then
+        brush = gSkin.canvasBrush
+        background = gPalette.canvas
+        textColor = gPalette.text
+        break
+      end if
     end for
   end if
   if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit and child != gPendingPreview and child != gNav.projectList and child != gNav.chatList then
@@ -803,9 +878,13 @@ function _controlColor(hdc, child, message)
 end function
 
 function _status(value)
-  global gApp, gProfileUi
-  if gProfileUi is not void and gProfileUi.pageStatus != 0 then SetWindowTextW(gProfileUi.pageStatus, value) end if
+  global gApp
   if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
+end function
+
+function _settingsStatus(value)
+  global gProfileUi
+  if gProfileUi.pageStatus != 0 then SetWindowTextW(gProfileUi.pageStatus, value) end if
 end function
 
 function _formatTranscript(target = void)
@@ -832,8 +911,8 @@ function _scrollTranscript()
 end function
 
 function _error(value)
-  global gApp
-  _status(value)
+  global gApp, gLayout
+  if gLayout.drawerOpen then _settingsStatus(value) else _status(value) end if
   MessageBoxW(gApp.hwnd, value, "MiniLLMGui", 0x10)
 end function
 
@@ -1542,12 +1621,31 @@ function _tuningField(label, value, x, y)
   return _control("EDIT", value, WS_TABSTOP | 0x80, x, y + 21, 142, 28, 0)
 end function
 
+function _syncProfilePaths()
+  global gApp, gProfileUi
+  model = _readText(gApp.modelEdit)
+  projector = _readText(gApp.projectorEdit)
+  modelName = "Keine Datei gewählt"
+  projectorName = "Kein Projektor"
+  if model != "" then modelName = paths.fileName(model) end if
+  if projector != "" then projectorName = paths.fileName(projector) end if
+  SetWindowTextW(gProfileUi.modelName, modelName)
+  SetWindowTextW(gProfileUi.projectorName, projectorName)
+end function
+
 function _showSettings()
-  global gApp, gPrompt, gProfileUi
+  global gApp, gPrompt, gProfileUi, gProfiles
   settings = gApp.settings
   kind = 0
-  if gApp.settings.remoteEndpoint != "" then kind = 1 end if
+  if settings.remoteEndpoint != "" then kind = 1 end if
+  gProfileUi.draftKind = kind
   SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, kind, 0)
+  first = len(gProfiles.entries) == 0
+  currentDefault = gProfileUi.editingId != "" and gProfileUi.editingId == gProfiles.defaultId
+  check = 0
+  if first or currentDefault then check = 1 end if
+  SendMessageW(gProfileUi.defaultCheck, BM_SETCHECK, check, 0)
+  EnableWindow(gProfileUi.defaultCheck, not first and not currentDefault)
   SetWindowTextW(gProfileUi.endpoint, gApp.settings.remoteEndpoint)
   SetWindowTextW(gProfileUi.remoteModel, gApp.settings.remoteModel)
   SetWindowTextW(gProfileUi.keyEnvironment, gApp.settings.keyEnvironment)
@@ -1563,8 +1661,12 @@ function _showSettings()
   if settings.remoteUsage then usage = 1 end if
   SendMessageW(gProfileUi.remoteSampling, BM_SETCHECK, sampling, 0)
   SendMessageW(gProfileUi.remoteUsage, BM_SETCHECK, usage, 0)
-  SetWindowTextW(gProfileUi.backend, gApp.settings.backend)
-  settings = gApp.settings
+  backendIndex = 0
+  gpu = backends.availableGpu()
+  if settings.backend == "cpu" or (settings.backend == "auto" and not settings.requireGpu and settings.gpuLayers <= 0) then backendIndex = 1
+  else if gpu != "" and settings.backend == gpu then backendIndex = 2
+  else if settings.backend != "auto" then backendIndex = -1 end if
+  SendMessageW(gProfileUi.backend, CB_SETCURSEL, backendIndex, 0)
   localPath = settings.modelPath
   if kind == 1 then localPath = "" end if
   SetWindowTextW(gApp.modelEdit, localPath)
@@ -1572,8 +1674,7 @@ function _showSettings()
   SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
   SetWindowTextW(gApp.maxEdit, str(settings.maxTokens))
   SetWindowTextW(gApp.tempEdit, _numericText(settings.temperature))
-  if settings.backend != "cpu" and (settings.requireGpu or settings.backend != "auto") and backends.availableGpu() != "" then SendMessageW(gApp.cpuCheck, BM_SETCHECK, 0, 0)
-  else SendMessageW(gApp.cpuCheck, BM_SETCHECK, 1, 0) end if
+  _syncProfilePaths()
   SetWindowTextW(gApp.tuning.gpuLayers, str(settings.gpuLayers))
   SetWindowTextW(gApp.tuning.batch, str(settings.batchTokens))
   SetWindowTextW(gApp.tuning.threads, str(settings.threads))
@@ -1594,7 +1695,7 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gApp, gLayout, gHub, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi
+  global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
@@ -1627,77 +1728,129 @@ function _buildControls(hwnd)
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
-  gLayout.modelTab = _control("BUTTON", "Modelle", WS_TABSTOP | BS_OWNERDRAW, 22, 96, 96, 34, ID_MODEL_TAB)
-  gLayout.tuningTab = _control("BUTTON", "Tuning", WS_TABSTOP | BS_OWNERDRAW, 125, 96, 96, 34, ID_TUNING_TAB)
-  gPrompt.tab = _control("BUTTON", "Prompt", WS_TABSTOP | BS_OWNERDRAW, 228, 96, 96, 34, ID_PROMPT_TAB)
-  gAccess.rightsTab = _control("BUTTON", "Rechte", WS_TABSTOP | BS_OWNERDRAW, 22, 135, 96, 34, ID_RIGHTS_TAB)
-  gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 125, 135, 96, 34, ID_MODULES_TAB)
-  gLayout.hubTab = _control("BUTTON", "Downloads", WS_TABSTOP | BS_OWNERDRAW, 228, 135, 96, 34, ID_HUB_TAB)
-  gApp.settingsButton = _control("BUTTON", "JSON / XML importieren", WS_TABSTOP | BS_OWNERDRAW, 20, 485, 210, 34, ID_SETTINGS)
-  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 20, 531, 210, 34, ID_THEME)
-  gProfileUi.pageStatus = _control("STATIC", "", 0, 20, 575, 210, 62, 0)
+  gLayout.generalTab = _control("BUTTON", "Allgemein", WS_TABSTOP | BS_OWNERDRAW, 20, 96, 210, 40, ID_GENERAL_TAB)
+  gLayout.modelTab = _control("BUTTON", "Modellprofile", WS_TABSTOP | BS_OWNERDRAW, 20, 142, 210, 40, ID_MODEL_TAB)
+  gLayout.hubTab = _control("BUTTON", "Modellkatalog", WS_TABSTOP | BS_OWNERDRAW, 20, 188, 210, 40, ID_HUB_TAB)
+  gAccess.rightsTab = _control("BUTTON", "Werkzeuge und Rechte", WS_TABSTOP | BS_OWNERDRAW, 20, 234, 210, 40, ID_RIGHTS_TAB)
+  gProfileUi.pageStatus = _control("STATIC", "", 0, 0, 0, 480, 40, 0)
+  gLayout.buildingPage = 5
+  _control("STATIC", "Darstellung", 0, 22, 193, 340, 23, 0)
+  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 221, 280, 36, ID_THEME)
+  _control("STATIC", "Antwortanzeige", 0, 22, 286, 340, 23, 0)
+  gLayout.responseDisplay = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 314, 280, 110, ID_RESPONSE_DISPLAY)
+  SendMessageTextW(gLayout.responseDisplay, CB_ADDSTRING, 0, "Live anzeigen")
+  SendMessageTextW(gLayout.responseDisplay, CB_ADDSTRING, 0, "Nach Abschluss")
+  displayIndex = 0
+  if not gWorkspace.streamResponses then displayIndex = 1 end if
+  SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, displayIndex, 0)
+
+  gLayout.buildingPage = 9
+  _control("STATIC", "Gespeicherte Profile", 0, 22, 174, 210, 20, 0)
+  gProfileUi.listBox = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 200, 210, 225, ID_PROFILE_PICK)
+  _control("BUTTON", "+ Neues Profil", WS_TABSTOP | BS_OWNERDRAW, 22, 437, 210, 34, ID_PROFILE_NEW)
+  gApp.settingsButton = _control("BUTTON", "JSON / XML importieren", WS_TABSTOP | BS_OWNERDRAW, 22, 479, 210, 34, ID_SETTINGS)
+  _control("BUTTON", "Profil löschen", WS_TABSTOP | BS_OWNERDRAW, 22, 521, 210, 34, ID_PROFILE_DELETE)
+  _control("BUTTON", "Grundlagen", WS_TABSTOP | BS_OWNERDRAW, 260, 174, 128, 34, ID_PROFILE_BASIC)
+  gLayout.tuningTab = _control("BUTTON", "Erweitert", WS_TABSTOP | BS_OWNERDRAW, 400, 174, 128, 34, ID_TUNING_TAB)
+  gProfileUi.defaultCheck = _control("BUTTON", "Als Standard für neue Chats", WS_TABSTOP | 0x3, 260, 577, 282, 27, ID_PROFILE_DEFAULT)
+  gApp.modelLoad = _control("BUTTON", "Profil speichern", WS_TABSTOP | BS_OWNERDRAW, 260, 612, 220, 38, ID_LOAD_MODEL)
+
   gLayout.buildingPage = 1
-  _control("STATIC", "MODELLPROFILE", 0, -238, 191, 210, 20, 0)
-  gProfileUi.listBox = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, -238, 215, 210, 142, ID_PROFILE_PICK)
-  _control("BUTTON", "+ Neu", WS_TABSTOP | BS_OWNERDRAW, -238, 367, 100, 34, ID_PROFILE_NEW)
-  _control("BUTTON", "Löschen", WS_TABSTOP | BS_OWNERDRAW, -128, 367, 100, 34, ID_PROFILE_DELETE)
-  _control("STATIC", "Profilname", 0, 22, 191, 280, 20, 0)
-  gProfileUi.nameEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 214, 300, 30, 0)
-  _control("STATIC", "Anbieter", 0, 344, 191, 300, 20, 0)
-  gProfileUi.kindCombo = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 344, 214, 255, 125, ID_PROFILE_KIND)
-  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Lokal · GGUF")
-  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Remote · OpenAI-kompatibel")
-  localLabel = _control("STATIC", "GGUF-Datei", 0, 22, 266, 300, 20, 0)
-  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 289, 454, 30, 0)
-  gApp.modelBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 490, 289, 110, 30, ID_BROWSE_MODEL)
-  projectorLabel = _control("STATIC", "Projektor für Bild und Audio", 0, 22, 335, 300, 20, 0)
-  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 358, 454, 30, 0)
-  gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 490, 358, 110, 30, ID_BROWSE_PROJECTOR)
-  backendLabel = _control("STATIC", "Backend · auto / cpu / vulkan / cuda / opencl", 0, 22, 402, 310, 20, 0)
-  gProfileUi.backend = _control("EDIT", "auto", WS_TABSTOP | 0x80, 22, 423, 142, 28, 0)
-  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 184, 423, 135, 27, ID_CPU)
-  gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 344, 423, 144, 27, ID_DEMO)
-  gProfileUi.localFields = [localLabel, gApp.modelEdit, gApp.modelBrowse, projectorLabel, gApp.projectorEdit, gApp.projectorBrowse, backendLabel, gProfileUi.backend, gApp.cpuCheck, gApp.demoCheck]
-  endpointLabel = _control("STATIC", "API-Adresse · z. B. https://api.openai.com/v1", 0, 22, 266, 560, 20, 0)
-  gProfileUi.endpoint = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 289, 578, 30, 0)
-  remoteModelLabel = _control("STATIC", "Modell-ID beim Anbieter", 0, 22, 335, 280, 20, 0)
-  gProfileUi.remoteModel = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 358, 300, 30, 0)
-  keyLabel = _control("STATIC", "API-Schlüssel", 0, 344, 335, 275, 20, 0)
-  gProfileUi.apiKey = _control("EDIT", "", WS_TABSTOP | 0x80 | 0x20, 344, 358, 256, 30, 0)
-  envLabel = _control("STATIC", "Alternativ: Umgebungsvariable, z. B. OPENAI_API_KEY", 0, 22, 402, 320, 20, 0)
-  gProfileUi.keyEnvironment = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 423, 300, 30, 0)
-  gProfileUi.clearKey = _control("BUTTON", "Gespeicherten Schlüssel entfernen", WS_TABSTOP | 0x3, 344, 423, 260, 30, 0)
-  gProfileUi.remoteSampling = _control("BUTTON", "Sampling senden", WS_TABSTOP | 0x3, 22, 490, 153, 27, 0)
-  gProfileUi.remoteUsage = _control("BUTTON", "Tokenstatistik", WS_TABSTOP | 0x3, 22, 520, 153, 24, 0)
-  gProfileUi.remoteFields = [gProfileUi.remoteSampling, gProfileUi.remoteUsage, endpointLabel, gProfileUi.endpoint, remoteModelLabel, gProfileUi.remoteModel, keyLabel, gProfileUi.apiKey, envLabel, gProfileUi.keyEnvironment, gProfileUi.clearKey]
-  contextLabel = _control("STATIC", "Kontext", 0, 22, 468, 142, 20, 0)
-  gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 22, 489, 142, 28, 0)
-  gProfileUi.localFields = gProfileUi.localFields + [contextLabel, gApp.contextEdit]
-  gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 468)
-  gApp.tempEdit = _tuningField("Temperatur", "0.0", 344, 468)
-  gApp.modelLoad = _control("BUTTON", "Profil speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 548, 220, 38, ID_LOAD_MODEL)
-  _control("BUTTON", "Speichern und als Standard", WS_TABSTOP | BS_OWNERDRAW, 255, 548, 252, 38, ID_PROFILE_DEFAULT)
+  _control("STATIC", "Profilname", 0, 260, 224, 192, 20, 0)
+  gProfileUi.nameEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 247, 192, 30, 0)
+  _control("STATIC", "Modellquelle", 0, 470, 224, 200, 20, 0)
+  gProfileUi.kindCombo = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 470, 247, 200, 146, ID_PROFILE_KIND)
+  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Lokale Datei")
+  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Remote-Adresse")
+  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Aus dem Katalog")
+  localLabel = _control("STATIC", "GGUF-Datei", 0, 260, 288, 400, 20, 0)
+  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 309, 282, 30, 0)
+  gProfileUi.modelName = _control("EDIT", "", 0x80 | ES_READONLY, 260, 309, 282, 30, 0)
+  gApp.modelBrowse = _control("BUTTON", "Auswählen", WS_TABSTOP | BS_OWNERDRAW, 552, 309, 108, 30, ID_BROWSE_MODEL)
+  projectorLabel = _control("STATIC", "Projektor für Bild und Audio", 0, 260, 347, 400, 20, 0)
+  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 368, 282, 30, 0)
+  gProfileUi.projectorName = _control("EDIT", "", 0x80 | ES_READONLY, 260, 368, 282, 30, 0)
+  gApp.projectorBrowse = _control("BUTTON", "Auswählen", WS_TABSTOP | BS_OWNERDRAW, 552, 368, 108, 30, ID_BROWSE_PROJECTOR)
+  gProfileUi.showPathsButton = _control("BUTTON", "Pfade anzeigen", WS_TABSTOP | BS_OWNERDRAW, 260, 421, 192, 32, ID_PROFILE_PATHS)
+  gProfileUi.localFields = [localLabel, gApp.modelEdit, gProfileUi.modelName, gApp.modelBrowse, projectorLabel, gApp.projectorEdit, gProfileUi.projectorName, gApp.projectorBrowse, gProfileUi.showPathsButton]
+  endpointLabel = _control("STATIC", "OpenAI-kompatible API-Adresse", 0, 260, 288, 400, 20, 0)
+  gProfileUi.endpoint = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 309, 400, 30, 0)
+  SendMessageTextW(gProfileUi.endpoint, 0x1501, 1, "https://api.openai.com/v1")
+  remoteModelLabel = _control("STATIC", "Modell-ID beim Anbieter", 0, 260, 347, 192, 20, 0)
+  gProfileUi.remoteModel = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 368, 192, 30, 0)
+  keyLabel = _control("STATIC", "API-Schlüssel", 0, 470, 347, 200, 20, 0)
+  gProfileUi.apiKey = _control("EDIT", "", WS_TABSTOP | 0x80 | 0x20, 470, 368, 200, 30, 0)
+  gProfileUi.remoteFields = [endpointLabel, gProfileUi.endpoint, remoteModelLabel, gProfileUi.remoteModel, keyLabel, gProfileUi.apiKey]
+  _control("STATIC", "Max. Antwort-Tokens", 0, 470, 407, 200, 20, 0)
+  gApp.maxEdit = _control("EDIT", "256", WS_TABSTOP | 0x80, 470, 429, 200, 28, 0)
+  _control("STATIC", "System-Prompt", 0, 260, 462, 400, 20, 0)
+  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 260, 485, 400, 76, 0)
+
   gLayout.buildingPage = 2
+  backendLabel = _control("STATIC", "Ausführung", 0, 260, 224, 280, 20, 0)
+  gProfileUi.backend = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 260, 247, 280, 146, 0)
+  SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, "Automatisch")
+  SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, "CPU")
+  if backends.availableGpu() != "" then SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, backends.label(backends.availableGpu())) end if
+  gApp.tempEdit = _tuningField("Temperatur", "0.0", 260, 288)
   gApp.tuning = TuningControls(
-    _tuningField("GPU-Layer", "-1", 22, 191),
-    _tuningField("Batch", "512", 182, 191),
-    _tuningField("Threads", "0", 22, 251),
-    _tuningField("Top-K", "40", 182, 251),
-    _tuningField("Top-P", "0.95", 22, 311),
-    _tuningField("Seed", "0", 182, 311),
-    _tuningField("Repeat-Penalty", "1.0", 22, 371),
-    _tuningField("Timeout (ms)", "0", 182, 371),
-    _tuningField("Stop-Sequenzen (|)", "", 22, 431),
-    _tuningField("Kontextüberlauf", "drop_oldest", 182, 431),
-    _tuningField("Max. Tool Calls", "4", 22, 491),
-    _tuningField("Zusammenfassung", "2000", 182, 491)
+    _tuningField("GPU-Layer", "-1", 260, 459),
+    _tuningField("Batch", "512", 404, 459),
+    _tuningField("Threads", "0", 548, 459),
+    _tuningField("Top-K", "40", 404, 288),
+    _tuningField("Top-P", "0.95", 548, 288),
+    _tuningField("Seed", "0", 260, 345),
+    _tuningField("Repeat-Penalty", "1.0", 404, 345),
+    _tuningField("Timeout (ms)", "0", 548, 345),
+    _tuningField("Stop-Sequenzen (|)", "", 260, 402),
+    _tuningField("Kontextüberlauf", "drop_oldest", 404, 516),
+    _tuningField("Max. Tool-Aufrufe", "4", 404, 402),
+    _tuningField("Zusammenfassung", "2000", 548, 516)
   )
+  contextLabel = _control("STATIC", "Kontext-Tokens", 0, 260, 516, 142, 20, 0)
+  gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 260, 537, 142, 28, 0)
+  reasoningLabel = _control("STATIC", "Reasoning", 0, 548, 402, 142, 20, 0)
+  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 548, 423, 142, 128, 0)
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Automatisch")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
+  for each item in gLayout.drawerItems
+    if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.hwnd == backendLabel or item.hwnd == gProfileUi.backend or item.hwnd == reasoningLabel or item.hwnd == gPrompt.reasoningCombo or item.hwnd == gApp.tuning.maxToolCalls) then
+      gProfileUi.localFields = gProfileUi.localFields + [item.hwnd]
+    end if
+  end for
+  envLabel = _control("STATIC", "Umgebungsvariable für den API-Schlüssel", 0, 260, 459, 400, 20, 0)
+  gProfileUi.keyEnvironment = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 480, 276, 28, 0)
+  SendMessageTextW(gProfileUi.keyEnvironment, 0x1501, 1, "OPENAI_API_KEY")
+  gProfileUi.clearKey = _control("BUTTON", "Schlüssel löschen", WS_TABSTOP | 0x3, 548, 478, 142, 30, 0)
+  gProfileUi.remoteSampling = _control("BUTTON", "Sampling senden", WS_TABSTOP | 0x3, 260, 522, 170, 27, 0)
+  gProfileUi.remoteUsage = _control("BUTTON", "Tokenstatistik", WS_TABSTOP | 0x3, 442, 522, 164, 27, 0)
+  gProfileUi.remoteFields = gProfileUi.remoteFields + [envLabel, gProfileUi.keyEnvironment, gProfileUi.clearKey, gProfileUi.remoteSampling, gProfileUi.remoteUsage]
   gLayout.buildingPage = 3
-  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 191, 302, 20, 0)
-  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 214, 302, 200, ID_HUB_INSTALLED)
-  gHub.selectButton = _control("BUTTON", "Für Chat auswählen", WS_TABSTOP | BS_OWNERDRAW, 22, 251, 302, 34, ID_HUB_SELECT)
-  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 288, 302, 20, 0)
-  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 308, 302, 170, ID_HUB_CATALOG)
+  gCatalog.catalogTab = _control("BUTTON", "Hugging Face", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 148, 34, ID_CATALOG_TAB)
+  gCatalog.modelScopeTab = _control("BUTTON", "ModelScope", WS_TABSTOP | BS_OWNERDRAW, 180, 174, 138, 34, ID_MODELSCOPE_TAB)
+  gCatalog.localTab = _control("BUTTON", "Lokale Modelle", WS_TABSTOP | BS_OWNERDRAW, 328, 174, 160, 34, ID_LOCAL_MODELS_TAB)
+  gCatalog.query = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 224, 242, 32, 0)
+  SendMessageTextW(gCatalog.query, 0x1501, 1, "Modellname oder Autor/Name")
+  gCatalog.search = _control("BUTTON", "Suchen", WS_TABSTOP | BS_OWNERDRAW, 265, 224, 102, 32, ID_CATALOG_SEARCH)
+  gCatalog.sort = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 264, 214, 110, 0)
+  SendMessageTextW(gCatalog.sort, CB_ADDSTRING, 0, "Nach Downloads")
+  SendMessageTextW(gCatalog.sort, CB_ADDSTRING, 0, "Zuletzt aktualisiert")
+  SendMessageW(gCatalog.sort, CB_SETCURSEL, 0, 0)
+  gCatalog.results = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 305, 321, 240, ID_CATALOG_RESULTS)
+  SendMessageW(gCatalog.results, 0x01A0, 0, 47)
+  gCatalog.status = _control("STATIC", "", 0, 22, 552, 321, 23, 0)
+  gCatalog.details = _control("STATIC", "Wähle ein Modell aus der Trefferliste.", 0, 350, 224, 302, 58, 0)
+  _control("STATIC", "GGUF-Variante", 0, 350, 290, 302, 20, 0)
+  gCatalog.variant = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 350, 313, 302, 280, ID_CATALOG_VARIANT)
+  _control("STATIC", "Projektor für Bild und Audio (optional)", 0, 350, 355, 302, 20, 0)
+  gCatalog.projector = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 350, 378, 302, 240, ID_CATALOG_PROJECTOR)
+  gLayout.buildingPage = 8
+  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 220, 302, 20, 0)
+  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 242, 334, 200, ID_HUB_INSTALLED)
+  gHub.selectButton = _control("BUTTON", "Profil anlegen", WS_TABSTOP | BS_OWNERDRAW, 368, 242, 168, 32, ID_HUB_SELECT)
+  _control("STATIC", "EMPFOHLENE MODELLE", 0, 22, 283, 302, 20, 0)
+  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 305, 514, 170, ID_HUB_CATALOG)
   _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 341, 302, 20, 0)
   gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 360, 302, 28, ID_HUB_REPO)
   _control("STATIC", "GGUF-DATEINAME", 0, 22, 393, 302, 20, 0)
@@ -1710,17 +1863,12 @@ function _buildControls(hwnd)
   _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
   gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
   gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
-  gLayout.buildingPage = 5
-  _control("STATIC", "SYSTEM-PROMPT", 0, 22, 191, 302, 20, 0)
-  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 273, 0)
-  _control("STATIC", "REASONING (MODELLABHÄNGIG)", 0, 22, 506, 302, 20, 0)
-  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 529, 302, 128, 0)
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Auto (Modellvorgabe)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
-  gPrompt.applyButton = _control("BUTTON", "Prompt anwenden", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_APPLY_PROMPT)
+  gLayout.buildingPage = 10
+  _control("BUTTON", "Berechtigungen", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 156, 34, ID_TOOL_RULES_TAB)
+  gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 190, 174, 126, 34, ID_MODULES_TAB)
+  gAccess.scopeLabel = _control("STATIC", "", 0, 22, 218, 302, 26, 0)
   gLayout.buildingPage = 6
-  _control("STATIC", "WERKZEUGRECHTE", 0, 22, 191, 302, 19, 0)
+  _control("STATIC", "Dateien und Chat-Kontext", 0, 22, 252, 302, 19, 0)
   rights = [
     ["list_project_files", "Projektdateien auflisten"],
     ["read_project_file", "Projektdateien lesen"],
@@ -1735,18 +1883,19 @@ function _buildControls(hwnd)
   ]
   for i = 0 to len(rights) - 1
     entry = rights[i]
-    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 211 + i * 21, 302, 21, 140 + i)
+    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 274 + i * 21, 302, 21, 140 + i)
     gAccess.toggles = gAccess.toggles + [[entry[0], control]]
+    if entry[0] == "add_numbers" then gApp.demoCheck = control end if
   end for
-  _control("STATIC", "WEITERE ORDNER (0–15)", 0, 22, 423, 302, 19, 0)
-  gAccess.folderList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 445, 302, 55, 0)
-  gAccess.addRead = _control("BUTTON", "+ Lesen", WS_TABSTOP | BS_OWNERDRAW, 22, 508, 96, 30, ID_ADD_READ_FOLDER)
-  gAccess.addWrite = _control("BUTTON", "+ Schreiben", WS_TABSTOP | BS_OWNERDRAW, 123, 508, 113, 30, ID_ADD_WRITE_FOLDER)
-  gAccess.removeFolder = _control("BUTTON", "Entfernen", WS_TABSTOP | BS_OWNERDRAW, 241, 508, 83, 30, ID_REMOVE_FOLDER)
+  _control("STATIC", "Freigabeordner (0–15)", 0, 350, 252, 302, 19, 0)
+  gAccess.folderList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 350, 276, 302, 150, 0)
+  gAccess.addRead = _control("BUTTON", "+ Lesen", WS_TABSTOP | BS_OWNERDRAW, 350, 436, 82, 30, ID_ADD_READ_FOLDER)
+  gAccess.addWrite = _control("BUTTON", "+ Schreiben", WS_TABSTOP | BS_OWNERDRAW, 440, 436, 107, 30, ID_ADD_WRITE_FOLDER)
+  gAccess.removeFolder = _control("BUTTON", "Entfernen", WS_TABSTOP | BS_OWNERDRAW, 555, 436, 93, 30, ID_REMOVE_FOLDER)
   gAccess.apply = _control("BUTTON", "Rechte speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_RIGHTS_SAVE)
   gLayout.buildingPage = 7
-  _control("STATIC", "INSTALLIERTE MODULWERKZEUGE", 0, 22, 191, 302, 20, 0)
-  gAccess.moduleList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 217, 302, 240, 0)
+  _control("STATIC", "Installierte Modulwerkzeuge", 0, 22, 252, 302, 20, 0)
+  gAccess.moduleList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 276, 302, 184, 0)
   gAccess.toggleModule = _control("BUTTON", "Freigabe umschalten", WS_TABSTOP | BS_OWNERDRAW, 22, 468, 302, 34, ID_MODULE_TOGGLE)
   gAccess.install = _control("BUTTON", "MiniLang-Modul installieren", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_MODULE_INSTALL)
   gLayout.buildingPage = 0
@@ -1761,6 +1910,7 @@ function _buildControls(hwnd)
   _refreshProfiles()
   _populateHubCatalog()
   _refreshInstalled()
+  _syncHubControls()
   _refreshSidebar()
   _syncRightsControls()
   _refreshModuleList()
@@ -1771,7 +1921,7 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
-  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi
+  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
@@ -1815,59 +1965,96 @@ function _layout()
   MoveWindow(gApp.saveButton, 126, height - 160, 103, 32, true)
   MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
   MoveWindow(gSpeedLabel, mainRight - 250, 28, 230, 25, true)
+  catalogWidth = math.min(width - 307, 1320)
+  catalogColumn = (catalogWidth - 18) div 2
+  catalogRight = gLayout.drawerX + 22 + catalogColumn + 18
+  previewHeight = math.min(232, height - 472)
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     x = gLayout.drawerX + item.x
     y = item.y - 82
     fieldWidth = item.width
-    if item.page == 0 or item.x < 0 then
+    fieldHeight = item.height
+    if item.page == 0 then
+      x = item.x
       y = item.y
-      if item.page == 0 then x = item.x end if
-      if item.page == 0 and item.x >= 125 then
-        x = 132
-        if item.x >= 228 then
-          x = 20
-          y += 84
-          if item.y == 96 then x = 20 y = 176 else x = 132 y = 176 end if
-        end if
+      if item.hwnd == gProfileUi.pageStatus then
+        x = gLayout.drawerX + 22
+        y = height - 46
+        fieldWidth = width - x - 190
       end if
-      if item.x < 0 then y += 22 end if
-    else if item.width == 302 and item.page >= 3 then
+    else if item.page == 1 then
+      profileWidth = math.min(730, width - gLayout.drawerX - 284)
+      if item.width == 400 then fieldWidth = profileWidth end if
+      if item.hwnd == gApp.modelEdit or item.hwnd == gApp.projectorEdit or item.hwnd == gProfileUi.modelName or item.hwnd == gProfileUi.projectorName then fieldWidth = profileWidth - 118 end if
+      if item.hwnd == gApp.modelBrowse or item.hwnd == gApp.projectorBrowse then x = gLayout.drawerX + 260 + profileWidth - item.width end if
+    else if item.page == 3 then
+      if item.x >= 350 then
+        x = catalogRight
+        fieldWidth = catalogWidth - catalogColumn - 18
+      else if item.hwnd == gCatalog.search then
+        x = gLayout.drawerX + 22 + catalogColumn - item.width
+      else if item.hwnd == gCatalog.query then fieldWidth = catalogColumn - 112
+      else if item.hwnd == gCatalog.results then
+        fieldWidth = catalogColumn
+        fieldHeight = height - 310
+      else if item.hwnd == gCatalog.status then
+        fieldWidth = catalogColumn
+        y = height - 78
+      end if
+    else if item.page == 8 and item.width == 302 then fieldWidth = 514
+    else if item.width == 302 and (item.page == 4 or item.page == 7 or item.page == 10) then
       fieldWidth = width - 330
       if fieldWidth > 840 then fieldWidth = 840 end if
     end if
-    MoveWindow(item.hwnd, x, y, fieldWidth, item.height, true)
+    if gLayout.drawerPage == 3 then
+      if item.hwnd == gHub.previewEdit then
+        x = catalogRight
+        y = 341
+        fieldWidth = catalogWidth - catalogColumn - 18
+        fieldHeight = previewHeight
+      else if item.hwnd == gHub.downloadButton then
+        x = catalogRight
+        y = 353 + previewHeight
+        fieldWidth = catalogWidth - catalogColumn - 18
+      end if
+    end if
+    MoveWindow(item.hwnd, x, y, fieldWidth, fieldHeight, true)
   end for
   _scrollTranscript()
   InvalidateRect(gApp.hwnd, 0, false)
 end function
 
 function _showDrawerItems()
-  global gLayout, gApp, gNav, gProfileUi
+  global gLayout, gApp, gNav, gProfileUi, gCatalog, gHub
   remoteMode = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
-    footer = item.hwnd == gApp.settingsButton or item.hwnd == gApp.modelLoad
-    showCommon = item.page == 0 and (gLayout.drawerPage != 3 or not footer) and (gLayout.drawerPage != 4 or (not footer and item.hwnd != gNav.themeButton)) and (gLayout.drawerPage != 5 or not footer) and (gLayout.drawerPage != 6 or not footer) and (gLayout.drawerPage != 7 or not footer)
-    profilesPage = gLayout.drawerPage == 1 or gLayout.drawerPage == 2 or gLayout.drawerPage == 5
-    show = item.page == gLayout.drawerPage or showCommon or (item.x < 0 and profilesPage)
-    if item.hwnd == gApp.modelLoad and gLayout.drawerPage == 2 then show = true end if
-    if gLayout.drawerPage == 1 then
-      for each child in gProfileUi.localFields
-        if item.hwnd == child then show = not remoteMode end if
+    page = gLayout.drawerPage
+    profilesPage = page == 1 or page == 2
+    toolsPage = page == 6 or page == 7
+    show = item.page == page or item.page == 0 or (item.page == 9 and profilesPage) or (item.page == 10 and toolsPage)
+    if page == 3 and (item.hwnd == gHub.previewEdit or item.hwnd == gHub.downloadButton) then show = true end if
+    if page == 8 and (item.hwnd == gCatalog.catalogTab or item.hwnd == gCatalog.modelScopeTab or item.hwnd == gCatalog.localTab) then show = true end if
+    if show and profilesPage then
+      hiddenFields = gProfileUi.remoteFields
+      if remoteMode then hiddenFields = gProfileUi.localFields end if
+      for each child in hiddenFields
+        if item.hwnd == child then show = false break end if
       end for
-      for each child in gProfileUi.remoteFields
-        if item.hwnd == child then show = remoteMode end if
-      end for
+      if page == 1 and not remoteMode then
+        if item.hwnd == gApp.modelEdit or item.hwnd == gApp.projectorEdit then show = gProfileUi.showPaths
+        else if item.hwnd == gProfileUi.modelName or item.hwnd == gProfileUi.projectorName then show = not gProfileUi.showPaths end if
+      end if
     end if
     if gLayout.drawerOpen and show then ShowWindow(item.hwnd, 5)
     else ShowWindow(item.hwnd, 0) end if
-    if item.page == 0 then InvalidateRect(item.hwnd, 0, true) end if
+    if show then InvalidateRect(item.hwnd, 0, true) end if
   end for
 end function
 
 function _toggleDrawer()
-  global gLayout, gApp, gHub, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
+  global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
   if gLayout.drawerOpen then showChat = 0 end if
@@ -1879,12 +2066,13 @@ function _toggleDrawer()
   _showDrawerItems()
   _layout()
   if gLayout.drawerOpen then
-    if gLayout.drawerPage == 1 then SetFocus(gApp.modelEdit)
-    else if gLayout.drawerPage == 2 then SetFocus(gApp.tuning.gpuLayers)
+    if gLayout.drawerPage == 1 then SetFocus(gProfileUi.nameEdit)
+    else if gLayout.drawerPage == 2 then SetFocus(gApp.tempEdit)
     else if gLayout.drawerPage == 4 then SetFocus(gNav.memoryEdit)
-    else if gLayout.drawerPage == 5 then SetFocus(gPrompt.systemEdit)
+    else if gLayout.drawerPage == 5 then SetFocus(gLayout.responseDisplay)
     else if gLayout.drawerPage == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
-    else if gLayout.drawerPage == 7 then _refreshModuleList() SetFocus(gAccess.moduleList)
+    else if gLayout.drawerPage == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
+    else if gLayout.drawerPage == 3 then SetFocus(gCatalog.query)
     else SetFocus(gHub.installedCombo) end if
   else
     _showHistory()
@@ -1895,30 +2083,42 @@ function _toggleDrawer()
 end function
 
 function _selectDrawerPage(page)
-  global gLayout, gApp, gHub, gNav, gWorkspace, gPrompt, gAccess
+  global gLayout, gApp, gHub, gCatalog, gNav, gWorkspace, gProfileUi, gAccess
+  previous = gLayout.drawerPage
   gLayout.drawerPage = page
+  if previous != page then _settingsStatus("") end if
+  if previous != page and (previous == 3 or page == 3 or previous == 8 or page == 8) and not gHub.downloading then
+    if page == 3 then _catalogChoiceChanged()
+    else _invalidateHubPreview() end if
+  end if
   _showDrawerItems()
+  if previous == 3 or page == 3 then _layout() end if
   InvalidateRect(gApp.hwnd, 0, false)
-  if page == 1 then SetFocus(gApp.modelEdit)
-  else if page == 2 then SetFocus(gApp.tuning.gpuLayers)
-  else if page == 5 then SetFocus(gPrompt.systemEdit)
+  if page == 1 then SetFocus(gProfileUi.nameEdit)
+  else if page == 2 then SetFocus(gApp.tempEdit)
+  else if page == 5 then SetFocus(gLayout.responseDisplay)
   else if page == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
-  else if page == 7 then _refreshModuleList() SetFocus(gAccess.moduleList)
+  else if page == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
   else if page == 4 then
     memory = try(gWorkspace.readMemory(gWorkspace.activeProjectId))
     if typeof(memory) == "error" then _error(memory.message) return end if
     SetWindowTextW(gNav.memoryEdit, memory)
     SetFocus(gNav.memoryEdit)
+  else if page == 3 then
+    SetFocus(gCatalog.query)
+    if not gCatalog.searched and not gHub.downloading and gApp.smokeMode == "" then _startCatalogSearch() end if
   else _refreshInstalled() SetFocus(gHub.installedCombo) end if
+  _syncHubControls()
 end function
 
 function _syncRightsControls()
-  global gAccess, gWorkspace, gApp
+  global gAccess, gWorkspace
   if gAccess.folderList == 0 then return end if
+  record = gWorkspace.findChat(gWorkspace.activeChatId)
+  scope = "Standard für neue Chats"
+  if record is not void then scope = "Chat „" + record.title + "“" end if
+  SetWindowTextW(gAccess.scopeLabel, scope)
   policy = gWorkspace.activePolicy()
-  demoEnabled = 0
-  if policy.allows("add_numbers") then demoEnabled = 1 end if
-  SendMessageW(gApp.demoCheck, BM_SETCHECK, demoEnabled, 0)
   for i = 0 to len(gAccess.toggles) - 1
     entry = gAccess.toggles[i]
     checked = 0
@@ -2042,6 +2242,182 @@ function _applyHubPreset(index)
   _invalidateHubPreview()
 end function
 
+function _catalogTask(task)
+  if task == "text-generation" or task == "text2text-generation" then return "Text" end if
+  if task == "image-text-to-text" or task == "visual-question-answering" then return "Text + Bild" end if
+  if task == "automatic-speech-recognition" then return "Transkription" end if
+  if task == "audio-text-to-text" then return "Text + Audio" end if
+  if task == "feature-extraction" or task == "sentence-similarity" then return "Embeddings" end if
+  if task == "" then return "GGUF" end if
+  return task
+end function
+
+function _syncHubControls()
+  global gApp, gHub, gCatalog, gLayout
+  idle = not gHub.downloading
+  browsing = gHub.operation == "catalog_search" or gHub.operation == "catalog_files"
+  for each control in [gApp.modelLoad, gHub.repoEdit, gHub.fileEdit, gHub.projectorEdit, gHub.catalogCombo, gHub.installedCombo, gHub.selectButton, gCatalog.query, gCatalog.sort, gCatalog.results]
+    EnableWindow(control, idle)
+  end for
+  EnableWindow(gCatalog.variant, idle and len(gCatalog.variants) > 0)
+  EnableWindow(gCatalog.projector, idle and len(gCatalog.projectors) > 0)
+  EnableWindow(gCatalog.catalogTab, idle)
+  EnableWindow(gCatalog.modelScopeTab, idle)
+  EnableWindow(gCatalog.search, idle or browsing)
+  if browsing then SetWindowTextW(gCatalog.search, "Abbrechen")
+  else SetWindowTextW(gCatalog.search, "Suchen") end if
+  ready = gLayout.drawerPage != 3 or len(gCatalog.variants) > 0
+  EnableWindow(gHub.downloadButton, not browsing and (ready or not idle))
+end function
+
+function _catalogWorker(request)
+  entries = void
+  if request.operation == "catalog_search" then entries = try(hub.searchModels(request.query, request.sort, 40, request.source))
+  else entries = try(hub.catalogFiles(request.model.repo, request.model.revision, request.model.source)) end if
+  if typeof(entries) == "error" then
+    request.events.Send(hub.HubEvent("error", entries.message, 0, 0, ""))
+    return entries
+  end if
+  request.events.Send(CatalogEvent(request.operation, entries))
+  return true
+end function
+
+function _startCatalogRequest(operation, query, sort, model)
+  global gApp, gHub, gCatalog
+  if gHub.downloading or gApp.closing then return false end if
+  events = try(channels.Channel.new(8))
+  if typeof(events) == "error" then _error(events.message) return false end if
+  worker = Thread(_catalogWorker, "MiniLLMGui-huggingface-catalog")
+  if not worker.Start(CatalogRequest(operation, query, sort, model, events, gCatalog.source)) then
+    events.Dispose()
+    _error("Katalog-Thread konnte nicht starten.")
+    return false
+  end if
+  gHub.events = events
+  gHub.worker = worker
+  gHub.downloading = true
+  gHub.operation = operation
+  _syncHubControls()
+  return true
+end function
+
+function _selectCatalogSource(source)
+  global gCatalog, gHub
+  if gHub.downloading then return end if
+  if gCatalog.source != source then
+    _clearCatalogFiles()
+    gCatalog.source = source
+    gCatalog.searched = false
+    gCatalog.models = []
+    gCatalog.selected = void
+    SendMessageW(gCatalog.results, LB_RESETCONTENT, 0, 0)
+    SetWindowTextW(gCatalog.status, "")
+    SetWindowTextW(gCatalog.details, "Wähle ein Modell aus der Trefferliste.")
+    InvalidateRect(gCatalog.catalogTab, 0, true)
+    InvalidateRect(gCatalog.modelScopeTab, 0, true)
+  end if
+  _selectDrawerPage(3)
+end function
+
+function _clearCatalogFiles()
+  global gCatalog
+  gCatalog.variants = []
+  gCatalog.projectors = []
+  SendMessageW(gCatalog.variant, CB_RESETCONTENT, 0, 0)
+  SendMessageW(gCatalog.projector, CB_RESETCONTENT, 0, 0)
+  _invalidateHubPreview()
+end function
+
+function _startCatalogSearch()
+  global gCatalog, gHub
+  if gHub.downloading then
+    if gHub.operation == "catalog_search" or gHub.operation == "catalog_files" then
+      gHub.worker.Stop()
+      SetWindowTextW(gCatalog.status, "Abbruch angefordert …")
+    end if
+    return
+  end if
+  query = strings.trim(_readText(gCatalog.query))
+  sort = "downloads"
+  if SendMessageW(gCatalog.sort, CB_GETCURSEL, 0, 0) == 1 then sort = "lastModified" end if
+  _clearCatalogFiles()
+  gCatalog.models = []
+  gCatalog.selected = void
+  SendMessageW(gCatalog.results, LB_RESETCONTENT, 0, 0)
+  SetWindowTextW(gCatalog.details, "Wähle ein Modell aus der Trefferliste.")
+  if _startCatalogRequest("catalog_search", query, sort, void) then
+    gCatalog.searched = true
+    SetWindowTextW(gCatalog.status, hub.sourceLabel(gCatalog.source) + " wird durchsucht …")
+  end if
+end function
+
+function _selectCatalogModel()
+  global gCatalog, gHub
+  if gHub.downloading then return end if
+  index = SendMessageW(gCatalog.results, LB_GETCURSEL, 0, 0)
+  if index < 0 or index >= len(gCatalog.models) then return end if
+  _clearCatalogFiles()
+  gCatalog.selected = gCatalog.models[index]
+  title = gCatalog.selected.repo + "\r\n" + _catalogTask(gCatalog.selected.task)
+  if gCatalog.selected.license != "" then title = title + " · " + gCatalog.selected.license end if
+  SetWindowTextW(gCatalog.details, title)
+  if _startCatalogRequest("catalog_files", "", "", gCatalog.selected) then
+    SetWindowTextW(gHub.previewEdit, "GGUF-Varianten werden geladen …")
+  end if
+end function
+
+function _showCatalogResults(entries)
+  global gCatalog
+  gCatalog.models = entries
+  for each entry in entries
+    SendMessageTextW(gCatalog.results, LB_ADDSTRING, 0, entry.repo)
+  end for
+  count = len(entries)
+  status = str(count) + " Treffer"
+  if count == 0 then status = "Keine passenden GGUF-Repositories gefunden."
+  else if count == 40 then status = "40 Treffer angezeigt. Bei Bedarf Suche eingrenzen." end if
+  SetWindowTextW(gCatalog.status, status)
+end function
+
+function _showCatalogFiles(entries)
+  global gCatalog
+  recommended = -1
+  SendMessageTextW(gCatalog.projector, CB_ADDSTRING, 0, "Kein Projektor")
+  for each entry in entries
+    label = _hubSize(entry.size) + " · " + entry.name
+    if entry.projector then
+      gCatalog.projectors = gCatalog.projectors + [entry]
+      SendMessageTextW(gCatalog.projector, CB_ADDSTRING, 0, label)
+    else
+      if recommended < 0 and strings.endsWith(strings.toLowerAscii(entry.name), "q4_k_m.gguf") then
+        recommended = len(gCatalog.variants)
+      end if
+      gCatalog.variants = gCatalog.variants + [entry]
+      SendMessageTextW(gCatalog.variant, CB_ADDSTRING, 0, label)
+    end if
+  end for
+  if recommended < 0 then recommended = 0 end if
+  SendMessageW(gCatalog.variant, CB_SETCURSEL, recommended, 0)
+  SendMessageW(gCatalog.projector, CB_SETCURSEL, 0, 0)
+  _catalogChoiceChanged()
+end function
+
+function _catalogChoiceChanged()
+  global gCatalog, gHub
+  _invalidateHubPreview()
+  index = SendMessageW(gCatalog.variant, CB_GETCURSEL, 0, 0)
+  if index >= 0 and index < len(gCatalog.variants) then
+    variant = gCatalog.variants[index]
+    detail = variant.name + "\r\nDownloadgröße: " + _hubSize(variant.size)
+    projector = SendMessageW(gCatalog.projector, CB_GETCURSEL, 0, 0)
+    if projector > 0 and projector <= len(gCatalog.projectors) then detail = detail + " + " + _hubSize(gCatalog.projectors[projector - 1].size) end if
+    SetWindowTextW(gHub.previewEdit, detail)
+  else if gCatalog.selected is not void then
+    SetWindowTextW(gHub.previewEdit, "Keine einzelne GGUF-Modelldatei im Hauptordner gefunden.")
+  end if
+  _syncHubControls()
+end function
+
 function _invalidateHubPreview()
   global gHub
   if gHub.downloading or gHub.previewEdit == 0 then return end if
@@ -2056,14 +2432,15 @@ end function
 function _refreshInstalled()
   global gHub
   pathsFound = hub.installed()
-  if typeof(pathsFound) == "error" then _status(pathsFound.message) return end if
+  if typeof(pathsFound) == "error" then _settingsStatus(pathsFound.message) return end if
   gHub.installedPaths = pathsFound
   SendMessageW(gHub.installedCombo, CB_RESETCONTENT, 0, 0)
   if len(pathsFound) == 0 then SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, "Noch keine Modelle installiert")
   else
     for i = 0 to len(pathsFound) - 1
-      folder = paths.fileName(paths.directoryName(pathsFound[i]))
-      label = folder + " / " + paths.fileName(pathsFound[i])
+      directory = paths.directoryName(pathsFound[i])
+      label = paths.fileName(directory) + " / " + paths.fileName(pathsFound[i])
+      if paths.fileName(paths.directoryName(directory)) == "ModelScope" then label = "ModelScope · " + label end if
       SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, label)
     end for
   end if
@@ -2071,7 +2448,7 @@ function _refreshInstalled()
 end function
 
 function _selectInstalled()
-  global gApp, gHub, gProfileUi
+  global gHub
   selected = SendMessageW(gHub.installedCombo, CB_GETCURSEL, 0, 0)
   if selected < 0 or selected >= len(gHub.installedPaths) then _error("Noch kein Modell installiert.") return end if
   model = gHub.installedPaths[selected]
@@ -2081,23 +2458,34 @@ function _selectInstalled()
   if typeof(names) == "array" and len(names) > 0 then
     for i = 0 to len(names) - 1
       lower = strings.toLowerAscii(names[i])
-      if strings.startsWith(lower, "mmproj") and strings.endsWith(lower, ".gguf") then projector = paths.join(folder, names[i]) break end if
+      if hub.isProjector(lower) and strings.endsWith(lower, ".gguf") then
+        if projector != "" then projector = "" break end if
+        projector = paths.join(folder, names[i])
+      end if
     end for
   end if
+  _fillLocalProfile(model, projector)
+  _settingsStatus("Modell ausgewählt. Speichere das neue Profil.")
+end function
+
+function _fillLocalProfile(model, projector)
+  global gApp, gProfileUi
   _editProfile("")
-  SetWindowTextW(gProfileUi.nameEdit, paths.fileName(model))
+  name = paths.fileName(model)
+  if len(name) > 80 then name = strings.substr(name, 0, 80) end if
+  SetWindowTextW(gProfileUi.nameEdit, name)
   SetWindowTextW(gApp.modelEdit, model)
   SetWindowTextW(gApp.projectorEdit, projector)
+  _syncProfilePaths()
   _selectDrawerPage(1)
-  _status("Modell ausgewählt. Speichere das neue Profil.")
 end function
 
 function _downloadHubWorker(request)
-  model = try(hub.download(request.repo, request.filename, request.revision, request.events, request.modelStamp))
+  model = try(hub.download(request.repo, request.filename, request.revision, request.events, request.modelStamp, request.source))
   if typeof(model) == "error" then request.events.Send(hub.HubEvent("error", model.message, 0, 0, "")) return model end if
   projector = ""
   if request.projector != "" then
-    projector = try(hub.download(request.repo, request.projector, request.revision, request.events, request.projectorStamp))
+    projector = try(hub.download(request.repo, request.projector, request.projectorRevision, request.events, request.projectorStamp, request.source))
     if typeof(projector) == "error" then
       request.events.Send(hub.HubEvent("partial", projector.message, 0, 0, model))
       return true
@@ -2113,7 +2501,7 @@ function _hubSize(bytes)
 end function
 
 function _inspectHubWorker(request)
-  peek = try(hub.inspect(request.repo, request.filename, request.revision, request.projector, request.context))
+  peek = try(hub.inspect(request.repo, request.filename, request.revision, request.projector, request.context, request.source, request.projectorRevision))
   if typeof(peek) == "error" then
     request.events.Send(hub.HubEvent("error", peek.message, 0, 0, ""))
     return peek
@@ -2142,34 +2530,55 @@ function _inspectHubWorker(request)
 end function
 
 function _startHubDownload()
-  global gApp, gHub
+  global gApp, gHub, gCatalog, gLayout
   if gHub.downloading then
+    if gHub.operation == "catalog_search" or gHub.operation == "catalog_files" then return end if
     gHub.worker.Stop()
-    if gHub.operation == "inspect" then _status("Prüfung wird abgebrochen ...")
-    else _status("Download wird abgebrochen ...") end if
+    if gHub.operation == "inspect" then _settingsStatus("Prüfung wird abgebrochen ...")
+    else _settingsStatus("Download wird abgebrochen ...") end if
     return
   end if
-  repo = strings.trim(_readText(gHub.repoEdit))
-  filename = strings.trim(_readText(gHub.fileEdit))
-  projector = strings.trim(_readText(gHub.projectorEdit))
+  repo = ""
+  filename = ""
+  projector = ""
+  revision = "main"
+  projectorRevision = ""
+  source = hub.HUGGING_FACE
+  if gLayout.drawerPage == 3 then
+    index = SendMessageW(gCatalog.variant, CB_GETCURSEL, 0, 0)
+    if gCatalog.selected is void or index < 0 or index >= len(gCatalog.variants) then return end if
+    repo = gCatalog.selected.repo
+    source = gCatalog.selected.source
+    revision = gCatalog.variants[index].revision
+    filename = gCatalog.variants[index].name
+    selection = SendMessageW(gCatalog.projector, CB_GETCURSEL, 0, 0)
+    if selection > 0 and selection <= len(gCatalog.projectors) then
+      projector = gCatalog.projectors[selection - 1].name
+      projectorRevision = gCatalog.projectors[selection - 1].revision
+    end if
+  else
+    repo = strings.trim(_readText(gHub.repoEdit))
+    filename = strings.trim(_readText(gHub.fileEdit))
+    projector = strings.trim(_readText(gHub.projectorEdit))
+    preset = hub.matchingPreset(repo, filename)
+    if preset is not void then revision = preset.revision end if
+  end if
+  if projectorRevision == "" then projectorRevision = revision end if
   if projector == filename then _error("Projektor und Modell brauchen unterschiedliche Dateien.") return end if
-  modelTarget = try(hub.modelPath(repo, filename))
+  modelTarget = try(hub.modelPath(repo, filename, source))
   if typeof(modelTarget) == "error" then _error(modelTarget.message) return end if
   projectorTarget = ""
   if projector != "" then
-    projectorTarget = try(hub.modelPath(repo, projector))
+    projectorTarget = try(hub.modelPath(repo, projector, source))
     if typeof(projectorTarget) == "error" then _error(projectorTarget.message) return end if
   end if
-  revision = "main"
-  preset = hub.matchingPreset(repo, filename)
-  if preset is not void then revision = preset.revision end if
   context = toNumber(strings.trim(_readText(gApp.contextEdit)))
   if typeof(context) != "int" or context < 64 or context > 131072 then _error("Bitte eine gültige Kontextgröße in den Modelleinstellungen wählen.") return end if
-  key = repo + "|" + filename + "|" + projector + "|" + revision + "|" + str(context)
+  key = source + "|" + repo + "|" + filename + "|" + projector + "|" + revision + "|" + projectorRevision + "|" + str(context)
   inspect = key != gHub.previewKey
   events = try(channels.Channel.new(128))
   if typeof(events) == "error" then _error(events.message) return end if
-  request = HubDownloadRequest(repo, filename, projector, revision, context, gHub.modelStamp, gHub.projectorStamp, events)
+  request = HubDownloadRequest(repo, filename, projector, revision, context, gHub.modelStamp, gHub.projectorStamp, events, source, projectorRevision)
   operation = "download"
   worker = void
   if inspect then
@@ -2193,34 +2602,35 @@ function _startHubDownload()
     gHub.projectorTarget = projectorTarget
     SetWindowTextW(gHub.downloadButton, "Download abbrechen")
   end if
-  EnableWindow(gApp.modelLoad, false)
-  EnableWindow(gHub.repoEdit, false)
-  EnableWindow(gHub.fileEdit, false)
-  EnableWindow(gHub.projectorEdit, false)
-  EnableWindow(gHub.catalogCombo, false)
-  EnableWindow(gHub.installedCombo, false)
-  EnableWindow(gHub.selectButton, false)
-  if inspect then _status("Modell wird geprüft ...") else _status("Hugging-Face-Download gestartet ...") end if
+  _syncHubControls()
+  if inspect then _settingsStatus("Modell wird geprüft ...") else _settingsStatus("Download von " + hub.sourceLabel(source) + " gestartet ...") end if
 end function
 
 function _handleHubEvent(event)
-  global gApp, gHub
+  global gApp, gHub, gCatalog, gLayout
+  if event.kind == "catalog_search" then _showCatalogResults(event.entries) return end if
+  if event.kind == "catalog_files" then _showCatalogFiles(event.entries) return end if
   if event.kind == "progress" then
     label = "Download: " + event.message + " – " + str(event.doneBytes >> 20) + " MiB"
     if event.totalBytes > 0 then label = label + " / " + str(event.totalBytes >> 20) + " MiB" end if
-    _status(label)
+    _settingsStatus(label)
     return
   end if
   if event.kind == "error" then
-    if gHub.operation == "inspect" then
+    if gHub.operation == "catalog_search" then
+      SetWindowTextW(gCatalog.status, "Katalogsuche fehlgeschlagen.")
+      SetWindowTextW(gCatalog.details, event.message)
+    else if gHub.operation == "catalog_files" then
       SetWindowTextW(gHub.previewEdit, event.message)
-      _status("Modellprüfung fehlgeschlagen.")
+    else if gHub.operation == "inspect" then
+      SetWindowTextW(gHub.previewEdit, event.message)
+      _settingsStatus("Modellprüfung fehlgeschlagen.")
     else
       if event.message == hub.FILE_CHANGED then
         gHub.previewKey = ""
         SetWindowTextW(gHub.previewEdit, event.message)
       end if
-      _status("Download fehlgeschlagen: " + event.message)
+      _settingsStatus("Download fehlgeschlagen: " + event.message)
     end if
     return
   end if
@@ -2230,24 +2640,24 @@ function _handleHubEvent(event)
     gHub.modelStamp = event.modelStamp
     gHub.projectorStamp = event.projectorStamp
     SetWindowTextW(gHub.previewEdit, event.message)
-    _status("GGUF-Prüfung abgeschlossen.")
+    _settingsStatus("GGUF-Prüfung abgeschlossen.")
     return
   end if
   if event.kind == "done" or event.kind == "partial" then
     if event.kind == "partial" and event.message == hub.FILE_CHANGED then gHub.previewKey = "" end if
-    SetWindowTextW(gApp.modelEdit, event.path)
     projector = event.message
     if event.kind == "partial" then projector = "" end if
-    SetWindowTextW(gApp.projectorEdit, projector)
     _refreshInstalled()
-    _selectDrawerPage(1)
-    if event.kind == "partial" then _status("Modell geladen; Projektor fehlgeschlagen: " + event.message)
-    else _status("Download fertig. Wähle die Datei für ein Modellprofil aus.") end if
+    profileOpened = gApp.smokeMode == "--smoke-hub" or (gLayout.drawerOpen and (gLayout.drawerPage == 3 or gLayout.drawerPage == 8))
+    if profileOpened then _fillLocalProfile(event.path, projector) end if
+    if event.kind == "partial" then _settingsStatus("Modell geladen; Projektor fehlgeschlagen: " + event.message)
+    else if profileOpened then _settingsStatus("Download fertig. Speichere das neue Modellprofil.")
+    else _settingsStatus("Download fertig. Das Modell steht unter Lokale Modelle bereit.") end if
   end if
 end function
 
 function _pollHub()
-  global gApp, gHub
+  global gApp, gHub, gCatalog
   if not gHub.downloading then return end if
   for i = 0 to 99
     received = gHub.events.TryReceive()
@@ -2274,16 +2684,12 @@ function _pollHub()
   gHub.pendingKey = ""
   gHub.modelTarget = ""
   gHub.projectorTarget = ""
-  EnableWindow(gApp.modelLoad, true)
-  EnableWindow(gHub.repoEdit, true)
-  EnableWindow(gHub.fileEdit, true)
-  EnableWindow(gHub.projectorEdit, true)
-  EnableWindow(gHub.catalogCombo, true)
-  EnableWindow(gHub.installedCombo, true)
-  EnableWindow(gHub.selectButton, true)
+  _syncHubControls()
   if workerStatus == "Stopped" then
-    if operation == "inspect" then _invalidateHubPreview() _status("Prüfung abgebrochen.")
-    else _status("Download abgebrochen.") end if
+    if operation == "catalog_search" then SetWindowTextW(gCatalog.status, "Suche abgebrochen.")
+    else if operation == "catalog_files" then SetWindowTextW(gHub.previewEdit, "Dateiliste abgebrochen.")
+    else if operation == "inspect" then _invalidateHubPreview() _settingsStatus("Prüfung abgebrochen.")
+    else _settingsStatus("Download abgebrochen.") end if
   end if
   button = "Modell prüfen"
   if gHub.previewKey != "" then
@@ -2563,32 +2969,20 @@ function _settingsFromControls()
       settings.protectedApiKey = cipher
     end if
   else
-    settings.backend = strings.toLowerAscii(strings.trim(_readText(gProfileUi.backend)))
-    if settings.backend != "auto" and settings.backend != "cpu" and settings.backend != backends.availableGpu() then return error(1784, "Dieses Programm enthält den GPU-Backend " + settings.backend + " nicht.") end if
-    settings.requireGpu = backends.availableGpu() != "" and settings.backend != "cpu" and SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
+    execution = SendMessageW(gProfileUi.backend, CB_GETCURSEL, 0, 0)
+    if execution < 0 then return error(1784, "Wähle unter Erweitert eine verfügbare Ausführung für dieses Profil.") end if
+    gpu = backends.availableGpu()
+    settings.backend = "auto"
+    if execution == 1 then settings.backend = "cpu"
+    else if execution == 2 then settings.backend = gpu end if
+    settings.requireGpu = gpu != "" and settings.backend != "cpu"
     if settings.requireGpu then
       if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
-    else
-      settings.backend = "cpu"
-      settings.gpuLayers = 0
-    end if
+    else settings.gpuLayers = 0 end if
   end if
   valid = try(settings.validate())
   if typeof(valid) == "error" then return valid end if
   return settings
-end function
-
-function _applyPromptControls()
-  global gApp, gPrompt, gProfileUi
-  if _readText(gApp.modelEdit) == "" and _readText(gApp.projectorEdit) == "" and _readText(gProfileUi.endpoint) == "" then
-    gApp.settings.systemPrompt = _readText(gPrompt.systemEdit)
-    index = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
-    gApp.settings.reasoningMode = "auto"
-    if index == 1 then gApp.settings.reasoningMode = "off" end if
-    if index == 2 then gApp.settings.reasoningMode = "on" end if
-    return true
-  end if
-  return _saveProfile(false)
 end function
 
 function _persistAppSettings()
@@ -2822,7 +3216,7 @@ function _send()
       if typeof(saved) == "error" then record.modelId = "" _error(saved.message) return end if
     end if
   end if
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules)
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
@@ -2897,6 +3291,8 @@ function _editProfile(id)
   global gApp, gProfiles, gProfileUi
   profile = gProfiles.find(id)
   gProfileUi.editingId = id
+  gProfileUi.showPaths = false
+  SetWindowTextW(gProfileUi.showPathsButton, "Pfade anzeigen")
   if profile is void then
     gApp.settings = cfg.Settings.defaults()
     SetWindowTextW(gProfileUi.nameEdit, "")
@@ -2935,7 +3331,7 @@ function _saveProfile(makeDefault)
   _showSettings()
   if makeDefault or gProfileUi.chosenId == "" then gProfileUi.chosenId = id end if
   _refreshProfiles()
-  if makeDefault then _status("Standardmodell gespeichert.") else _status("Modellprofil gespeichert.") end if
+  if makeDefault then _settingsStatus("Standardmodell gespeichert.") else _settingsStatus("Modellprofil gespeichert.") end if
   return true
 end function
 
@@ -2978,7 +3374,7 @@ function _deleteProfile()
   end if
   if gProfileUi.chosenId == profile.id then gProfileUi.chosenId = gProfiles.defaultId end if
   _editProfile(gProfiles.defaultId)
-  _status("Modellprofil gelöscht.")
+  _settingsStatus("Modellprofil gelöscht.")
   return true
 end function
 
@@ -3004,8 +3400,30 @@ function _paintTurn(turn)
   end if
   if turn.filePath != "" then _appendAttachment(turn.filePath, "file") end if
   _append("\r\nMINILLM\r\n")
+  if turn.streamResponses then
+    for each event in turn.journal.toArray()
+      _handleEvent(event)
+    end for
+  else _paintCompleteTurn(turn) end if
+end function
+
+function _paintCompleteTurn(turn)
+  terminal = turn.journal.get(turn.journal.len() - 1)
+  if terminal is void then return end if
+  completed = terminal.kind == "done"
+  if not completed and terminal.kind != "error" and terminal.kind != "cancelled" then return end if
+
+  text = sb.StringBuilder.withCapacity(1024)
   for each event in turn.journal.toArray()
-    _handleEvent(event)
+    if event.kind == "text" then
+      if completed then text.appendString(event.text) end if
+    else
+      if text.len() > 0 then
+        _appendMarkdown(text.toString())
+        text.clear()
+      end if
+      _handleEvent(event)
+    end if
   end for
 end function
 
@@ -3085,7 +3503,10 @@ function _receiveTurnEvent(turn, event)
   else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
   else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, "Generierung abgebrochen")
   end if
-  if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _handleEvent(event) end if
+  if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then
+    if turn.streamResponses then _handleEvent(event)
+    else _paintCompleteTurn(turn) end if
+  end if
 end function
 
 function _poll()
@@ -3179,6 +3600,7 @@ end function
 function _setupRemoteSmoke(settings)
   global gProfiles, gProfileUi, gWorkspace, gApp
   _toggleDrawer()
+  _selectDrawerPage(1)
   _editProfile("")
   SetWindowTextW(gProfileUi.nameEdit, "Remote test")
   SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
@@ -3373,7 +3795,7 @@ function _command(id)
   end if
   if id == ID_SAVE_MEMORY then
     written = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, _readText(gNav.memoryEdit)))
-    if typeof(written) == "error" then _error(written.message) else _status("Projektgedächtnis gespeichert.") end if
+    if typeof(written) == "error" then _error(written.message) else _settingsStatus("Projektgedächtnis gespeichert.") end if
     return
   end if
   if id == ID_THEME then
@@ -3381,28 +3803,49 @@ function _command(id)
     if gWorkspace.theme == "light" then theme = "dark" end if
     _setTheme(theme)
     SetWindowTextW(gNav.themeButton, _themeLabel())
+    _settingsStatus("Design gespeichert.")
+    return
+  end if
+  if id == ID_RESPONSE_DISPLAY then
+    selection = SendMessageW(gLayout.responseDisplay, CB_GETCURSEL, 0, 0)
+    if selection < 0 then return end if
+    previous = gWorkspace.streamResponses
+    if previous == (selection == 0) then return end if
+    gWorkspace.streamResponses = selection == 0
+    saved = try(gWorkspace.save())
+    if typeof(saved) == "error" then
+      gWorkspace.streamResponses = previous
+      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, 1 - selection, 0)
+      _error(saved.message)
+    else _settingsStatus("Antwortanzeige gespeichert. Gilt ab der nächsten Anfrage.") end if
     return
   end if
   if id == ID_DRAWER or id == ID_DRAWER_CLOSE then _toggleDrawer() return end if
-  if id == ID_MODEL_TAB then _selectDrawerPage(1) return end if
+  if id == ID_MODEL_TAB or id == ID_PROFILE_BASIC then _selectDrawerPage(1) return end if
   if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
-  if id == ID_PROMPT_TAB then _selectDrawerPage(5) return end if
-  if id == ID_RIGHTS_TAB then _selectDrawerPage(6) return end if
+  if id == ID_GENERAL_TAB then _selectDrawerPage(5) return end if
+  if id == ID_RIGHTS_TAB or id == ID_TOOL_RULES_TAB then _selectDrawerPage(6) return end if
   if id == ID_MODULES_TAB then _selectDrawerPage(7) return end if
   if id == ID_HUB_TAB then _selectDrawerPage(3) return end if
+  if id == ID_CATALOG_TAB then _selectCatalogSource(hub.HUGGING_FACE) return end if
+  if id == ID_MODELSCOPE_TAB then _selectCatalogSource(hub.MODEL_SCOPE) return end if
+  if id == ID_LOCAL_MODELS_TAB then _selectDrawerPage(8) return end if
+  if id == ID_CATALOG_SEARCH then _startCatalogSearch() return end if
+  if id == ID_CATALOG_RESULTS then _selectCatalogModel() return end if
+  if id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then _catalogChoiceChanged() return end if
   if id == ID_RIGHTS_SAVE then
     savedRights = try(_applyRightsControls())
-    if typeof(savedRights) == "error" then _error(savedRights.message) else _status("Werkzeugrechte gespeichert.") end if
+    if typeof(savedRights) == "error" then _error(savedRights.message) else _settingsStatus("Werkzeugrechte gespeichert.") end if
     return
   end if
   if id == ID_ADD_READ_FOLDER or id == ID_ADD_WRITE_FOLDER then
     addedFolder = try(_changeFolderGrant(id == ID_ADD_WRITE_FOLDER))
-    if typeof(addedFolder) == "error" then _error(addedFolder.message) else _status("Ordnerfreigaben aktualisiert.") end if
+    if typeof(addedFolder) == "error" then _error(addedFolder.message) else _settingsStatus("Ordnerfreigaben aktualisiert.") end if
     return
   end if
   if id == ID_REMOVE_FOLDER then
     removedFolder = try(_removeFolderGrant())
-    if typeof(removedFolder) == "error" then _error(removedFolder.message) else _status("Ordnerfreigabe entfernt.") end if
+    if typeof(removedFolder) == "error" then _error(removedFolder.message) else _settingsStatus("Ordnerfreigabe entfernt.") end if
     return
   end if
   if id == ID_MODULE_INSTALL then
@@ -3413,18 +3856,12 @@ function _command(id)
     gInstalledModules = try(modules.loadInstalled())
     if typeof(gInstalledModules) == "error" then _error(gInstalledModules.message) return end if
     _refreshModuleList()
-    _status("Modul installiert: " + installed.name + ". Werkzeug separat freigeben.")
+    _settingsStatus("Modul installiert: " + installed.name + ". Werkzeug separat freigeben.")
     return
   end if
   if id == ID_MODULE_TOGGLE then
     changed = try(_toggleModuleTool())
-    if typeof(changed) == "error" then _error(changed.message) else _status("Modulrecht aktualisiert.") end if
-    return
-  end if
-  if id == ID_APPLY_PROMPT then
-    applied = try(_applyPromptControls())
-    if typeof(applied) == "error" then _error(applied.message)
-    else _status("System-Prompt und Reasoning gelten ab der nächsten Antwort.") end if
+    if typeof(changed) == "error" then _error(changed.message) else _settingsStatus("Modulrecht aktualisiert.") end if
     return
   end if
   if id == ID_HUB_INSTALLED then return end if
@@ -3433,17 +3870,36 @@ function _command(id)
   if id == ID_HUB_DOWNLOAD then _startHubDownload() return end if
   if id == ID_BROWSE_MODEL then
     path = _fileDialog(false, "GGUF-Modell auswaehlen")
-    if path != "" then SetWindowTextW(gApp.modelEdit, path) end if
+    if path != "" then SetWindowTextW(gApp.modelEdit, path) _syncProfilePaths() end if
     return
   end if
   if id == ID_BROWSE_PROJECTOR then
     path = _fileDialog(false, "Multimodalen Projektor auswaehlen")
-    if path != "" then SetWindowTextW(gApp.projectorEdit, path) end if
+    if path != "" then SetWindowTextW(gApp.projectorEdit, path) _syncProfilePaths() end if
     return
   end if
   if id == ID_PROFILE_PICK then _selectProfile() return end if
   if id == ID_PROFILE_NEW then _editProfile("") return end if
-  if id == ID_PROFILE_KIND then _showDrawerItems() return end if
+  if id == ID_PROFILE_KIND then
+    selected = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0)
+    if selected == 2 then
+      SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, gProfileUi.draftKind, 0)
+      _selectDrawerPage(3)
+    else
+      gProfileUi.draftKind = selected
+      _showDrawerItems()
+    end if
+    return
+  end if
+  if id == ID_PROFILE_PATHS then
+    gProfileUi.showPaths = not gProfileUi.showPaths
+    caption = "Pfade anzeigen"
+    if gProfileUi.showPaths then caption = "Dateinamen anzeigen" end if
+    SetWindowTextW(gProfileUi.showPathsButton, caption)
+    _syncProfilePaths()
+    _showDrawerItems()
+    return
+  end if
   if id == ID_PROFILE_DELETE then
     removed = try(_deleteProfile())
     if typeof(removed) == "error" then _error(removed.message) end if
@@ -3454,19 +3910,10 @@ function _command(id)
     if index >= 0 and index < len(gProfiles.entries) then gProfileUi.chosenId = gProfiles.entries[index].id end if
     return
   end if
-  if id == ID_LOAD_MODEL or id == ID_PROFILE_DEFAULT then
-    saved = try(_saveProfile(id == ID_PROFILE_DEFAULT))
+  if id == ID_LOAD_MODEL then
+    standard = SendMessageW(gProfileUi.defaultCheck, BM_GETCHECK, 0, 0) == 1 and gProfileUi.editingId != gProfiles.defaultId
+    saved = try(_saveProfile(standard))
     if typeof(saved) == "error" then _error(saved.message) end if
-    return
-  end if
-  if id == ID_CPU then
-    if SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) == 1 then
-      SetWindowTextW(gApp.tuning.gpuLayers, "0")
-      SetWindowTextW(gProfileUi.backend, "cpu")
-    else
-      SetWindowTextW(gApp.tuning.gpuLayers, "-1")
-      SetWindowTextW(gProfileUi.backend, "auto")
-    end if
     return
   end if
   if id == ID_DEMO then
@@ -3479,7 +3926,7 @@ function _command(id)
     _syncRightsControls()
     label = "deaktiviert"
     if enabled then label = "aktiviert" end if
-    _status("Demo-Tool " + label + ".")
+    _settingsStatus("Demo-Tool " + label + ".")
     return
   end if
   if id == ID_SEND then _send() return end if
@@ -3493,7 +3940,7 @@ function _command(id)
     SetWindowTextW(gProfileUi.nameEdit, paths.fileName(path))
     _showSettings()
     _selectDrawerPage(1)
-    _status("Importiert. Speichere das neue Profil.")
+    _settingsStatus("Importiert. Speichere das neue Profil.")
     return
   end if
   if id == ID_IMAGE or id == ID_AUDIO then
@@ -3567,9 +4014,9 @@ function _wndproc(hwnd, message, wParam, lParam)
       if notification == EN_CHANGE then _invalidateHubPreview() end if
     else if id == ID_CHAT_FILTER then
       if notification == EN_CHANGE then _refreshSidebar() end if
-    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL then
+    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
       if notification == 1 then _command(id) end if
-    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK then
+    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
       if notification == 1 then _command(id) end if
     else _command(id) end if
     return 0
@@ -3619,7 +4066,7 @@ function _profileForLaunch(settings)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi
+  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -3707,11 +4154,12 @@ function main(args)
   if typeof(gInstalledModules) == "error" then MessageBoxW(0, gInstalledModules.message, "MiniLLMGui", 0x10) return 2 end if
   gPalette = _palette(gWorkspace.theme)
   _createSkin()
-  gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
+  gLayout = UiLayout(false, false, 930, [], 0, 5, 0, 0, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "", 0, "", "", "", false, void, void)
+  gCatalog = CatalogControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], [], void, false, hub.HUGGING_FACE)
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
-  gPrompt = PromptControls(0, 0, 0, 0)
-  gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [])
+  gPrompt = PromptControls(0, 0)
+  gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [], 0)
   gSpeedLabel = 0
   gPendingLabel = 0
   gPendingPreview = 0
@@ -3737,11 +4185,11 @@ function main(args)
     end if
     initialProfileId = requested
   end if
-  gProfileUi = ProfileControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], initialProfileId, initialProfileId, 0, 0)
+  gProfileUi = ProfileControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], initialProfileId, initialProfileId, 0, 0, 0, 0, 0, 0, false, 0)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new())
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)
@@ -3836,7 +4284,7 @@ function main(args)
     end if
     if smokeMode == "--smoke-hub" or smokeMode == "--smoke-hub-preview" then
       _command(ID_DRAWER)
-      _command(ID_HUB_TAB)
+      _command(ID_LOCAL_MODELS_TAB)
       SetWindowTextW(gHub.repoEdit, smokeRepo)
       SetWindowTextW(gHub.fileEdit, smokeFilename)
       SetWindowTextW(gHub.projectorEdit, smokeMediaPath)
@@ -3852,17 +4300,38 @@ function main(args)
       _command(ID_THEME)
       themeRestored = gWorkspace.theme == initialTheme
       _command(ID_DRAWER)
-      firstPage = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gNav.chatList) and not IsWindowVisible(gApp.inputEdit)
+      initialDisplay = SendMessageW(gLayout.responseDisplay, CB_GETCURSEL, 0, 0)
+      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, 1 - initialDisplay, 0)
+      _command(ID_RESPONSE_DISPLAY)
+      reloaded = try(projects.Workspace.load())
+      displayPersisted = initialDisplay >= 0 and IsWindowVisible(gLayout.responseDisplay) and typeof(reloaded) != "error" and reloaded.streamResponses == (initialDisplay == 1)
+      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, initialDisplay, 0)
+      _command(ID_RESPONSE_DISPLAY)
+      generalPage = not IsWindowVisible(gProfileUi.listBox) and IsWindowVisible(gNav.themeButton)
+      _command(ID_MODEL_TAB)
+      firstPage = IsWindowVisible(gProfileUi.modelName) and IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gApp.maxEdit) and not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.contextEdit) and not IsWindowVisible(gNav.chatList) and not IsWindowVisible(gApp.inputEdit)
+      path = paths.join(gWorkspace.root, "fixture.gguf")
+      SetWindowTextW(gApp.modelEdit, path)
+      _command(ID_PROFILE_PATHS)
+      pathsVisible = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gProfileUi.modelName) and _readText(gApp.modelEdit) == path
+      _command(ID_PROFILE_PATHS)
+      pathsHidden = not IsWindowVisible(gApp.modelEdit) and _readText(gProfileUi.modelName) == "fixture.gguf"
       _command(ID_TUNING_TAB)
-      secondPage = not IsWindowVisible(gApp.modelEdit) and IsWindowVisible(gApp.tuning.gpuLayers)
-      _command(ID_PROMPT_TAB)
-      promptPage = IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gPrompt.reasoningCombo) and not IsWindowVisible(gApp.modelEdit)
+      secondPage = not IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gProfileUi.backend) and IsWindowVisible(gApp.contextEdit) and IsWindowVisible(gApp.tuning.gpuLayers) and IsWindowVisible(gApp.modelLoad)
+      _command(ID_PROFILE_BASIC)
       SetWindowTextW(gPrompt.systemEdit, "Smoke system prompt")
-      SendMessageW(gPrompt.reasoningCombo, CB_SETCURSEL, 2, 0)
-      _command(ID_APPLY_PROMPT)
-      promptApplied = gApp.settings.systemPrompt == "Smoke system prompt" and gApp.settings.reasoningMode == "on"
+      SetWindowTextW(gProfileUi.nameEdit, "Smoke remote")
+      SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
+      _command(ID_PROFILE_KIND)
+      SetWindowTextW(gProfileUi.endpoint, "http://127.0.0.1:4321/v1")
+      SetWindowTextW(gProfileUi.remoteModel, "test-model")
+      _command(ID_LOAD_MODEL)
+      stored = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
+      promptApplied = typeof(stored) != "error" and stored.defaultId != "" and stored.find(stored.defaultId).settings.systemPrompt == "Smoke system prompt"
       _command(ID_HUB_TAB)
-      thirdPage = IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      catalogPage = IsWindowVisible(gCatalog.query) and IsWindowVisible(gCatalog.results) and not IsWindowVisible(gHub.repoEdit)
+      _command(ID_LOCAL_MODELS_TAB)
+      thirdPage = catalogPage and IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
       _command(ID_RIGHTS_TAB)
       rightsPage = IsWindowVisible(gAccess.folderList) and IsWindowVisible(gAccess.apply) and not IsWindowVisible(gHub.repoEdit)
       defaultSafe = gWorkspace.defaultPolicy.allows("read_project_file") and not gWorkspace.defaultPolicy.allows("write_project_file")
@@ -3880,7 +4349,7 @@ function main(args)
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)
       result = "drawer failed"
-      if firstPage and secondPage and promptPage and promptApplied and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and promptApplied and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
@@ -3933,9 +4402,10 @@ function main(args)
   end if
   message = bytes(48, 0)
   while GetMessageW(message, 0, 0, 0) > 0
-    if rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 13 and GetFocus() == gApp.inputEdit and (GetKeyState(16) & 0x8000) == 0 then
-      _send()
-      continue
+    if rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 13 and (GetKeyState(16) & 0x8000) == 0 then
+      focus = GetFocus()
+      if focus == gApp.inputEdit then _send() continue end if
+      if focus == gCatalog.query then _startCatalogSearch() continue end if
     end if
     TranslateMessage(message)
     DispatchMessageW(message)
