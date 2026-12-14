@@ -291,7 +291,8 @@ end function
 function _patchWeights(file, compute, name, patch, width)
   weight = file.tensor(name)
   dims = weight.dimensions
-  if len(dims) != 4 or dims[0] != patch or dims[1] != patch or dims[2] != 3 or dims[3] != width or weight.kind != gguf.TYPE_F32 then
+  kind = weight.kind
+  if len(dims) != 4 or dims[0] != patch or dims[1] != patch or dims[2] != 3 or dims[3] != width or (kind != gguf.TYPE_F32 and kind != gguf.TYPE_F16 and kind != gguf.TYPE_BF16) then
     return error(VISION_ERROR, "unsupported Qwen patch tensor")
   end if
   data = file.readTensor(weight)

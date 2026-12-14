@@ -253,6 +253,7 @@ struct Generation
   cached
   checkpoints
   reused
+  backend
 
   function close()
 #if defined(MLLM_MINILANG_VULKAN)
@@ -404,7 +405,13 @@ struct Generation
   function _prefill(count)
     deadline = 0
     if this.timeout > 0 then deadline = this.started + this.timeout end if
-    ready = try(this.decoder.prefill(this.prompt, this.position, count, deadline))
+    ready = void
+#if defined(MLLM_MINILANG_VULKAN)
+    if len(this.rotary) != 0 and this.decoder is qwenGpu.Session then
+      ready = try(this.decoder.prefillAt(this.prompt, this.rotary, this.position, count, deadline))
+    end if
+#endif
+    if ready is void then ready = try(this.decoder.prefill(this.prompt, this.position, count, deadline)) end if
     if typeof(ready) == "error" then
       invalidated = this._resetCache()
       return ready
@@ -416,7 +423,7 @@ struct Generation
     end if
     for i = this.position to this.position + count - 1
       token = this.prompt[i]
-      this.history.add(token)
+      if typeof(token) == "int" then this.history.add(token) end if
       recorded = this._record(token)
     end for
     this.position = this.position + count
@@ -465,12 +472,17 @@ struct Generation
       if this._interrupted() then break end if
       logits = void
       if this.position < len(this.prompt) then
-        if this.batchTokens > 1 and len(this.rotary) == 0 then
+        text = len(this.rotary) == 0
+        batched = text
+#if defined(MLLM_MINILANG_VULKAN)
+        if this.decoder is qwenGpu.Session then batched = true end if
+#endif
+        if this.batchTokens > 1 and batched then
           count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
 #if defined(MLLM_MINILANG_VULKAN)
           // Recurrent checkpoints must describe the boundary at which the
           // batched decoder actually stopped, never a token inside the batch.
-          if this.decoder is qwenGpu.Session then count = math.min(count, 32 - this.position % 32) end if
+          if text and this.decoder is qwenGpu.Session and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
 #endif
           if count > 1 then
             ready = this._prefill(count)
@@ -530,12 +542,18 @@ end struct
 function newGeneration(engine, context, batchTokens, threads)
   decoder = void
   batch = 1
+  backend = "cpu"
 #if defined(MLLM_MINILANG_VULKAN)
-  if engine.compute is not void and engine.projector is void and engine.model is qwen.QwenModel and engine.model.recurrent and engine.model.output.accelerator is not void then
-    accelerated = try(qwenGpu.open(engine.model, engine.compute, context, batchTokens))
-    if accelerated is qwenGpu.Session then
-      decoder = accelerated
-      batch = decoder.batch
+  if engine.compute is not void then
+    backend = "vulkan-mixed"
+    if engine.model.output.accelerator is not void then
+      backend = "vulkan-layerwise"
+      accelerated = try(qwenGpu.open(engine.model, engine.compute, context, batchTokens))
+      if accelerated is qwenGpu.Session then
+        decoder = accelerated
+        batch = decoder.batch
+        backend = "vulkan-graph"
+      end if
     end if
   end if
 #endif
@@ -547,5 +565,5 @@ function newGeneration(engine, context, batchTokens, threads)
     decoder.pool = pool
   end if
   if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
-  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0)
+  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend)
 end function

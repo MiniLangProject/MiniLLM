@@ -7,7 +7,8 @@ import std.io.file as files
 
 const GGUF_ERROR = 1790
 const MAX_INDEX_BYTES = 67108864
-const MAX_TENSOR_BYTES = 536870912
+// Qwen3.5-9B and Qwen3-14B have vocabulary matrices larger than 512 MiB.
+const MAX_TENSOR_BYTES = 1073741824
 
 const TYPE_F32 = 0
 const TYPE_F16 = 1

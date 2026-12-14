@@ -1,7 +1,9 @@
 // Opt-in native GPU inference smoke test for Qwen3.5-2B Q4_K_M.
 import std.llm as llm
+import std.llm_chat as chat
 import std.llm_llama_cpu as llama
 import std.llm_qwen_gpu as gpu
+import std.llm_settings as cfg
 import std.string as strings
 
 function checkRewind(model)
@@ -50,6 +52,21 @@ function checkGraph(engine)
   return true
 end function
 
+function checkDenseGraph(path)
+  settings = cfg.Settings.defaults(path)
+  settings.contextTokens = 256
+  settings.batchTokens = 64
+  settings.maxTokens = 24
+  conversation = chat.Chat.open(settings)
+  if conversation.session.executionBackend() != "vulkan-graph" then return error(1783, "dense decoder did not select the Vulkan graph") end if
+  prompt = "The capital of Germany is Berlin. Name the city from this sentence only. /no_think"
+  first = conversation.send(prompt)
+  if not strings.contains(first.text, "Berlin") then return error(1783, "dense Vulkan decoder missed the expected answer") end if
+  verified = checkGraph(conversation.model.handle)
+  conversation.close()
+  return verified
+end function
+
 function main(args)
   if len(args) < 1 then
     print "usage: llm_native_smoke MODEL.gguf"
@@ -62,6 +79,7 @@ function main(args)
     return error(1783, "model was not allocated on the GPU")
   end if
   session = try(model.newSession(256))
+  if session.executionBackend() != "vulkan-graph" then return error(1783, "Qwen3.5 did not select the Vulkan graph") end if
   blocked = try(model.close())
   if typeof(blocked) != "error" then return error(1783, "model closed with an active session") end if
   prompt = "<|im_start|>system\nAnswer in one short sentence.<|im_end|>\n<|im_start|>user\nWhat is the capital of Germany?<|im_end|>\n<|im_start|>assistant\n"
@@ -82,5 +100,8 @@ function main(args)
   cpuModel = try(llm.Model.open(args[0], false, 0))
   if cpuModel.device != "CPU" or cpuModel.gpuBytesEstimate != 0 then return error(1783, "CPU placement setting was ignored") end if
   try(cpuModel.close())
+  for i = 1 to len(args) - 1
+    verified = checkDenseGraph(args[i])
+  end for
   print "LLM NATIVE [OK]"
 end function

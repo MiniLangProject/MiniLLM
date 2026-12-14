@@ -281,7 +281,8 @@ mehrere Tokens gemeinsam dekodiert. Die Batchgröße ist zusätzlich auf
 `131072 / embedding_length` begrenzt, um den Aktivierungsspeicher zu begrenzen.
 `threads` wirkt auch auf CPU-Projektionen bei teilweiser GPU-Auslagerung.
 Der Windows-Build nutzt den nebenläufigen MiniLang-Garbage-Collector
-(`--gc-concurrent --gc-limit 256m`).
+(`--gc-concurrent --gc-limit 256m`). Die CLI- und GUI-Builds reservieren
+24 GiB virtuellen Heap für große GGUF-Dateien.
 Tool-Parameter können `string`, `number`, `integer`,
 `boolean`, `object` oder `array` sein. Namen, Typen, Pflichtparameter,
 Duplikate und Größen werden vor dem Handler geprüft. Tool-Ergebnisse dürfen
@@ -334,11 +335,13 @@ maximal 192 Pixel Kantenlänge. Der Audiodecoder verarbeitet bis zu 30 Sekunden
 pro Datei mit den verfügbaren Systemcodecs.
 
 Vulkan kopiert die quantisierten Matrizen über Staging-Puffer in lokalen
-Gerätespeicher. Die Full Attention und der KV-Cache bleiben dort, solange
-die Puffer in die unterstützte Größe passen. Bei größeren Kontexten kann
-die Engine einzelne Attention-Layer auf der CPU ausführen. KV-Cache,
-Temporärpuffer und Projektor brauchen zusätzlichen Speicher. Ein
-Session-Handle braucht genau einen aktiven Aufrufer.
+Gerätespeicher. Voll ausgelagerte Qwen3.5-, Qwen3-, Qwen3-ASR- und Llama-Decoder
+verwenden einen GPU-Graphen, wenn die Kontextpuffer in den unterstützten
+Gerätespeicher passen. Prompt-Batches, Attention und die Zwischenwerte des
+Decoders bleiben dabei auf der GPU. Die CLI zeigt den gewählten Pfad beim
+Start, die Library stellt ihn über `Session.executionBackend()` bereit.
+KV-Cache, Temporärpuffer und Projektor brauchen zusätzlichen Speicher.
+Ein Session-Handle braucht genau einen aktiven Aufrufer.
 
 ## Pakete
 

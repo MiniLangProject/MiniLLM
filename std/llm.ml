@@ -109,6 +109,12 @@ struct Session
   model
   closed
 
+  /// Decoder selected for this session: cpu, vulkan-graph, vulkan-layerwise or vulkan-mixed.
+  function executionBackend()
+    if this.closed then return _error("session is closed") end if
+    return this.handle.backend
+  end function
+
   function configure(timeoutMs = 0, stopSequences = [])
     if this.closed then return _error("session is closed") end if
     if typeof(timeoutMs) != "int" or timeoutMs < 0 or timeoutMs > 3600000 then return _error("timeoutMs must be 0..3600000") end if

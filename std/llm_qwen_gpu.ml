@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Full-offload text inference for the Qwen3.5 hybrid decoder.
+// Full-offload decoder graph for Qwen3.5, Qwen3, Qwen3-ASR and Llama.
 package std.llm_qwen_gpu
 
 import std.bytes as raw
@@ -11,6 +11,7 @@ import std.llm_vulkan as vk
 import std.math as math
 
 const MAX_BATCH = 32
+const MAX_ATTENTION_SCRATCH_BYTES = 67108864
 
 struct Arena
   nextWord
@@ -114,26 +115,46 @@ function _bits(value)
 end function
 
 function open(model, compute, context, requestedBatch)
-  batch = math.min(MAX_BATCH, requestedBatch)
-  if context < 1 or context > model.contextLimit then return error(1794, "invalid Qwen context size") end if
+  if context < 1 or context > model.contextLimit then return error(1794, "invalid decoder context size") end if
+  scoreBytes = model.headCount * (context + 1) * 4
+  batch = math.min(math.min(MAX_BATCH, requestedBatch), math.max(1, MAX_ATTENTION_SCRATCH_BYTES div scoreBytes))
   kvWords = context * model.headWidth * model.kvHeadCount * 2
-  if kvWords * 4 > vk.MAX_STORAGE_BYTES then return end if
+  if kvWords * 4 > compute.storageRange then return end if
   arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0)
-  scratch = _scratch(arena, model, context, compute.packedDot)
-  input = scratch.hidden
+  llama = model is reference.LlamaModel
+  recurrent = not llama and model.recurrent
+  scratch = _scratch(arena, model, context, compute.packedDot, llama)
+  input = arena.space(shaders.INPUT_WORDS * batch)
   deviceEmbedding = model.embedding.accelerator is not void
-  if deviceEmbedding then
-    input = arena.space(batch)
-    _embedding(arena, model.embedding, input, scratch.hidden)
+  if deviceEmbedding then _embedding(arena, model.embedding, input, scratch.hidden) end if
+  sharedRope = void
+  sections = [0, 0, 0]
+  if not llama then
+    sharedRope = arena.constant(model.rope)
+    if len(model.ropeSections) >= 3 then sections = model.ropeSections end if
   end if
-  rope = arena.constant(model.rope)
   epsilon = _bits(model.epsilon)
   for each layer in model.layers
     attentionNorm = arena.constant(layer.attentionNorm)
     arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, attentionNorm, epsilon, false, false, true)
-    if layer.linear then _linear(arena, scratch, layer.attention, epsilon)
-    else _dense(arena, scratch, model, layer.attention, context, kvWords, rope, epsilon) end if
-    arena.project(layer.attention.output, scratch.attended, scratch.residual, false, true)
+    output = void
+    if llama then
+      rope = arena.constant(layer.rope)
+      arena.project(layer.query, scratch.norm, scratch.query, false, true)
+      arena.project(layer.key, scratch.norm, scratch.normalizedKey, false, false)
+      arena.project(layer.value, scratch.norm, scratch.value, false, false)
+      _attention(arena, scratch, model, context, kvWords, rope, len(layer.rope), 2, input, sections, 0)
+      output = layer.attentionOut
+    else
+      if layer.linear then
+        _linear(arena, scratch, layer.attention, epsilon)
+      else
+        gate = _qwenProjections(arena, scratch, model, layer.attention, epsilon)
+        _attention(arena, scratch, model, context, kvWords, sharedRope, len(model.rope), 1, input, sections, gate)
+      end if
+      output = layer.attention.output
+    end if
+    arena.project(output, scratch.attended, scratch.residual, false, true)
     arena.vectorOp(shaders.RESIDUAL, scratch.hidden, scratch.residual, model.width, scratch.hidden)
 
     norm = arena.constant(layer.feedForwardNorm)
@@ -153,16 +174,16 @@ function open(model, compute, context, requestedBatch)
   arena.project(model.output, scratch.norm, logits, true, true)
   arena.dispatch(shaders.BEST_TOKEN_PART, void, [logits, model.output.rows, partial], groups, 1, false, true, true)
   arena.dispatch(shaders.BEST_TOKEN, void, [logits, groups, best, partial], 1, 1, false, true, true)
-  if arena.nextWord * 4 > vk.MAX_STORAGE_BYTES then return end if
+  if arena.nextWord * 4 > compute.storageRange then return end if
   states = arena.states.toArray()
   for each state in states
     size = state.words * 4
     if state.recurrent then size = size * (vk.GRAPH_CHECKPOINTS + 1) end if
-    if size > vk.MAX_STORAGE_BYTES then return end if
+    if size > compute.storageRange then return end if
   end for
-  plan = vk.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, logits, model.output.rows, best)
+  plan = vk.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, scratch.hidden, logits, model.output.rows, best)
   execution = compute.prepareGraph(plan)
-  return Session(model, execution, context, 0, batch, false, deviceEmbedding)
+  return Session(model, execution, context, 0, batch, false, deviceEmbedding, recurrent)
 end function
 
 function _embedding(arena, matrix, input, hidden)
@@ -174,7 +195,7 @@ function _embedding(arena, matrix, input, hidden)
   end for
 end function
 
-function _scratch(arena, model, context, packedDot)
+function _scratch(arena, model, context, packedDot, llama)
   query = model.headWidth * model.headCount
   kv = model.headWidth * model.kvHeadCount
   maxMixed = query * 2
@@ -184,7 +205,7 @@ function _scratch(arena, model, context, packedDot)
   maxFfn = 1
   for each layer in model.layers
     maxFfn = math.max(maxFfn, layer.gate.rows)
-    if not layer.linear then continue end if
+    if llama or not layer.linear then continue end if
     attention = layer.attention
     maxMixed = math.max(maxMixed, attention.qkv.rows)
     maxQuery = math.max(maxQuery, attention.headWidth * attention.keyHeads * 2)
@@ -221,25 +242,37 @@ function _linear(arena, scratch, layer, epsilon)
   arena.vectorOp(shaders.DELTA_GATE, scratch.normalizedAttention, scratch.gate, valueSize, scratch.attended)
 end function
 
-function _dense(arena, scratch, model, layer, context, kvWords, rope, epsilon)
+function _qwenProjections(arena, scratch, model, layer, epsilon)
   width = model.headWidth
   heads = model.headCount
   kvHeads = model.kvHeadCount
   query = width * heads
   kv = width * kvHeads
-  pairs = len(model.rope)
-  state = arena.state(kvWords, false)
   queryNorm = arena.constant(layer.queryNorm)
   keyNorm = arena.constant(layer.keyNorm)
+  stride = 1
+  if layer.gated then stride = 2 end if
   arena.project(layer.queryGate, scratch.norm, scratch.mixed, false, true)
   arena.project(layer.key, scratch.norm, scratch.key, false, false)
   arena.project(layer.value, scratch.norm, scratch.value, false, false)
-  arena.norm(scratch.mixed, scratch.query, width, heads, width * 2, query * 2, query, queryNorm, epsilon, false, false, true)
+  arena.norm(scratch.mixed, scratch.query, width, heads, width * stride, query * stride, query, queryNorm, epsilon, false, false, true)
   arena.norm(scratch.key, scratch.normalizedKey, width, kvHeads, width, kv, kv, keyNorm, epsilon, false, false, false)
-  arena.dispatch(shaders.ROTARY, void, [scratch.query, rope, pairs, heads * pairs, width, query], _groups(heads * pairs), 1, true, false, true)
-  arena.dispatch(shaders.ROTARY, void, [scratch.normalizedKey, rope, pairs, kvHeads * pairs, width, kv], _groups(kvHeads * pairs), 1, true, false, false)
+  if layer.gated then return scratch.mixed end if
+  return 0
+end function
+
+function _attention(arena, scratch, model, context, kvWords, rope, pairs, pairStep, input, sections, gate)
+  width = model.headWidth
+  heads = model.headCount
+  kvHeads = model.kvHeadCount
+  query = width * heads
+  kv = width * kvHeads
+  state = arena.state(kvWords, false)
+  axes = [sections[0], sections[1], sections[2]]
+  arena.dispatch(shaders.ROTARY, void, [scratch.query, rope, pairs, heads * pairs, width, query, pairStep, input] + axes, _groups(heads * pairs), 1, true, false, true)
+  arena.dispatch(shaders.ROTARY, void, [scratch.normalizedKey, rope, pairs, kvHeads * pairs, width, kv, pairStep, input] + axes, _groups(kvHeads * pairs), 1, true, false, false)
   scale = _bits(1.0 / math.sqrt(width))
-  args = [scratch.query, scratch.normalizedKey, scratch.value, scratch.scores, scratch.attended, scratch.mixed, width, heads, kvHeads, context, scale]
+  args = [scratch.query, scratch.normalizedKey, scratch.value, scratch.scores, scratch.attended, gate, width, heads, kvHeads, context, scale]
   arena.dispatch(shaders.KV_APPEND, state, args, _groups(kv), 1, true, false, true)
   arena.dispatch(shaders.SCORES, state, args, 0, heads, true, false, true)
   arena.dispatch(shaders.SOFTMAX, state, args, _groups(heads), 1, true, false, true)
@@ -254,43 +287,77 @@ struct Session
   batch
   greedy
   deviceEmbedding
+  recurrent
 
   function forward(token, wantLogits)
-    if this.position >= this.capacity then return error(1794, "Qwen context is full") end if
-    input = bytes(4)
-    if this.deviceEmbedding then raw.writeU32LE(input, 0, token)
-    else input = tensor.packFloat32(this.model.embedding.row(token)) end if
-    result = this.graph.run(this.position, 1, input, wantLogits, this.greedy)
-    this.position = this.position + 1
+    return this.forwardAt(token, this.position, wantLogits)
+  end function
+
+  function forwardAt(token, rotary, wantLogits)
+    return this._run([token], [rotary], 0, 1, 0, wantLogits)
+  end function
+
+  function prefill(tokens, start, count, deadline)
+    return this.prefillAt(tokens, [], start, count, deadline)
+  end function
+
+  function prefillAt(tokens, rotary, start, count, deadline)
+    return this._run(tokens, rotary, start, count, deadline, false)
+  end function
+
+  function _run(tokens, rotary, start, count, deadline, wantLogits)
+    if count < 1 or count > this.batch or this.position + count > this.capacity then
+      return error(1794, "decoder batch exceeds its capacity")
+    end if
+    rowSize = this.model.width * 4
+    input = bytes(shaders.INPUT_WORDS * 4 * count)
+    hidden = void
+    for i = 0 to count - 1
+      if count > 1 and reference.prefillInterrupted(deadline) then return false end if
+      token = tokens[start + i]
+      offset = i * shaders.INPUT_WORDS * 4
+      embedding = void
+      tokenId = 0xFFFFFFFF
+      if typeof(token) == "array" then
+        if len(token) != this.model.width then return error(1794, "invalid media embedding width") end if
+        embedding = token
+      else if this.deviceEmbedding then
+        if token < 0 or token >= this.model.embedding.rows then return error(1794, "invalid token ID") end if
+        tokenId = token
+      else
+        embedding = this.model.embedding.row(token)
+      end if
+      raw.writeU32LE(input, offset, tokenId)
+      if embedding is not void then
+        if hidden is void then hidden = bytes(rowSize * count) end if
+        packed = tensor.packFloat32(embedding)
+        copyBytes(hidden, i * rowSize, packed, 0, rowSize)
+      end if
+      coordinate = this.position + i
+      if len(rotary) != 0 then coordinate = rotary[start + i] end if
+      if typeof(coordinate) == "array" then
+        for axis = 0 to 2
+          raw.writeU32LE(input, offset + (axis + 1) * 4, coordinate[axis])
+        end for
+        raw.writeU32LE(input, offset + 16, 1)
+      else
+        raw.writeU32LE(input, offset + 4, coordinate)
+      end if
+    end for
+    result = this.graph.run(this.position, count, input, hidden, wantLogits, this.greedy)
+    this.position = this.position + count
     if wantLogits and not this.greedy then return tensor.unpackFloat32(result) end if
     return result
   end function
 
-  function prefill(tokens, start, count, deadline)
-    if count > this.batch or this.position + count > this.capacity then return error(1794, "invalid Qwen prompt batch") end if
-    rowSize = this.model.width * 4
-    if this.deviceEmbedding then rowSize = 4 end if
-    input = bytes(rowSize * count)
-    for i = 0 to count - 1
-      if reference.prefillInterrupted(deadline) then return false end if
-      token = tokens[start + i]
-      if this.deviceEmbedding then raw.writeU32LE(input, i * rowSize, token)
-      else
-        hidden = tensor.packFloat32(this.model.embedding.row(token))
-        copyBytes(input, i * rowSize, hidden, 0, rowSize)
-      end if
-    end for
-    prepared = this.graph.run(this.position, count, input, false, false)
-    this.position = this.position + count
-    return true
+  function reset() this.position = 0 return true end function
+  function canRewind() return not this.recurrent end function
+  function checkpoint()
+    if this.recurrent then return this.graph.snapshot(this.position) end if
   end function
 
-  function reset() this.position = 0 return true end function
-  function canRewind() return false end function
-  function checkpoint() return this.graph.snapshot(this.position) end function
-
   function rewind(position, checkpoint)
-    restored = this.graph.restore(checkpoint)
+    if this.recurrent then restored = this.graph.restore(checkpoint) end if
     this.position = position
     return true
   end function

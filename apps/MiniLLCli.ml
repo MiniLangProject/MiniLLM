@@ -93,6 +93,7 @@ function main(args)
   end if
   agent = chat.Agent.create(conversation)
   print "MiniLang chat on " + conversation.model.device + " (" + conversation.profile + "). /reset clears history; /exit quits."
+  print "Execution backend " + conversation.session.executionBackend()
   if demoTools then print "Demo tool: add_numbers(a, b)" end if
   while true
     print "you>"

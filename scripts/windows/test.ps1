@@ -14,7 +14,7 @@ $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 [IO.Directory]::CreateDirectory((Join-Path $repo 'build/windows-x64')) | Out-Null
-$runtimeOptions = @('--gc-concurrent', '--gc-limit', '256m')
+$runtimeOptions = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
 $cpuBatchTest = Join-Path $repo 'build/windows-x64/llm_cpu_batch_smoke.exe'
 & $compiler (Join-Path $repo 'tests/llm_cpu_batch_smoke.ml') $cpuBatchTest -I $imports --target windows-x64 @runtimeOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang CPU batch smoke compilation failed.' }
@@ -119,7 +119,8 @@ if ($WithQwen3) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadQwen3TestModel
   $qwen3 = Join-Path $repo 'build/Qwen3-0.6B-Q5_0.gguf'
   $qwen3Output = @('Say only the word sunrise. /no_think', '/exit') | & $cli --model $qwen3 --max-tokens 12
-  if ($LASTEXITCODE -ne 0 -or ($qwen3Output -join "`n") -notmatch '\bsunrise\b') { throw 'Qwen3 Q5_0 inference failed.' }
+  if ($LASTEXITCODE -ne 0 -or ($qwen3Output -join "`n") -notmatch '\bsunrise\b' -or
+      $qwen3Output -notcontains 'Execution backend vulkan-graph') { throw 'Qwen3 Q5_0 Vulkan graph inference failed.' }
   & $cpuBatchTest $qwen3
   if ($LASTEXITCODE -ne 0) { throw 'Qwen3 Q5_0 threaded CPU inference failed.' }
 }

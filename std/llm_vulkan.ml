@@ -171,6 +171,7 @@ struct Compute
   residentBytes
   subgroup32
   packedDot
+  storageRange
 
   function close()
     if this.device != 0 then
@@ -360,7 +361,8 @@ function _selectDevice(instance, allowSoftware)
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
       if rank > highest and (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         highest = rank
-        selected = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0)]
+        // VkPhysicalDeviceProperties.limits at 296, maxStorageBufferRange at 28.
+        selected = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324)]
       end if
     end for
   end for
@@ -423,7 +425,7 @@ function _openDevice(instance, allowSoftware, api)
     _destroyDevice(device, 0)
     return mutex
   end if
-  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0, subgroup32, not (dotFeature is void))
+  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0, subgroup32, not (dotFeature is void), selected[4])
 end function
 
 function open()
@@ -808,6 +810,7 @@ struct GraphPlan
   heads
   batch
   input
+  hidden
   logits
   vocabularySize
   best
@@ -836,10 +839,10 @@ struct Graph
   plan
   savedPositions
 
-  function run(position, count, input, wantLogits, greedy)
+  function run(position, count, input, hidden, wantLogits, greedy)
     if this.job is void or this.compute.device == 0 then return error(VULKAN_ERROR, "Vulkan graph is closed") end if
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    result = try(_runGraph(this, position, count, input, wantLogits, greedy))
+    result = try(_runGraph(this, position, count, input, hidden, wantLogits, greedy))
     this.compute.mutex.release()
     return result
   end function
@@ -900,17 +903,20 @@ function _initializeGraph(compute, job, plan)
     _copyTo(arena.address + initial[0] * 4, initial[1], len(initial[1]))
   end for
 
-  commands = bytes((GRAPH_INITIALIZE + 1) * 8)
+  commandCount = GRAPH_FIRST_SAVE
+  if len(recurrent) != 0 then commandCount = GRAPH_INITIALIZE + 1 end if
+  commands = bytes(commandCount * 8)
   inputs = bytes(16)
   header = bytes(20)
   submission = _structure(72, 4)
   graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(GRAPH_CHECKPOINTS, -1))
   _descriptorPoolFor(job, len(plan.body) + len(plan.head), bytes(8))
-  _commandBuffers(compute, job, commands, GRAPH_INITIALIZE + 1)
+  _commandBuffers(compute, job, commands, commandCount)
   sets = map.HashMap.new()
   _recordGraph(graph, 0, plan.body, 1, sets)
   _recordGraph(graph, 1, plan.body, plan.batch, sets)
   _recordGraph(graph, 2, plan.head, 1, sets)
+  if len(recurrent) == 0 then return graph end if
   for i = 0 to GRAPH_CHECKPOINTS - 1
     _recordCheckpoint(graph, GRAPH_FIRST_SAVE + i, i, false)
     _recordCheckpoint(graph, GRAPH_FIRST_RESTORE + i, i, true)
@@ -991,7 +997,7 @@ function _recordGraph(graph, index, dispatches, batch, sets)
   return _check(_endCommand(command), "vkEndCommandBuffer")
 end function
 
-function _runGraph(graph, position, count, input, wantLogits, greedy)
+function _runGraph(graph, position, count, input, hidden, wantLogits, greedy)
   raw.writeU32LE(graph.header, 0, position)
   raw.writeU32LE(graph.header, 4, count)
   raw.writeU32LE(graph.header, 8, (position + count + 63) div 64)
@@ -999,6 +1005,7 @@ function _runGraph(graph, position, count, input, wantLogits, greedy)
   raw.writeU32LE(graph.header, 16, count)
   _copyTo(graph.arena.address, graph.header, len(graph.header))
   _copyTo(graph.arena.address + graph.plan.input * 4, input, len(input))
+  if hidden is not void then _copyTo(graph.arena.address + graph.plan.hidden * 4, hidden, len(hidden)) end if
   index = 0
   if count > 1 then index = 1 end if
   checked = _submitGraph(graph, index, wantLogits)

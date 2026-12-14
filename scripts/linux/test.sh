@@ -14,7 +14,7 @@ fi
 
 bash "$repo/scripts/linux/build.sh"
 output="$repo/build/linux-x64"
-options=()
+options=(--heap-reserve 24g)
 if [[ "$backend" == vulkan ]]; then
   output="$repo/build/linux-x64-vulkan"
   options+=(-DMLLM_MINILANG_VULKAN=1)

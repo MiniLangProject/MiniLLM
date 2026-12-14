@@ -10,7 +10,7 @@ compiler="$compiler_root/build/mlc_linux_x64"
   exit 1
 }
 imports="$repo/build/imports/std"
-options=()
+options=(--heap-reserve 24g)
 case "${MLLM_BACKEND:-cpu}" in
   cpu) output="$repo/build/linux-x64" ;;
   vulkan)
