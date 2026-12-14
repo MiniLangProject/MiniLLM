@@ -3,6 +3,7 @@
 package std.llm_settings
 
 import std.llm_json as json
+import std.llm_backend as backends
 import std.string as str
 import std.fs as fs
 
@@ -36,12 +37,13 @@ struct Settings
   chatProfile
   systemPrompt
   reasoningMode
+  backend
 
   static function defaults(modelPath = "")
-#if defined(MLLM_MINILANG_VULKAN)
-    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto")
+#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
+    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto")
 #else
-    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto")
+    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto")
 #endif
   end function
 
@@ -52,8 +54,8 @@ struct Settings
         stops = stops + [json.string(this.stopSequences[i])]
       end for
     end if
-    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode"]
-    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode)]
+    keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode", "backend"]
+    values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode), json.string(this.backend)]
     return json.stringify(json.object(keys, values))
   end function
 
@@ -62,7 +64,8 @@ struct Settings
     if typeof(this.projectorPath) != "string" then return _bad("projectorPath must be string") end if
     if typeof(this.requireGpu) != "bool" then return _bad("requireGpu must be boolean") end if
     if typeof(this.gpuLayers) != "int" or this.gpuLayers < -1 or this.gpuLayers > 10000 then return _bad("gpuLayers must be -1 or 0..10000") end if
-    if this.requireGpu and this.gpuLayers == 0 then return _bad("requireGpu conflicts with gpuLayers=0") end if
+    if not backends.valid(this.backend) then return _bad("backend must be auto, cpu, vulkan, cuda or opencl") end if
+    if this.backend == "auto" and this.requireGpu and this.gpuLayers == 0 then return _bad("requireGpu conflicts with gpuLayers=0") end if
     if typeof(this.contextTokens) != "int" or this.contextTokens < 64 or this.contextTokens > 131072 then return _bad("contextTokens must be 64..131072") end if
     if typeof(this.batchTokens) != "int" or this.batchTokens < 1 or this.batchTokens > this.contextTokens then return _bad("batchTokens must be 1..contextTokens") end if
     if typeof(this.threads) != "int" or this.threads < 0 or this.threads > 256 then return _bad("threads must be 0..256") end if
@@ -198,6 +201,7 @@ function _apply(settings, key, value)
   if key == "modelPath" then settings.modelPath = value return true end if
   if key == "projectorPath" then settings.projectorPath = value return true end if
   if key == "requireGpu" then settings.requireGpu = _boolValue(value) return true end if
+  if key == "backend" then settings.backend = value return true end if
   if key == "gpuLayers" then settings.gpuLayers = _numberValue(value) return true end if
   if key == "contextTokens" then settings.contextTokens = _numberValue(value) return true end if
   if key == "batchTokens" then settings.batchTokens = _numberValue(value) return true end if

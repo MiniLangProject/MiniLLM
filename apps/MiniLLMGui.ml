@@ -2,6 +2,7 @@
 // Native Windows chat UI. Inference and event handling stay in MiniLang.
 import std.llm_chat as chat
 import std.llm_settings as cfg
+import std.llm_backend as backends
 import std.concurrent.channel as channels
 import std.string as strings
 import std.bytes as rawbytes
@@ -28,6 +29,7 @@ extern function UpdateWindow(hwnd as ptr) from "user32.dll" returns bool
 extern function DestroyWindow(hwnd as ptr) from "user32.dll" returns bool
 extern function PostQuitMessage(code as i32) from "user32.dll" returns void
 extern function GetClientRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
+extern function GetWindowRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
 extern function MoveWindow(hwnd as ptr, x as i32, y as i32, width as i32, height as i32, repaint as bool) from "user32.dll" returns bool
 extern function SetWindowTextW(hwnd as ptr, text as wstr) from "user32.dll" returns bool
 extern function GetWindowTextW(hwnd as ptr, text as bytes, capacity as i32) from "user32.dll" returns i32
@@ -113,15 +115,14 @@ const WM_CTLCOLORSTATIC = 0x138
 const WM_KEYDOWN = 0x100
 const WM_VSCROLL = 0x115
 const EM_SETSEL = 0xB1
+const EM_GETFIRSTVISIBLELINE = 0xCE
 const EM_REPLACESEL = 0xC2
 const EM_SETREADONLY = 0xCF
-const EM_SCROLLCARET = 0xB7
 const EM_SETMARGINS = 0xD3
 const EM_SETTEXTEX = 0x461
 const EM_EXLIMITTEXT = 0x435
 const EM_SETBKGNDCOLOR = 0x443
 const EM_SETCHARFORMAT = 0x444
-const EM_SETSCROLLPOS = 0x4DE
 const SB_BOTTOM = 7
 const SB_VERT = 1
 const BM_GETCHECK = 0xF0
@@ -165,6 +166,10 @@ const ID_ADD_WRITE_FOLDER = 136
 const ID_REMOVE_FOLDER = 137
 const ID_MODULE_INSTALL = 138
 const ID_MODULE_TOGGLE = 139
+const ID_HUB_REPO = 140
+const ID_HUB_FILE = 141
+const ID_HUB_PROJECTOR = 142
+const EN_CHANGE = 0x300
 const LBS_NOTIFY = 1
 const LBS_OWNERDRAWFIXED = 0x10
 const LBS_HASSTRINGS = 0x40
@@ -197,6 +202,7 @@ const COLOR_TEXT = 0x00F5F3F1
 const COLOR_MUTED = 0x00B4ABA3
 const COLOR_ACCENT = 0x00B9D64B
 const COLOR_BORDER = 0x0045403A
+const COMPOSER_TOP_OFFSET = 180
 
 struct UiPalette
   canvas
@@ -260,6 +266,13 @@ struct HubControls
   downloading
   modelTarget
   projectorTarget
+  previewEdit
+  operation
+  pendingKey
+  previewKey
+  previewWarning
+  modelStamp
+  projectorStamp
 end struct
 
 struct NavControls
@@ -300,7 +313,18 @@ struct HubDownloadRequest
   filename
   projector
   revision
+  context
+  modelStamp
+  projectorStamp
   events
+end struct
+
+struct HubCheckEvent
+  kind
+  message
+  warning
+  modelStamp
+  projectorStamp
 end struct
 
 struct TuningControls
@@ -552,7 +576,7 @@ function _paint()
   chatWidth = mainRight - 247 - 56
   chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
   SelectObject(hdc, gSkin.inputBrush)
-  RoundRect(hdc, chatLeft, height - 180, chatLeft + chatWidth, height - 55, 22, 22)
+  RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
   if gLayout.drawerOpen then
     FillRect(hdc, _rect(width - 351, 0, width, height), gSkin.borderBrush)
     FillRect(hdc, _rect(width - 350, 0, width, height), gSkin.panelBrush)
@@ -711,15 +735,15 @@ function _formatTranscript(target = void)
   SendMessageBufferW(target, EM_SETCHARFORMAT, 4, format)
 end function
 
+function _selectTextEnd(hwnd)
+  length = GetWindowTextLengthW(hwnd)
+  SendMessageW(hwnd, EM_SETSEL, length, length)
+end function
+
 function _scrollTranscript()
   global gApp
   if gApp.transcriptEdit == 0 then return end if
-  SendMessageW(gApp.transcriptEdit, EM_SETSEL, -1, -1)
-  SendMessageW(gApp.transcriptEdit, EM_SCROLLCARET, 0, 0)
   SendMessageW(gApp.transcriptEdit, WM_VSCROLL, SB_BOTTOM, 0)
-  bottom = bytes(8, 0)
-  rawbytes.writeU32LE(bottom, 4, 0x7FFFFFFF)
-  SendMessageBufferW(gApp.transcriptEdit, EM_SETSCROLLPOS, 0, bottom)
 end function
 
 function _error(value)
@@ -733,7 +757,7 @@ function _append(value)
   wasEmpty = gApp.transcript == ""
   gApp.transcript = gApp.transcript + value
   if len(gApp.transcript) > 60000 then gApp.transcript = strings.substr(gApp.transcript, len(gApp.transcript) - 50000, 50000) end if
-  SendMessageW(gApp.transcriptEdit, EM_SETSEL, -1, -1)
+  _selectTextEnd(gApp.transcriptEdit)
   SendMessageTextW(gApp.transcriptEdit, EM_REPLACESEL, 0, value)
   ShowWindow(gApp.transcriptEdit, 5)
   if wasEmpty then InvalidateRect(gApp.hwnd, 0, false) end if
@@ -749,7 +773,7 @@ function _insertRtf(rtf, target = void)
   options = bytes(8, 0)
   rawbytes.writeU32LE(options, 0, 2)
   rawbytes.writeU32LE(options, 4, 65001)
-  SendMessageW(target, EM_SETSEL, -1, -1)
+  _selectTextEnd(target)
   before = GetWindowTextLengthW(target)
   SendMessageW(target, EM_SETREADONLY, 0, 0)
   inserted = SendMessageBufferW(target, EM_SETTEXTEX, nativeBytesPtr(options), terminated)
@@ -1053,7 +1077,7 @@ function _showSettings()
   SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
   SetWindowTextW(gApp.maxEdit, str(settings.maxTokens))
   SetWindowTextW(gApp.tempEdit, _numericText(settings.temperature))
-  if settings.requireGpu then SendMessageW(gApp.cpuCheck, BM_SETCHECK, 0, 0)
+  if settings.backend != "cpu" and (settings.requireGpu or settings.backend != "auto") and backends.availableGpu() != "" then SendMessageW(gApp.cpuCheck, BM_SETCHECK, 0, 0)
   else SendMessageW(gApp.cpuCheck, BM_SETCHECK, 1, 0) end if
   SetWindowTextW(gApp.tuning.gpuLayers, str(settings.gpuLayers))
   SetWindowTextW(gApp.tuning.batch, str(settings.batchTokens))
@@ -1121,7 +1145,10 @@ function _buildControls(hwnd)
   _control("STATIC", "PROJEKTOR FÜR BILD / AUDIO", 0, 22, 300, 300, 20, 0)
   gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 323, 302, 34, 0)
   gApp.projectorBrowse = _control("BUTTON", "Datei wählen", WS_TABSTOP | BS_OWNERDRAW, 194, 362, 130, 32, ID_BROWSE_PROJECTOR)
-  gApp.cpuCheck = _control("BUTTON", "Nur CPU", WS_TABSTOP | 0x3, 22, 407, 120, 27, ID_CPU)
+  gpuBackend = backends.availableGpu()
+  cpuLabel = "Nur CPU"
+  if gpuBackend != "" then cpuLabel = "CPU statt " + backends.label(gpuBackend) end if
+  gApp.cpuCheck = _control("BUTTON", cpuLabel, WS_TABSTOP | 0x3, 22, 407, 148, 27, ID_CPU)
   gApp.demoCheck = _control("BUTTON", "Demo-Tool", WS_TABSTOP | 0x3, 180, 407, 144, 27, ID_DEMO)
   gApp.contextEdit = _tuningField("Kontext", "4096", 22, 453)
   gApp.maxEdit = _tuningField("Max. Tokens", "256", 182, 453)
@@ -1145,15 +1172,16 @@ function _buildControls(hwnd)
   _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 191, 302, 20, 0)
   gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 214, 302, 200, ID_HUB_INSTALLED)
   gHub.selectButton = _control("BUTTON", "Für Chat auswählen", WS_TABSTOP | BS_OWNERDRAW, 22, 251, 302, 34, ID_HUB_SELECT)
-  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 298, 302, 20, 0)
-  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 322, 302, 170, ID_HUB_CATALOG)
-  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 363, 302, 20, 0)
-  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 386, 302, 31, 0)
-  _control("STATIC", "GGUF-DATEINAME", 0, 22, 430, 302, 20, 0)
-  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 453, 302, 31, 0)
-  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 495, 302, 20, 0)
-  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 518, 302, 31, 0)
-  gHub.downloadButton = _control("BUTTON", "GGUF herunterladen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
+  _control("STATIC", "VON HUGGING FACE LADEN", 0, 22, 288, 302, 20, 0)
+  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 308, 302, 170, ID_HUB_CATALOG)
+  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 341, 302, 20, 0)
+  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 360, 302, 28, ID_HUB_REPO)
+  _control("STATIC", "GGUF-DATEINAME", 0, 22, 393, 302, 20, 0)
+  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 412, 302, 28, ID_HUB_FILE)
+  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 445, 302, 20, 0)
+  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 464, 302, 28, ID_HUB_PROJECTOR)
+  gHub.previewEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 22, 501, 302, 75, 0)
+  gHub.downloadButton = _control("BUTTON", "Modell prüfen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
   gLayout.buildingPage = 4
   _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
   gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
@@ -1231,19 +1259,25 @@ function _layout()
   mainRight = width - drawerWidth
   contentWidth = mainRight - 247 - 56
   contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
+  composerTop = height - COMPOSER_TOP_OFFSET
+  transcriptBottom = composerTop - 16
   attached = gApp.mediaPath != "" or gApp.filePath != ""
-  transcriptHeight = height - 322
-  if attached then transcriptHeight = transcriptHeight - 100 end if
-  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, transcriptHeight, true)
+  if attached then
+    labelTop = composerTop - 32
+    previewTop = labelTop - 82
+    transcriptBottom = previewTop - 12
+    MoveWindow(gPendingPreview, contentLeft + 22, previewTop, contentWidth - 44, 80, true)
+    MoveWindow(gPendingLabel, contentLeft + 22, labelTop, contentWidth - 44, 24, true)
+  end if
+  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108, true)
   if gPendingPreview != 0 then
-    MoveWindow(gPendingPreview, contentLeft + 22, height - 296, contentWidth - 44, 80, true)
     if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
   end if
-  MoveWindow(gApp.inputEdit, contentLeft + 22, height - 162, contentWidth - 44, 62, true)
+  if attached then ShowWindow(gPendingLabel, 5) else ShowWindow(gPendingLabel, 0) end if
+  MoveWindow(gApp.inputEdit, contentLeft + 22, composerTop + 18, contentWidth - 44, 62, true)
   MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 84, 30, true)
   MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 84, 30, true)
   MoveWindow(gApp.fileButton, contentLeft + 200, height - 91, 84, 30, true)
-  MoveWindow(gPendingLabel, contentLeft + 22, height - 194, contentWidth - 44, 24, true)
   MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
@@ -1430,37 +1464,33 @@ end function
 
 function _populateHubCatalog()
   global gHub
-  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3.5 2B · Q4_K_M (Chat + Bild)")
-  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Llama 3.2 1B · Q4_K_M (Chat)")
-  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3 ASR 0.6B · Q8_0 (Audio)")
-  SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, "Qwen3 0.6B · Q5_0 (Chat)")
+  for each preset in hub.presets()
+    SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, preset.title)
+  end for
   SendMessageW(gHub.catalogCombo, CB_SETCURSEL, 0, 0)
   _applyHubPreset(0)
 end function
 
 function _applyHubPreset(index)
   global gHub
-  repo = "bartowski/Qwen_Qwen3.5-2B-GGUF"
-  filename = "Qwen_Qwen3.5-2B-Q4_K_M.gguf"
-  projector = "mmproj-Qwen_Qwen3.5-2B-bf16.gguf"
-  if index == 1 then
-    repo = "bartowski/Llama-3.2-1B-Instruct-GGUF"
-    filename = "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-    projector = ""
-  end if
-  if index == 2 then
-    repo = "ggml-org/Qwen3-ASR-0.6B-GGUF"
-    filename = "Qwen3-ASR-0.6B-Q8_0.gguf"
-    projector = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
-  end if
-  if index == 3 then
-    repo = "second-state/Qwen3-0.6B-GGUF"
-    filename = "Qwen3-0.6B-Q5_0.gguf"
-    projector = ""
-  end if
-  SetWindowTextW(gHub.repoEdit, repo)
-  SetWindowTextW(gHub.fileEdit, filename)
-  SetWindowTextW(gHub.projectorEdit, projector)
+  presets = hub.presets()
+  if index < 0 or index >= len(presets) then return end if
+  preset = presets[index]
+  SetWindowTextW(gHub.repoEdit, preset.repo)
+  SetWindowTextW(gHub.fileEdit, preset.filename)
+  SetWindowTextW(gHub.projectorEdit, preset.projector)
+  _invalidateHubPreview()
+end function
+
+function _invalidateHubPreview()
+  global gHub
+  if gHub.downloading or gHub.previewEdit == 0 then return end if
+  gHub.previewKey = ""
+  gHub.previewWarning = false
+  gHub.modelStamp = void
+  gHub.projectorStamp = void
+  SetWindowTextW(gHub.previewEdit, "")
+  SetWindowTextW(gHub.downloadButton, "Modell prüfen")
 end function
 
 function _refreshInstalled()
@@ -1503,11 +1533,11 @@ function _selectInstalled()
 end function
 
 function _downloadHubWorker(request)
-  model = try(hub.download(request.repo, request.filename, request.revision, request.events))
+  model = try(hub.download(request.repo, request.filename, request.revision, request.events, request.modelStamp))
   if typeof(model) == "error" then request.events.Send(hub.HubEvent("error", model.message, 0, 0, "")) return model end if
   projector = ""
   if request.projector != "" then
-    projector = try(hub.download(request.repo, request.projector, request.revision, request.events))
+    projector = try(hub.download(request.repo, request.projector, request.revision, request.events, request.projectorStamp))
     if typeof(projector) == "error" then
       request.events.Send(hub.HubEvent("partial", projector.message, 0, 0, model))
       return true
@@ -1517,9 +1547,48 @@ function _downloadHubWorker(request)
   return true
 end function
 
+function _hubSize(bytes)
+  if bytes <= 0 then return "unbekannt" end if
+  return str((bytes + 1048575) div 1048576) + " MiB"
+end function
+
+function _inspectHubWorker(request)
+  peek = try(hub.inspect(request.repo, request.filename, request.revision, request.projector, request.context))
+  if typeof(peek) == "error" then
+    request.events.Send(hub.HubEvent("error", peek.message, 0, 0, ""))
+    return peek
+  end if
+  report = peek.report
+  verdict = "GGUF-Index geprüft"
+  warning = len(report.problems) > 0
+  if warning then verdict = "Kompatibilität eingeschränkt" end if
+  architecture = report.architecture
+  if architecture == "" then architecture = "unbekannt" end if
+  if report.loader is not void then architecture = report.loader + " (" + architecture + ")" end if
+  detail = verdict + "\r\n" + architecture + " · " + _hubSize(report.fileBytes)
+  if peek.projectorBytes > 0 then detail = detail + " + Projektor " + _hubSize(peek.projectorBytes) end if
+  if len(report.problems) > 0 then detail = detail + "\r\n" + strings.join(report.problems, "\r\n") end if
+  if len(report.formats) > 0 then detail = detail + "\r\nTensoren: " + strings.join(report.formats, ", ") end if
+  if report.vramBytes > 0 then
+    detail = detail + "\r\nVRAM geschätzt: " + _hubSize(report.vramBytes) + " bei " + str(report.context) + " Tokens und Vollauslagerung."
+  end if
+  if len(peek.tested) > 0 then
+    detail = detail + "\r\nReferenztests: " + strings.join(peek.tested, ", ")
+  else
+    detail = detail + "\r\nFür diese Datei sind keine Referenztests hinterlegt."
+  end if
+  request.events.Send(HubCheckEvent("checked", detail, warning, peek.modelStamp, peek.projectorStamp))
+  return true
+end function
+
 function _startHubDownload()
   global gApp, gHub
-  if gHub.downloading then gHub.worker.Stop() _status("Download wird abgebrochen ...") return end if
+  if gHub.downloading then
+    gHub.worker.Stop()
+    if gHub.operation == "inspect" then _status("Prüfung wird abgebrochen ...")
+    else _status("Download wird abgebrochen ...") end if
+    return
+  end if
   if gApp.busy then _error("Bitte Chat-Antwort abwarten.") return end if
   repo = strings.trim(_readText(gHub.repoEdit))
   filename = strings.trim(_readText(gHub.fileEdit))
@@ -1533,20 +1602,38 @@ function _startHubDownload()
     if typeof(projectorTarget) == "error" then _error(projectorTarget.message) return end if
   end if
   revision = "main"
-  if repo == "bartowski/Qwen_Qwen3.5-2B-GGUF" and filename == "Qwen_Qwen3.5-2B-Q4_K_M.gguf" then revision = "7d26695454df6de5fbcce2e58681e62dae06ce43" end if
-  if repo == "ggml-org/Qwen3-ASR-0.6B-GGUF" and filename == "Qwen3-ASR-0.6B-Q8_0.gguf" then revision = "b98bf43" end if
-  if repo == "second-state/Qwen3-0.6B-GGUF" and filename == "Qwen3-0.6B-Q5_0.gguf" then revision = "9c1e90ceb7ee4dfe02235b861aa08f0640f89459" end if
+  preset = hub.matchingPreset(repo, filename)
+  if preset is not void then revision = preset.revision end if
+  context = toNumber(strings.trim(_readText(gApp.contextEdit)))
+  if typeof(context) != "int" or context < 64 or context > 131072 then _error("Bitte eine gültige Kontextgröße in den Modelleinstellungen wählen.") return end if
+  key = repo + "|" + filename + "|" + projector + "|" + revision + "|" + str(context)
+  inspect = key != gHub.previewKey
   events = try(channels.Channel.new(128))
   if typeof(events) == "error" then _error(events.message) return end if
-  request = HubDownloadRequest(repo, filename, projector, revision, events)
-  worker = Thread(_downloadHubWorker, "MiniLLMGui-huggingface")
-  if not worker.Start(request) then events.Dispose() _error("Download-Thread konnte nicht starten.") return end if
+  request = HubDownloadRequest(repo, filename, projector, revision, context, gHub.modelStamp, gHub.projectorStamp, events)
+  operation = "download"
+  worker = void
+  if inspect then
+    operation = "inspect"
+    worker = Thread(_inspectHubWorker, "MiniLLMGui-huggingface-preview")
+  else
+    worker = Thread(_downloadHubWorker, "MiniLLMGui-huggingface")
+  end if
+  if not worker.Start(request) then events.Dispose() _error("Hugging-Face-Thread konnte nicht starten.") return end if
   gHub.events = events
   gHub.worker = worker
   gHub.downloading = true
-  gHub.modelTarget = modelTarget
-  gHub.projectorTarget = projectorTarget
-  SetWindowTextW(gHub.downloadButton, "Download abbrechen")
+  gHub.operation = operation
+  gHub.pendingKey = key
+  if inspect then
+    gHub.previewKey = ""
+    SetWindowTextW(gHub.previewEdit, "GGUF-Index wird gelesen ...")
+    SetWindowTextW(gHub.downloadButton, "Prüfung abbrechen")
+  else
+    gHub.modelTarget = modelTarget
+    gHub.projectorTarget = projectorTarget
+    SetWindowTextW(gHub.downloadButton, "Download abbrechen")
+  end if
   EnableWindow(gApp.modelLoad, false)
   EnableWindow(gHub.repoEdit, false)
   EnableWindow(gHub.fileEdit, false)
@@ -1554,7 +1641,7 @@ function _startHubDownload()
   EnableWindow(gHub.catalogCombo, false)
   EnableWindow(gHub.installedCombo, false)
   EnableWindow(gHub.selectButton, false)
-  _status("Hugging-Face-Download gestartet ...")
+  if inspect then _status("Modell wird geprüft ...") else _status("Hugging-Face-Download gestartet ...") end if
 end function
 
 function _handleHubEvent(event)
@@ -1565,8 +1652,30 @@ function _handleHubEvent(event)
     _status(label)
     return
   end if
-  if event.kind == "error" then _status("Download fehlgeschlagen: " + event.message) return end if
+  if event.kind == "error" then
+    if gHub.operation == "inspect" then
+      SetWindowTextW(gHub.previewEdit, event.message)
+      _status("Modellprüfung fehlgeschlagen.")
+    else
+      if event.message == hub.FILE_CHANGED then
+        gHub.previewKey = ""
+        SetWindowTextW(gHub.previewEdit, event.message)
+      end if
+      _status("Download fehlgeschlagen: " + event.message)
+    end if
+    return
+  end if
+  if event.kind == "checked" then
+    gHub.previewKey = gHub.pendingKey
+    gHub.previewWarning = event.warning
+    gHub.modelStamp = event.modelStamp
+    gHub.projectorStamp = event.projectorStamp
+    SetWindowTextW(gHub.previewEdit, event.message)
+    _status("GGUF-Prüfung abgeschlossen.")
+    return
+  end if
   if event.kind == "done" or event.kind == "partial" then
+    if event.kind == "partial" and event.message == hub.FILE_CHANGED then gHub.previewKey = "" end if
     SetWindowTextW(gApp.modelEdit, event.path)
     projector = event.message
     if event.kind == "partial" then projector = "" end if
@@ -1603,9 +1712,11 @@ function _pollHub()
   gHub.events = void
   gHub.worker = void
   gHub.downloading = false
+  operation = gHub.operation
+  gHub.operation = ""
+  gHub.pendingKey = ""
   gHub.modelTarget = ""
   gHub.projectorTarget = ""
-  SetWindowTextW(gHub.downloadButton, "GGUF herunterladen")
   EnableWindow(gApp.modelLoad, true)
   EnableWindow(gHub.repoEdit, true)
   EnableWindow(gHub.fileEdit, true)
@@ -1613,15 +1724,33 @@ function _pollHub()
   EnableWindow(gHub.catalogCombo, true)
   EnableWindow(gHub.installedCombo, true)
   EnableWindow(gHub.selectButton, true)
-  if workerStatus == "Stopped" then _status("Download abgebrochen.") end if
-  if gApp.smokeMode == "--smoke-hub" then
+  if workerStatus == "Stopped" then
+    if operation == "inspect" then _invalidateHubPreview() _status("Prüfung abgebrochen.")
+    else _status("Download abgebrochen.") end if
+  end if
+  button = "Modell prüfen"
+  if gHub.previewKey != "" then
+    button = "GGUF herunterladen"
+    if gHub.previewWarning then button = "Trotzdem herunterladen" end if
+  end if
+  SetWindowTextW(gHub.downloadButton, button)
+  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) return end if
+  if gApp.smokeMode == "--smoke-hub" or gApp.smokeMode == "--smoke-hub-preview" then
+    if gApp.smokeMode == "--smoke-hub-preview" then
+      fs.writeAllText(gApp.smokeOutput, _readText(gHub.previewEdit))
+      DestroyWindow(gApp.hwnd)
+      return
+    end if
+    if operation == "inspect" and gHub.previewKey != "" then
+      _startHubDownload()
+      if gHub.downloading then return end if
+    end if
     result = _readText(gApp.modelEdit)
     if result == "" then result = "download failed: " + _readText(gApp.statusLabel) end if
-    fs.writeAllText(gApp.smokeOutput, result)
+    fs.writeAllText(gApp.smokeOutput, _readText(gHub.previewEdit) + "\n" + result)
     DestroyWindow(gApp.hwnd)
     return
   end if
-  if gApp.closing then saved = try(_saveAppSettings()) DestroyWindow(gApp.hwnd) end if
 end function
 
 function _addNumbers(call)
@@ -1837,10 +1966,14 @@ function _settingsFromControls()
   settings.reasoningMode = "auto"
   if reasoningIndex == 1 then settings.reasoningMode = "off" end if
   if reasoningIndex == 2 then settings.reasoningMode = "on" end if
-  settings.requireGpu = SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
+  settings.requireGpu = backends.availableGpu() != "" and SendMessageW(gApp.cpuCheck, BM_GETCHECK, 0, 0) != 1
   if settings.requireGpu then
+    settings.backend = "auto"
     if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
-  else settings.gpuLayers = 0 end if
+  else
+    settings.backend = "cpu"
+    settings.gpuLayers = 0
+  end if
   return try(settings.validate())
 end function
 
@@ -1905,7 +2038,7 @@ function _setBusy(busy)
   EnableWindow(gApp.clearButton, not busy)
   EnableWindow(gApp.modelEdit, not busy)
   EnableWindow(gApp.modelBrowse, not busy)
-  EnableWindow(gApp.cpuCheck, not busy)
+  EnableWindow(gApp.cpuCheck, not busy and backends.availableGpu() != "")
   EnableWindow(gApp.contextEdit, not busy)
   EnableWindow(gApp.maxEdit, not busy)
   EnableWindow(gApp.tempEdit, not busy)
@@ -2194,7 +2327,9 @@ function _poll()
         if typeof(loaded) == "error" then gApp.transcript = gApp.transcript + "load failed: " + loaded.message end if
       end if
     end if
-    fs.writeAllText(gApp.smokeOutput, gApp.transcript)
+    output = gApp.transcript
+    if gApp.smokeMode == "--smoke" then output = _readText(gApp.transcriptEdit) end if
+    fs.writeAllText(gApp.smokeOutput, output)
     DestroyWindow(gApp.hwnd)
     return
   end if
@@ -2493,8 +2628,11 @@ function _wndproc(hwnd, message, wParam, lParam)
   if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
   if message == WM_COMMAND then
     id = wParam & 0xFFFF
-    if id == ID_PROJECT_LIST or id == ID_CHAT_LIST then
-      if ((wParam >> 16) & 0xFFFF) == 1 then _command(id) end if
+    notification = (wParam >> 16) & 0xFFFF
+    if id == ID_HUB_REPO or id == ID_HUB_FILE or id == ID_HUB_PROJECTOR then
+      if notification == EN_CHANGE then _invalidateHubPreview() end if
+    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST then
+      if notification == 1 then _command(id) end if
     else _command(id) end if
     return 0
   end if
@@ -2548,12 +2686,13 @@ function main(args)
       smokeMode = args[0]
       smokeMediaPath = args[1]
       smokeOutput = args[2]
-    else if args[0] == "--smoke-hub" then
-      if len(args) != 4 then return 2 end if
-      smokeMode = "--smoke-hub"
+    else if args[0] == "--smoke-hub" or args[0] == "--smoke-hub-preview" then
+      if len(args) != 4 and len(args) != 5 then return 2 end if
+      smokeMode = args[0]
       smokeRepo = args[1]
       smokeFilename = args[2]
       smokeOutput = args[3]
+      if len(args) == 5 then smokeMediaPath = args[4] end if
     else if args[0] == "--smoke-file-chat" then
       if len(args) != 5 then return 2 end if
       smokeMode = args[0]
@@ -2611,7 +2750,7 @@ function main(args)
   gPalette = _palette(gWorkspace.theme)
   _createSkin()
   gLayout = UiLayout(false, false, 930, [], 0, 1, 0, 0, 0, 0)
-  gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "")
+  gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "", 0, "", "", "", false, void, void)
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gPrompt = PromptControls(0, 0, 0, 0)
   gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [])
@@ -2644,6 +2783,14 @@ function main(args)
   _layout()
   if smokeOutput != "" then
     if smokeMode == "--smoke-scroll" then
+      _append("DU\r\nHello from the user.\r\n\r\nMINILLM\r\n")
+      _handleEvent(chat.AgentEvent("text", "Hello from MiniLLM.", void, void, void))
+      _append("\r\n\r\n")
+      UpdateWindow(gApp.transcriptEdit)
+      content = _readText(gApp.transcriptEdit)
+      firstVisible = SendMessageW(gApp.transcriptEdit, EM_GETFIRSTVISIBLELINE, 0, 0)
+      shortVisible = IsWindowVisible(gApp.transcriptEdit) and firstVisible == 0 and strings.contains(content, "Hello from the user.") and strings.contains(content, "Hello from MiniLLM.")
+      composerClear = not IsWindowVisible(gPendingLabel) and not IsWindowVisible(gPendingPreview)
       lines = ""
       for i = 0 to 199
         lines = lines + "Line " + str(i) + "\r\n"
@@ -2657,8 +2804,8 @@ function main(args)
       maximum = rawbytes.readU32LE(info, 12)
       page = rawbytes.readU32LE(info, 16)
       position = rawbytes.readU32LE(info, 20)
-      result = "scroll failed"
-      if got and maximum > page and position + page >= maximum then result = "scroll ok" end if
+      result = "scroll failed, short visible=" + str(shortVisible) + ", first line=" + str(firstVisible) + ", composer clear=" + str(composerClear) + ", position=" + str(position) + ", page=" + str(page) + ", maximum=" + str(maximum)
+      if shortVisible and composerClear and got and maximum > page and position + page >= maximum then result = "scroll ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "scroll ok" then return 0 else return 1 end if
@@ -2666,7 +2813,12 @@ function main(args)
     if smokeMode == "--smoke-preview" or smokeMode == "--smoke-file" then
       if smokeMode == "--smoke-preview" then gApp.mediaPath = smokeMediaPath else gApp.filePath = smokeMediaPath end if
       _updatePendingLabel()
-      pendingShown = IsWindowVisible(gPendingPreview) and GetWindowTextLengthW(gPendingPreview) > 0
+      labelRect = bytes(16)
+      inputRect = bytes(16)
+      labelMeasured = GetWindowRect(gPendingLabel, labelRect)
+      inputMeasured = GetWindowRect(gApp.inputEdit, inputRect)
+      labelClear = IsWindowVisible(gPendingLabel) and labelMeasured and inputMeasured and rawbytes.readU32LE(labelRect, 12) < rawbytes.readU32LE(inputRect, 4) - 18
+      pendingShown = labelClear and IsWindowVisible(gPendingPreview) and GetWindowTextLengthW(gPendingPreview) > 0
       if smokeMode == "--smoke-preview" then pendingShown = pendingShown and GetWindowTextLengthW(gPendingPreview) == 1 end if
       _append("DU\r\nTest\r\n")
       kind = "file"
@@ -2691,12 +2843,12 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "appdata ok" then return 0 else return 1 end if
     end if
-    if smokeMode == "--smoke-hub" then
+    if smokeMode == "--smoke-hub" or smokeMode == "--smoke-hub-preview" then
       _command(ID_DRAWER)
       _command(ID_HUB_TAB)
       SetWindowTextW(gHub.repoEdit, smokeRepo)
       SetWindowTextW(gHub.fileEdit, smokeFilename)
-      SetWindowTextW(gHub.projectorEdit, "")
+      SetWindowTextW(gHub.projectorEdit, smokeMediaPath)
       _startHubDownload()
       if not gHub.downloading then fs.writeAllText(smokeOutput, "download failed") DestroyWindow(hwnd) return 1 end if
     end if
@@ -2742,7 +2894,7 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
-    if smokeMode != "--smoke-hub" then
+    if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" then
       if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) _command(ID_DEMO) end if
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if

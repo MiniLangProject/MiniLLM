@@ -229,10 +229,18 @@ struct Tokenizer
   end function
 end struct
 
+function _supports(kind, pre)
+  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2")
+end function
+
+function supports(model)
+  return _supports(model.scalar("tokenizer.ggml.model", ""), model.scalar("tokenizer.ggml.pre", ""))
+end function
+
 function load(model)
   kind = model.scalar("tokenizer.ggml.model", "")
   pre = model.scalar("tokenizer.ggml.pre", "")
-  if kind != "gpt2" or (pre != "llama-bpe" and pre != "llama3" and pre != "qwen35" and pre != "qwen2") then
+  if not _supports(kind, pre) then
     return error(TOKENIZER_ERROR, "unsupported tokenizer: " + kind + "/" + pre)
   end if
   tokens = model.values("tokenizer.ggml.tokens")

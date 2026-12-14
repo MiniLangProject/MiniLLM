@@ -19,7 +19,7 @@ end function
 
 function _usage()
   print "usage: MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
-  print "       [--context N] [--batch N] [--threads N] [--gpu-layers N|--cpu]"
+  print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
   print "       [--reasoning auto|off|on] (off/on: Qwen3.5)"
@@ -38,6 +38,7 @@ function _setOption(settings, option, value)
   if option == "--context" then settings.contextTokens = toNumber(value) return true end if
   if option == "--batch" then settings.batchTokens = toNumber(value) return true end if
   if option == "--threads" then settings.threads = toNumber(value) return true end if
+  if option == "--backend" then settings.backend = value return true end if
   if option == "--gpu-layers" then settings.gpuLayers = toNumber(value) return true end if
   if option == "--max-tokens" then settings.maxTokens = toNumber(value) return true end if
   if option == "--timeout-ms" then settings.timeoutMs = toNumber(value) return true end if
@@ -73,7 +74,7 @@ function main(args)
     option = args[i]
     if option == "--help" then _usage() return 0 end if
     if option == "--demo-tools" then demoTools = true i = i + 1
-    else if option == "--cpu" then settings.requireGpu = false settings.gpuLayers = 0 i = i + 1
+    else if option == "--cpu" then settings.backend = "cpu" settings.requireGpu = false settings.gpuLayers = 0 i = i + 1
     else if option == "--settings" then i = i + 2
     else
       if i + 1 >= len(args) or not _setOption(settings, option, args[i + 1]) then _usage() return 2 end if

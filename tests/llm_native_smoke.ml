@@ -1,10 +1,15 @@
 // Opt-in native GPU inference smoke test for Qwen3.5-2B Q4_K_M.
 import std.llm as llm
 import std.llm_chat as chat
+import std.llm_backend as backends
 import std.llm_llama_cpu as llama
 import std.llm_qwen_gpu as gpu
 import std.llm_settings as cfg
 import std.string as strings
+import std.bytes as raw
+import std.llm_gguf as gguf
+import std.llm_tensor as tensor
+import std.math as math
 
 function checkRewind(model)
   decoder = model.handle.model.newSession(64)
@@ -58,13 +63,53 @@ function checkDenseGraph(path)
   settings.batchTokens = 64
   settings.maxTokens = 24
   conversation = chat.Chat.open(settings)
-  if conversation.session.executionBackend() != "vulkan-graph" then return error(1783, "dense decoder did not select the Vulkan graph") end if
+  if conversation.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1783, "dense decoder did not select the GPU graph") end if
   prompt = "The capital of Germany is Berlin. Name the city from this sentence only. /no_think"
   first = conversation.send(prompt)
-  if not strings.contains(first.text, "Berlin") then return error(1783, "dense Vulkan decoder missed the expected answer") end if
+  if not strings.contains(first.text, "Berlin") then return error(1783, "dense GPU decoder missed the expected answer") end if
   verified = checkGraph(conversation.model.handle)
   conversation.close()
   return verified
+end function
+
+function checkProjectionFormats(compute)
+  width = 512
+  rows = 5
+  input = array(width)
+  for col = 0 to width - 1
+    input[col] = ((col * 7) % 17 - 8) * 0.125
+  end for
+  activation = tensor.packFloat32(input)
+  for each kind in [gguf.TYPE_Q4_K, gguf.TYPE_Q5_K, gguf.TYPE_Q6_K]
+    blockBytes = gguf.tensorLayout(kind)[1]
+    rowBytes = blockBytes * 2
+    data = bytes(rowBytes * rows)
+    for i = 0 to len(data) - 1
+      data[i] = (i * 73 + i div 13) & 255
+    end for
+    for block = 0 to rows * 2 - 1
+      offset = block * blockBytes
+      if kind == gguf.TYPE_Q6_K then
+        raw.writeU16LE(data, offset + 208, 0x2000)
+      else
+        raw.writeU16LE(data, offset, 0x2800)
+        raw.writeU16LE(data, offset + 2, 0x2400)
+      end if
+    end for
+    reference = tensor.Matrix(width, rows, kind, rowBytes, data, void)
+    expected = reference.multiply(input)
+    prepared = compute.prepare(data, width, rows, kind)
+    actual = try(prepared.multiplyBytes(activation))
+    prepared.close()
+    if typeof(actual) == "error" then return actual end if
+    values = tensor.unpackFloat32(actual)
+    for row = 0 to rows - 1
+      if math.abs(expected[row] - values[row]) > 0.001 then
+        return error(1783, "GPU projection differs from CPU for " + str(kind))
+      end if
+    end for
+  end for
+  return true
 end function
 
 function main(args)
@@ -79,7 +124,7 @@ function main(args)
     return error(1783, "model was not allocated on the GPU")
   end if
   session = try(model.newSession(256))
-  if session.executionBackend() != "vulkan-graph" then return error(1783, "Qwen3.5 did not select the Vulkan graph") end if
+  if session.executionBackend() != backends.availableGpu() + "-graph" then return error(1783, "Qwen3.5 did not select the GPU graph") end if
   blocked = try(model.close())
   if typeof(blocked) != "error" then return error(1783, "model closed with an active session") end if
   prompt = "<|im_start|>system\nAnswer in one short sentence.<|im_end|>\n<|im_start|>user\nWhat is the capital of Germany?<|im_end|>\n<|im_start|>assistant\n"
@@ -93,7 +138,8 @@ function main(args)
   if typeof(tooLong) != "error" then return error(1783, "context limit was ignored") end if
   try(session.close())
   try(session.close())
-  verified = checkRewind(model)
+  if backends.availableGpu() == "vulkan" then verified = checkRewind(model) end if
+  projection = checkProjectionFormats(model.handle.compute)
   graph = checkGraph(model.handle)
   try(model.close())
   try(model.close())

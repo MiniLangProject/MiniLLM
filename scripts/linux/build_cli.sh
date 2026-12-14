@@ -11,17 +11,37 @@ compiler="$compiler_root/build/mlc_linux_x64"
 }
 imports="$repo/build/imports/std"
 options=(--heap-reserve 24g)
-case "${MLLM_BACKEND:-cpu}" in
+backend="${MLLM_BACKEND:-cpu}"
+case "$backend" in
   cpu) output="$repo/build/linux-x64" ;;
-  vulkan)
-    output="$repo/build/linux-x64-vulkan"
-    options+=(-DMLLM_MINILANG_VULKAN=1)
+  vulkan|cuda|opencl)
+    output="$repo/build/linux-x64-$backend"
+    options+=("-DMLLM_MINILANG_${backend^^}=1")
     ;;
-  *) echo "MLLM_BACKEND must be cpu or vulkan." >&2; exit 1 ;;
+  *) echo "MLLM_BACKEND must be cpu, vulkan, cuda or opencl." >&2; exit 1 ;;
 esac
 mkdir -p "$imports" "$output"
 cp -R "$compiler_root/std/." "$imports/"
 cp "$repo/std/"*.ml "$imports/"
+
+if [[ "$backend" == opencl ]]; then
+  awk '
+    BEGIN { printf "package std.llm_device_source\nfunction source() return \"" }
+    { gsub(/\\/, "\\\\\\\\"); gsub(/"/, "\\\""); printf "%s\\n", $0 }
+    END { print "\" end function" }
+  ' "$repo/kernels/decoder.cl" > "$imports/llm_device_source.ml"
+elif [[ "$backend" == cuda ]]; then
+  arch="${MLLM_CUDA_ARCH:-compute_52}"
+  [[ "$arch" =~ ^compute_[0-9]+$ ]] || { echo "Invalid CUDA architecture: $arch" >&2; exit 1; }
+  tools="$repo/build/cuda-tools"
+  mkdir -p "$tools"
+  "$compiler" "$repo/scripts/compile_cuda.ml" "$tools/compile_cuda" -I "$repo/build/imports" --target linux-x64
+  nvrtc_lib="${MINILLM_NVRTC_LIB:-}"
+  if [[ -n "$nvrtc_lib" ]]; then
+    export LD_LIBRARY_PATH="$nvrtc_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  "$tools/compile_cuda" "$repo/kernels/decoder.cl" "$imports/llm_cuda_program.ml" "$arch"
+fi
 "$compiler" "$repo/apps/MiniLLCli.ml" "$output/MiniLLCli" \
   -I "$repo/build/imports" --target linux-x64 "${options[@]}"
 echo "Wrote: $output/MiniLLCli"

@@ -21,6 +21,12 @@ function main(args)
   if typeof(settings) == "error" then return error(1785, "JSON settings failed") end if
   xml = cfg.Settings.fromXml("<llm><modelPath>model.gguf</modelPath><contextTokens>1536</contextTokens><batchTokens>256</batchTokens><maxTokens>160</maxTokens><temperature>0</temperature></llm>")
   if typeof(xml) == "error" or xml.contextTokens != settings.contextTokens then return error(1785, "XML settings failed") end if
+  deviceJson = cfg.Settings.fromJson("{\"modelPath\":\"model.gguf\",\"backend\":\"cpu\"}")
+  deviceXml = cfg.Settings.fromXml("<llm><modelPath>model.gguf</modelPath><backend>opencl</backend></llm>")
+  roundTrip = cfg.Settings.fromJson(deviceXml.toJson())
+  if deviceJson.backend != "cpu" or deviceXml.backend != "opencl" or roundTrip.backend != "opencl" then
+    return error(1785, "inference backend was not preserved in settings")
+  end if
   if len(args) >= 3 then
     loadedJson = cfg.Settings.load(args[1])
     loadedXml = cfg.Settings.load(args[2])

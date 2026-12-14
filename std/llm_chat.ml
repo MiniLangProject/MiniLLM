@@ -350,7 +350,7 @@ struct Chat
     if settings is not cfg.Settings then return _bad("expected LLM Settings") end if
     checked = try(settings.validate())
     if typeof(checked) == "error" then return checked end if
-    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers))
+    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
     if profile == "auto" then

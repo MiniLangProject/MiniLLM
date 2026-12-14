@@ -7,7 +7,7 @@ import std.ds.list as lists
 import std.llm_llama_cpu as reference
 import std.llm_spirv_graph as shaders
 import std.llm_tensor as tensor
-import std.llm_vulkan as vk
+import std.llm_gpu_plan as gpuPlan
 import std.math as math
 
 const MAX_BATCH = 32
@@ -40,7 +40,7 @@ struct Arena
 
   function state(words, recurrent)
     index = this.states.len()
-    this.states.add(vk.GraphState(words, recurrent))
+    this.states.add(gpuPlan.GraphState(words, recurrent))
     return index
   end function
 
@@ -50,7 +50,7 @@ struct Arena
     for i = 0 to len(args) - 1
       raw.writeU32LE(payload, i * 4, args[i])
     end for
-    step = vk.GraphDispatch(operation, backing, payload, x, y, tokens, waitBefore)
+    step = gpuPlan.GraphDispatch(operation, backing, payload, x, y, tokens, waitBefore)
     if finalPass then this.head.add(step) else this.body.add(step) end if
   end function
 
@@ -69,9 +69,9 @@ struct Arena
       end if
     end if
     offset = output
-    for each part in matrix.accelerator.parts
-      rows = part.buffers[2].size div 4
-      this.dispatch(operation, part.buffers[0], [input, offset, matrix.width, rows, matrix.rows, matrix.width, this.packed, packedStride], 1, (rows + 3) div 4, not finalPass, finalPass, waitBefore)
+    for each part in matrix.accelerator.graphParts
+      rows = part.rows
+      this.dispatch(operation, part.buffer, [input, offset, matrix.width, rows, matrix.rows, matrix.width, this.packed, packedStride], 1, (rows + 3) div 4, not finalPass, finalPass, waitBefore)
       offset = offset + rows
       waitBefore = false // Parts write disjoint output rows.
     end for
@@ -178,19 +178,19 @@ function open(model, compute, context, requestedBatch)
   states = arena.states.toArray()
   for each state in states
     size = state.words * 4
-    if state.recurrent then size = size * (vk.GRAPH_CHECKPOINTS + 1) end if
+    if state.recurrent then size = size * (gpuPlan.CHECKPOINTS + 1) end if
     if size > compute.storageRange then return end if
   end for
-  plan = vk.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, scratch.hidden, logits, model.output.rows, best)
+  plan = gpuPlan.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, scratch.hidden, logits, model.output.rows, best)
   execution = compute.prepareGraph(plan)
   return Session(model, execution, context, 0, batch, false, deviceEmbedding, recurrent)
 end function
 
 function _embedding(arena, matrix, input, hidden)
   first = 0
-  for each part in matrix.accelerator.parts
-    rows = part.buffers[2].size div 4
-    arena.dispatch(shaders.EMBEDDING + matrix.kind, part.buffers[0], [input, hidden, matrix.width, first, rows], _groups(matrix.width), 1, true, false, false)
+  for each part in matrix.accelerator.graphParts
+    rows = part.rows
+    arena.dispatch(shaders.EMBEDDING + matrix.kind, part.buffer, [input, hidden, matrix.width, first, rows], _groups(matrix.width), 1, true, false, false)
     first = first + rows
   end for
 end function

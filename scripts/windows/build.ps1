@@ -4,7 +4,12 @@ param(
   [string]$CompilerRoot = '',
   [ValidateSet('All', 'Cli', 'Gui')]
   [string]$App = 'All',
-  [switch]$CpuOnly
+  [switch]$CpuOnly,
+  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'Vulkan',
+  [string]$NvrtcBin = '',
+  [ValidatePattern('^compute_[0-9]+$')]
+  [string]$CudaArchitecture = 'compute_52'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,11 +20,38 @@ $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
 $options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
-if ($CpuOnly) {
-  $output = Join-Path $repo 'build/windows-x64-cpu'
-  $options += '-DMLLM_CPU_GUI=1'
-} else {
-  $options += '-DMLLM_MINILANG_VULKAN=1'
+if ($CpuOnly) { $Backend = 'CPU' }
+switch ($Backend) {
+  'CPU' {
+    $output = Join-Path $repo 'build/windows-x64-cpu'
+    $options += '-DMLLM_CPU_GUI=1'
+  }
+  'Vulkan' {
+    $options += '-DMLLM_MINILANG_VULKAN=1'
+  }
+  'CUDA' {
+    $output = Join-Path $repo 'build/windows-x64-cuda'
+    $options += '-DMLLM_MINILANG_CUDA=1'
+    $tools = Join-Path $repo 'build/cuda-tools'
+    [IO.Directory]::CreateDirectory($tools) | Out-Null
+    $nvrtcCompiler = Join-Path $tools 'compile_cuda.exe'
+    & $compiler (Join-Path $repo 'scripts/compile_cuda.ml') $nvrtcCompiler -I $imports --target windows-x64
+    if ($LASTEXITCODE -ne 0) { throw 'MiniLang CUDA kernel compiler build failed.' }
+    if (!$NvrtcBin -and $env:CUDA_PATH) { $NvrtcBin = Join-Path $env:CUDA_PATH 'bin' }
+    $previousPath = $env:PATH
+    try {
+      if ($NvrtcBin) { $env:PATH = "$NvrtcBin;$previousPath" }
+      & $nvrtcCompiler (Join-Path $repo 'kernels/decoder.cl') (Join-Path $imports 'std/llm_cuda_program.ml') $CudaArchitecture
+      if ($LASTEXITCODE -ne 0) { throw 'CUDA kernel compilation failed. Set -NvrtcBin to the CUDA 12 NVRTC binary directory.' }
+    } finally { $env:PATH = $previousPath }
+  }
+  'OpenCL' {
+    $output = Join-Path $repo 'build/windows-x64-opencl'
+    $options += '-DMLLM_MINILANG_OPENCL=1'
+    $source = [IO.File]::ReadAllText((Join-Path $repo 'kernels/decoder.cl'))
+    $literal = ConvertTo-Json -InputObject $source -Compress
+    [IO.File]::WriteAllText((Join-Path $imports 'std/llm_device_source.ml'), "package std.llm_device_source`nfunction source() return $literal end function`n")
+  }
 }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 if ($App -in @('All', 'Cli')) {

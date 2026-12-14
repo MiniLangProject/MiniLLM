@@ -9,6 +9,7 @@ const GGUF_ERROR = 1790
 const MAX_INDEX_BYTES = 67108864
 // Qwen3.5-9B and Qwen3-14B have vocabulary matrices larger than 512 MiB.
 const MAX_TENSOR_BYTES = 1073741824
+const INCOMPLETE_INDEX = "truncated GGUF index or index exceeds 64 MiB"
 
 const TYPE_F32 = 0
 const TYPE_F16 = 1
@@ -55,8 +56,30 @@ function float32(bits)
   return binaryFloat(bits >> 31, (bits >> 23) & 255, bits & 8388607, 255, 127, 23)
 end function
 
+// Powers are exact in binary. The same normal and subnormal scales are
+// reused by every quantized CPU matrix instead of recomputing them per block.
+gHalfScales = [
+  0.000000059604644775390625, 0.00000011920928955078125, 0.0000002384185791015625, 0.000000476837158203125, 0.00000095367431640625,
+  0.0000019073486328125, 0.000003814697265625, 0.00000762939453125, 0.0000152587890625, 0.000030517578125,
+  0.00006103515625, 0.0001220703125, 0.000244140625, 0.00048828125, 0.0009765625,
+  0.001953125, 0.00390625, 0.0078125, 0.015625, 0.03125,
+  0.0625, 0.125, 0.25, 0.5, 1.0,
+  2.0, 4.0, 8.0, 16.0, 32.0
+]
+
 function float16(bits)
-  return binaryFloat(bits >> 15, (bits >> 10) & 31, bits & 1023, 31, 15, 10)
+  global gHalfScales
+  exponent = (bits >> 10) & 31
+  fraction = bits & 1023
+  if exponent == 31 then return _bad("non-finite model value") end if
+  scale = gHalfScales[0]
+  if exponent != 0 then
+    fraction = fraction + 1024
+    scale = gHalfScales[exponent - 1]
+  end if
+  value = fraction * scale
+  if (bits & 32768) != 0 then return -value end if
+  return value
 end function
 
 function _metadataWidth(kind)
@@ -73,7 +96,7 @@ struct Cursor
 
   function advance(count)
     if count < 0 or count > len(this.data) - this.position then
-      return _bad("truncated GGUF index or index exceeds 64 MiB")
+      return _bad(INCOMPLETE_INDEX)
     end if
     offset = this.position
     this.position = offset + count
@@ -156,6 +179,23 @@ function tensorLayout(kind)
   return
 end function
 
+function tensorTypeName(kind)
+  if kind == TYPE_F32 then return "F32" end if
+  if kind == TYPE_F16 then return "F16" end if
+  if kind == TYPE_BF16 then return "BF16" end if
+  if kind == TYPE_Q4_0 then return "Q4_0" end if
+  if kind == TYPE_Q4_1 then return "Q4_1" end if
+  if kind == TYPE_Q5_0 then return "Q5_0" end if
+  if kind == TYPE_Q5_1 then return "Q5_1" end if
+  if kind == TYPE_Q8_0 then return "Q8_0" end if
+  if kind == 10 then return "Q2_K" end if
+  if kind == 11 then return "Q3_K" end if
+  if kind == TYPE_Q4_K then return "Q4_K" end if
+  if kind == TYPE_Q5_K then return "Q5_K" end if
+  if kind == TYPE_Q6_K then return "Q6_K" end if
+  return "GGML #" + str(kind)
+end function
+
 struct Tensor
   name
   dimensions
@@ -228,6 +268,12 @@ function _readIndex(file)
   if sizeToRead > MAX_INDEX_BYTES then sizeToRead = MAX_INDEX_BYTES end if
   index = bytes(sizeToRead)
   files.readExactAt(file, 0, index, 0, sizeToRead)
+  return inspectIndex(index, size, file)
+end function
+
+// Reads metadata and tensor descriptors from a prefix. A zero size means the
+// transport did not provide a complete file length.
+function inspectIndex(index, size, file = void)
   cursor = Cursor(index, 0)
   if cursor.unsigned(4) != 0x46554747 or cursor.unsigned(4) != 3 then
     return _bad("expected a little-endian GGUF v3 file")
@@ -293,12 +339,14 @@ function _readIndex(file)
     i = i + 1
   end while
   dataOffset = ((cursor.position + alignment - 1) div alignment) * alignment
-  if dataOffset > size and tensorCount != 0 then return _bad("truncated GGUF tensor data") end if
-  for each tensor in locations
-    if tensor.offset >= size - dataOffset or tensor.byteCount > size - dataOffset - tensor.offset then
-      return _bad("GGUF tensor data outside file: " + tensor.name)
-    end if
-  end for
+  if size > 0 then
+    if dataOffset > size and tensorCount != 0 then return _bad("truncated GGUF tensor data") end if
+    for each tensor in locations
+      if tensor.offset >= size - dataOffset or tensor.byteCount > size - dataOffset - tensor.offset then
+        return _bad("GGUF tensor data outside file: " + tensor.name)
+      end if
+    end for
+  end if
   return ModelFile(file, slice(index, 0, cursor.position), metadata, tensors, dataOffset, size)
 end function
 

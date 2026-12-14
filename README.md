@@ -19,12 +19,66 @@ Dieser Ordner ist ignoriert und wird nicht veröffentlicht.
 
 `std.llm` liest GGUF und führt Modelle direkt im MiniLang-Prozess aus.
 Tokenizer, CPU-Inferenz und Sampling sind in MiniLang implementiert. Die
-Vulkan-Kernels werden ebenfalls aus MiniLang als SPIR-V erzeugt. Windows und
+Vulkan-Kernels werden aus MiniLang als SPIR-V erzeugt. CUDA und OpenCL nutzen
+gemeinsame GPU-Kernels. MiniLang lädt und steuert sie über die Treiber. Windows und
 Linux lesen Bilder und Audio über Systembibliotheken ein. Build und Laufzeit arbeiten
 ohne `llama.cpp`, GGML und `libmtmd`.
 `std.llm_chat` bietet Chat, Agenten und Tool Calls. Tool Handler und optionale
 Freigaben sind MiniLang-Funktionen. Es gibt keinen Python-Prozess und keinen
 Modellserver.
+
+## Backends
+
+Windows x64 baut CLI und GUI, Linux x64 baut die CLI. Jeder Build enthält
+die CPU-Inferenz. Ein GPU-Build bindet zusätzlich den Treiber des gewählten
+Backends an. Das CPU-Paket lässt sich auf Rechnern ohne GPU-Treiber einsetzen.
+
+| Backend | Ausgabe Windows | Ausgabe Linux | Voraussetzung für GPU-Inferenz |
+| --- | --- | --- | --- |
+| CPU | `build/windows-x64-cpu` | `build/linux-x64` | Keine |
+| Vulkan | `build/windows-x64` | `build/linux-x64-vulkan` | Vulkan-Loader und GPU-Treiber |
+| CUDA | `build/windows-x64-cuda` | `build/linux-x64-cuda` | NVIDIA-Treiber mit Unterstützung für das eingebettete PTX |
+| OpenCL | `build/windows-x64-opencl` | `build/linux-x64-opencl` | OpenCL-ICD und OpenCL-C-1.2-Compiler des GPU-Treibers |
+
+```powershell
+.\scripts\windows\build.ps1 -Backend CPU
+.\scripts\windows\build.ps1 -Backend Vulkan
+.\scripts\windows\build.ps1 -Backend OpenCL
+.\scripts\windows\build.ps1 -Backend CUDA -NvrtcBin 'C:\Pfad\zum\CUDA-12\bin'
+```
+
+```bash
+MLLM_BACKEND=cpu bash scripts/linux/build.sh
+MLLM_BACKEND=vulkan bash scripts/linux/build.sh
+MLLM_BACKEND=opencl bash scripts/linux/build.sh
+MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/pfad/zu/cuda-12/lib64 bash scripts/linux/build.sh
+```
+
+CUDA 12 NVRTC wird beim CUDA-Build verwendet. MiniLLM bettet das PTX
+in die Programme ein. Das Ziel lässt sich mit `-CudaArchitecture`
+(Windows) oder `MLLM_CUDA_ARCH` (Linux) setzen. Standard ist `compute_52`.
+Unter Windows sucht der Build NVRTC auch im `bin`-Ordner von `CUDA_PATH`.
+OpenCL kompiliert die GPU-Kernels über den installierten Treiber beim Laden
+eines Modells.
+
+`--backend auto|cpu|vulkan|cuda|opencl` wählt in der CLI die Ausführung.
+`backend` ist derselbe Schlüssel in JSON oder XML und der vierte Parameter
+von `Model.open`. `auto` verwendet `requireGpu` und `gpuLayers` wie bisher.
+Die GUI zeigt in ihren Einstellungen das GPU-Backend des Builds an und
+bietet den Wechsel auf CPU. `MINILLM_GPU_DEVICE` wählt optional den
+nullbasierten Index unter den verfügbaren Geräten des jeweiligen Backends.
+Ohne Index bevorzugen Vulkan und OpenCL eine diskrete GPU. CUDA wählt die
+sichtbare GPU mit dem größten Speicher. Der Startdialog der CLI meldet
+das verwendete Gerät und den tatsächlichen Ausführungspfad.
+
+Alle GPU-Backends nutzen denselben Decoder-Plan mit residenten
+GGUF-Gewichten, KV-Cache, gebündeltem Prefill und Token-Auswahl auf der GPU.
+Vulkan nutzt je nach Gerät gepackte Ganzzahl-Dot-Produkte. CUDA verwendet
+Warp-Reduktion und speichert die Aufrufsequenz für Greedy-Decode im Treiber.
+OpenCL bindet die Argumente der Decoder-Kernels beim Aufbau des Plans.
+`threads=0` wählt für CPU-Projektionen bis zu acht Worker anhand der
+verfügbaren logischen Prozessoren. `threads=1` verwendet den aufrufenden
+Thread, höhere Werte wählen die Worker-Zahl explizit.
 
 ## Desktop-Chat: MiniLLMGui
 
@@ -45,7 +99,11 @@ gespeichert. In den Einstellungen stehen außerdem vorkonfigurierte
 GGUF-Modelle von Hugging Face bereit; Repository und GGUF-Dateiname können
 auch selbst eingetragen werden.
 Der Dateiname muss direkt im Repository liegen (kein Unterordner).
-Ein optionaler Projektor wird aus demselben Repository geladen. Der Download
+**Modell prüfen** liest zuerst den GGUF-Index von Hugging Face. Die Vorschau
+zeigt Architektur, Tensorformate, Hinweise zur Kompatibilität, bekannte
+Referenztests und eine VRAM-Schätzung für die gewählte Kontextgröße bei
+Vollauslagerung. Der vollständige Download startet mit einem separaten Klick.
+Ein optionaler Projektor wird aus demselben Repository geprüft und geladen. Der Download
 läuft per WinHTTP direkt in der MiniLang-Anwendung, zeigt den Fortschritt an
 und kann abgebrochen werden. Fertige Dateien werden erst nach Prüfung des
 GGUF-Headers aus der temporären `.part`-Datei übernommen.
@@ -151,18 +209,13 @@ build/linux-x64/MiniLLCli \
   --model build/Qwen_Qwen3.5-2B-Q4_K_M.gguf --cpu
 ```
 
-Für Linux-GPU-Builds `MLLM_BACKEND=vulkan` vor `build.sh` setzen. Das
-Ausgabeverzeichnis heißt dann `linux-x64-vulkan`. Zur Laufzeit werden der
-Vulkan-Loader und ein kompatibler GPU-Treiber benötigt.
-`requireGpu=true` meldet einen Fehler, wenn keine geeignete GPU sichtbar ist;
-`--cpu` erzwingt einen CPU-Lauf.
-Für Medien benötigt der Linux-Vulkan-Build GdkPixbuf und libsndfile
-(`libgdk-pixbuf-2.0-0` und `libsndfile1` auf Debian/Ubuntu). Mit `--projector`
-und `/image` oder `/audio` verwendet die CLI dieselben GGUF-Projektoren wie
-unter Windows.
+Bei Linux-GPU-Builds stehen Vulkan, CUDA und OpenCL zur Wahl. Für Medien laden
+diese Builds GdkPixbuf und libsndfile (`libgdk-pixbuf-2.0-0` und `libsndfile1`
+auf Debian/Ubuntu). Mit `--projector` und `/image` oder `/audio` verwendet die
+CLI dieselben GGUF-Projektoren wie unter Windows.
 
 CLI-Optionen: `--settings`, `--model`, `--projector`, `--chat-profile`,
-`--context-overflow`, `--context`, `--batch`, `--threads`, `--gpu-layers`,
+`--context-overflow`, `--context`, `--batch`, `--threads`, `--backend`, `--gpu-layers`,
 `--cpu`, `--max-tokens`, `--timeout-ms`, `--stop` (mehrfach möglich),
 `--max-summary-chars`, `--temperature`, `--top-k`, `--top-p`, `--seed`,
 `--repeat-penalty`, `--max-tool-calls`, `--system`, `--reasoning`. CLI-Werte überschreiben
@@ -243,11 +296,12 @@ ein String-Array.
 
 | Einstellung | Standard | Wirkung |
 | --- | ---: | --- |
-| `requireGpu` | `true` bei Vulkan-Builds | GPU verlangen |
+| ackend | uto | Ausführung auf cpu, ulkan, cuda oder opencl wählen. |
+| equireGpu | 	rue bei GPU-Builds | GPU verlangen, wenn ackend=auto gesetzt ist. |
 | `gpuLayers` | `-1` | Alle unterstützten Layer auslagern; `0` = CPU |
 | `contextTokens` | `4096` | Maximaler Kontext |
 | `batchTokens` | `512` | Obergrenze für gebündelte Tokens bei CPU-Textprompts |
-| `threads` | `0` | Worker für CPU-Matrixprojektionen. `0` und `1` laufen im aufrufenden Thread |
+| `threads` | `0` | Worker für CPU-Matrixprojektionen. `0` wählt automatisch, `1` nutzt den aufrufenden Thread |
 | `maxTokens` | `256` | Maximale Antwortlänge |
 | `timeoutMs` | `0` | Zeitgrenze pro Generierung; `0` = aus |
 | `stopSequences` | `[]` | Bis zu 16 Stop-Sequenzen, die nicht ausgegeben werden |
@@ -273,7 +327,7 @@ Vorlaufzeit von der Gesamtzeit ab. Bei nur einem Ausgabetoken wird die gesamte
 Antwortzeit verwendet.
 
 Bei reinen Textturns verwendet MiniLLM passende Präfixe im KV-Zustand erneut.
-Bei Qwen3.5 auf Vulkan speichert die Engine zusätzlich bis zu vier
+Bei Qwen3.5 auf der GPU speichert die Engine zusätzlich bis zu vier
 Wiederaufsetzpunkte für den rekurrenten Zustand. Bild- und Audioverläufe werden vollständig erneut
 evaluiert. Die Kontextstrategie entfernt alte Turns erst, wenn der neue
 Prompt nicht mehr passt. Beim CPU-Prefill werden quantisierte Zeilen für
@@ -301,6 +355,8 @@ aus [bartowskis Repository](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGU
 .\scripts\windows\test.ps1
 .\scripts\windows\test.ps1 -WithMedia
 .\scripts\windows\test.ps1 -WithQwen3
+.\scripts\windows\test.ps1 -Backend OpenCL -WithMedia
+.\scripts\windows\test.ps1 -Backend CUDA -NvrtcBin 'C:\Pfad\zum\CUDA-12\bin'
 ```
 
 Der Basistest prüft GPU-Platzierung, Agent-Streaming, Tool Calls,
@@ -320,8 +376,8 @@ MLLM_BACKEND=vulkan bash scripts/linux/test.sh
 MLLM_BACKEND=vulkan MLLM_VULKAN_ALLOW_SOFTWARE=1 bash scripts/linux/test.sh
 ```
 
-Der Linux-Vulkan-Test akzeptiert optional sechs Pfade für Bildmodell,
-Bildprojektor, Bild, ASR-Modell, Audioprojektor und Audiodatei. Die Option
+Die Linux-GPU-Tests akzeptieren optional sechs Pfade für Bildmodell,
+Bildprojektor, Bild, ASR-Modell, Audioprojektor und Audiodatei. Mit MLLM_TEST_MODEL`nläuft zusätzlich der Decoder-Test für ein Qwen3.5-GGUF. Die Option
 `MLLM_VULKAN_ALLOW_SOFTWARE=1` erlaubt einen Software-Vulkan-Treiber für Tests.
 `build/linux-x64/llm_cpu_batch_smoke build/Qwen3-0.6B-Q5_0.gguf` prüft nach
 dem CPU-Test zusätzlich einen echten GGUF-Lauf mit vier Workern.
@@ -330,7 +386,7 @@ Die Engine unterstützt Llama 3 mit GPT-2-BPE, Qwen3, Qwen3.5 und Qwen3-ASR.
 Der GGUF-Loader liest Float32, Float16, BFloat16, Q4_0, Q4_1, Q5_0, Q5_1,
 Q8_0, Q4_K, Q5_K und Q6_K. Der Bildpfad erwartet den Qwen3.5-Projektor,
 die Transkription den Qwen3-ASR-Projektor. Beide Medienpfade sind in den
-Vulkan-Builds für Windows und Linux verfügbar. Der Bildencoder skaliert auf
+GPU-Builds für Windows und Linux verfügbar. Der Bildencoder skaliert auf
 maximal 192 Pixel Kantenlänge. Der Audiodecoder verarbeitet bis zu 30 Sekunden
 pro Datei mit den verfügbaren Systemcodecs.
 
@@ -342,6 +398,17 @@ Decoders bleiben dabei auf der GPU. Die CLI zeigt den gewählten Pfad beim
 Start, die Library stellt ihn über `Session.executionBackend()` bereit.
 KV-Cache, Temporärpuffer und Projektor brauchen zusätzlichen Speicher.
 Ein Session-Handle braucht genau einen aktiven Aufrufer.
+
+### Weitere Modell-Loader
+
+Die Registry in `std/llm_loaders.ml` wird von der GGUF-Vorschau und der
+Engine verwendet. Eine neue Modellfamilie erhält einen Eintrag in
+`registered()` mit GGUF-Architektur, optionaler Variantenerkennung und
+einer Funktion zum Laden des Decoders. Der Decoder stellt dieselben
+Schnittstellen für Sessions und Gewichtstransfer bereit wie die vorhandenen
+Modelle. Einträge können zusätzlich den GPU-Graphen und einen Bild- oder
+Audioprojektor zuordnen. Referenztests für konkrete Hugging-Face-Dateien sind
+in `std/llm_hub.ml` an die jeweilige Revision gebunden.
 
 ## Pakete
 

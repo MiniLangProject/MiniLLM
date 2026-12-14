@@ -7,6 +7,7 @@ import std.ds.hashmap as map
 import std.llm_gguf as gguf
 import std.llm_spirv as spirv
 import std.llm_spirv_graph as graphSpv
+import std.llm_gpu_plan as gpuPlan
 import std.process as process
 import std.threading as threads
 
@@ -118,10 +119,9 @@ const STORAGE_USAGE = 0x20
 const INDIRECT_USAGE = 0x100
 const TRANSFER_SRC_USAGE = 1
 const TRANSFER_DST_USAGE = 2
-const GRAPH_CHECKPOINTS = 4
 const GRAPH_FIRST_SAVE = 3
-const GRAPH_FIRST_RESTORE = GRAPH_FIRST_SAVE + GRAPH_CHECKPOINTS
-const GRAPH_INITIALIZE = GRAPH_FIRST_RESTORE + GRAPH_CHECKPOINTS
+const GRAPH_FIRST_RESTORE = GRAPH_FIRST_SAVE + gpuPlan.CHECKPOINTS
+const GRAPH_INITIALIZE = GRAPH_FIRST_RESTORE + gpuPlan.CHECKPOINTS
 const VULKAN_1_0 = 0x00400000
 const VULKAN_1_1 = 0x00401000
 const VULKAN_1_3 = 0x00403000
@@ -249,6 +249,7 @@ end struct
 struct ResidentMatrix
   compute
   parts
+  graphParts
   inputBytes
   rows
 
@@ -268,6 +269,7 @@ struct ResidentMatrix
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
     _freeJobs(this.compute, this.parts)
     this.parts = []
+    this.graphParts = []
     this.compute.mutex.release()
     return true
   end function
@@ -341,7 +343,13 @@ function _selectDevice(instance, allowSoftware)
   if entries == 0 or entries > 128 then return error(VULKAN_ERROR, "no Vulkan device available") end if
   handles = bytes(entries * 8)
   checked = _check(_devices(instance, count, handles), "vkEnumeratePhysicalDevices")
+  requested = process.environment("MINILLM_GPU_DEVICE")
+  if requested is not void and requested != "" then
+    requested = toNumber(requested)
+    if typeof(requested) != "int" or requested < 0 then return error(VULKAN_ERROR, "MINILLM_GPU_DEVICE must be a non-negative integer") end if
+  else requested = -1 end if
   selected = void
+  index = 0
   highest = 0
   for i = 0 to raw.readU32LE(count, 0) - 1
     physical = _get(handles, i * 8)
@@ -359,13 +367,20 @@ function _selectDevice(instance, allowSoftware)
     if kind == 4 then rank = 1 end if
     if kind == 2 then rank = 3 end if // prefer discrete GPU
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
-      if rank > highest and (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
-        highest = rank
+      if (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         // VkPhysicalDeviceProperties.limits at 296, maxStorageBufferRange at 28.
-        selected = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324)]
+        candidate = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324)]
+        if requested == index then return candidate end if
+        index = index + 1
+        if rank > highest then
+          highest = rank
+          selected = candidate
+        end if
+        break
       end if
     end for
   end for
+  if requested >= 0 then return error(VULKAN_ERROR, "MINILLM_GPU_DEVICE does not identify a Vulkan device") end if
   if selected is void then
     if allowSoftware then return error(VULKAN_ERROR, "no Vulkan compute queue available") end if
     return error(VULKAN_ERROR, "no hardware Vulkan compute queue available")
@@ -757,7 +772,11 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes)
       compute.residentBytes = compute.residentBytes + job.buffers[0].size
     end for
   end if
-  return ResidentMatrix(compute, parts, inputBytes, rows)
+  graphParts = []
+  for each job in parts
+    graphParts = graphParts + [gpuPlan.WeightPart(job.buffers[0], job.buffers[2].size div 4)]
+  end for
+  return ResidentMatrix(compute, parts, graphParts, inputBytes, rows)
 end function
 
 function _stageWeights(compute, matrix, payload)
@@ -789,38 +808,6 @@ function _runJob(compute, job)
   return _check(_wait(compute.queue), "vkQueueWaitIdle")
 end function
 
-// Reusable dispatch lists retain borrowed weight buffers through the model.
-// Only the arena, the per-layer state and the recorded commands are session-owned.
-struct GraphDispatch
-  operation
-  backing
-  parameters
-  groupsX
-  groupsY
-  perToken
-  waitBefore
-end struct
-
-struct GraphPlan
-  arenaWords
-  states
-  initialization
-  body
-  head
-  heads
-  batch
-  input
-  hidden
-  logits
-  vocabularySize
-  best
-end struct
-
-struct GraphState
-  words
-  recurrent
-end struct
-
 struct CheckpointBuffer
   buffer
   bytesPerState
@@ -849,7 +836,7 @@ struct Graph
 
   function snapshot(position)
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    slot = (position div 32) % GRAPH_CHECKPOINTS
+    slot = (position div 32) % gpuPlan.CHECKPOINTS
     saved = try(_submitGraph(this, GRAPH_FIRST_SAVE + slot, false))
     if typeof(saved) != "error" then this.savedPositions[slot] = position end if
     this.compute.mutex.release()
@@ -858,7 +845,7 @@ struct Graph
   end function
 
   function restore(position)
-    slot = (position div 32) % GRAPH_CHECKPOINTS
+    slot = (position div 32) % gpuPlan.CHECKPOINTS
     if this.savedPositions[slot] != position then return error(VULKAN_ERROR, "expired Vulkan graph checkpoint") end if
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
     restored = try(_submitGraph(this, GRAPH_FIRST_RESTORE + slot, false))
@@ -892,7 +879,7 @@ function _initializeGraph(compute, job, plan)
     size = spec.words * 4
     usage = STORAGE_USAGE
     if spec.recurrent then
-      size = size * (GRAPH_CHECKPOINTS + 1)
+      size = size * (gpuPlan.CHECKPOINTS + 1)
       usage = usage | TRANSFER_SRC_USAGE | TRANSFER_DST_USAGE
     end if
     state = _buffer(compute, job, size, true, usage, false)
@@ -909,7 +896,7 @@ function _initializeGraph(compute, job, plan)
   inputs = bytes(16)
   header = bytes(20)
   submission = _structure(72, 4)
-  graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(GRAPH_CHECKPOINTS, -1))
+  graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(gpuPlan.CHECKPOINTS, -1))
   _descriptorPoolFor(job, len(plan.body) + len(plan.head), bytes(8))
   _commandBuffers(compute, job, commands, commandCount)
   sets = map.HashMap.new()
@@ -917,7 +904,7 @@ function _initializeGraph(compute, job, plan)
   _recordGraph(graph, 1, plan.body, plan.batch, sets)
   _recordGraph(graph, 2, plan.head, 1, sets)
   if len(recurrent) == 0 then return graph end if
-  for i = 0 to GRAPH_CHECKPOINTS - 1
+  for i = 0 to gpuPlan.CHECKPOINTS - 1
     _recordCheckpoint(graph, GRAPH_FIRST_SAVE + i, i, false)
     _recordCheckpoint(graph, GRAPH_FIRST_RESTORE + i, i, true)
   end for

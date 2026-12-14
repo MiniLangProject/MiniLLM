@@ -14,6 +14,7 @@ package std.llm
 const LLM_ERROR = 1783
 
 import std.llm_engine as engine
+import std.llm_backend as backends
 
 function _error(message)
   return error(LLM_ERROR, message)
@@ -28,12 +29,13 @@ struct Model
   activeSessions
   closed
 
-  static function open(path, requireGpu = true, gpuLayers = -1)
+  static function open(path, requireGpu = true, gpuLayers = -1, backend = "auto")
     if typeof(path) != "string" or len(path) == 0 then return _error("model path must be a non-empty string") end if
     if typeof(requireGpu) != "bool" then return _error("requireGpu must be bool") end if
     if typeof(gpuLayers) != "int" or gpuLayers < -1 or gpuLayers > 10000 then return _error("gpuLayers must be -1 or between 0 and 10000") end if
-    if requireGpu and gpuLayers == 0 then return _error("GPU requested with no GPU layers") end if
-    handle = engine.openEngine(path, requireGpu, gpuLayers)
+    if not backends.valid(backend) then return _error("invalid execution backend") end if
+    if backend == "auto" and requireGpu and gpuLayers == 0 then return _error("GPU requested with no GPU layers") end if
+    handle = engine.openEngine(path, requireGpu, gpuLayers, backend)
     return std.llm.Model(handle, handle.device, handle.gpuBytes, 0, false)
   end function
 
@@ -109,7 +111,7 @@ struct Session
   model
   closed
 
-  /// Decoder selected for this session: cpu, vulkan-graph, vulkan-layerwise or vulkan-mixed.
+  /// Actual execution backend and strategy for the session.
   function executionBackend()
     if this.closed then return _error("session is closed") end if
     return this.handle.backend

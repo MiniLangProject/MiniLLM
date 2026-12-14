@@ -8,11 +8,15 @@ import std.fs as fs
 import std.io.file as files
 import std.string as strings
 import std.bytes as rawbytes
+import std.llm_gguf as gguf
+import std.llm_loaders as loaders
+import std.math as math
 
 extern function WinHttpOpen(agent as wstr, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" returns ptr
 extern function WinHttpConnect(session as ptr, server as wstr, port as u32, reserved as u32) from "winhttp.dll" returns ptr
 extern function WinHttpOpenRequest(connection as ptr, verb as wstr, objectName as wstr, version as ptr, referrer as ptr, acceptTypes as ptr, flags as u32) from "winhttp.dll" returns ptr
 extern function WinHttpSetTimeouts(handle as ptr, resolveMs as i32, connectMs as i32, sendMs as i32, receiveMs as i32) from "winhttp.dll" returns bool
+extern function WinHttpAddRequestHeaders(request as ptr, headers as wstr, length as u32, modifiers as u32) from "winhttp.dll" returns bool
 extern function WinHttpSendRequest(request as ptr, headers as ptr, headerLength as u32, optional as ptr, optionalLength as u32, totalLength as u32, context as u64) from "winhttp.dll" returns bool
 extern function WinHttpReceiveResponse(request as ptr, reserved as ptr) from "winhttp.dll" returns bool
 extern function WinHttpQueryHeaders(request as ptr, level as u32, name as ptr, buffer as bytes, length as bytes, index as ptr) from "winhttp.dll" returns bool
@@ -23,6 +27,10 @@ const HUB_ERROR = 1786
 const WINHTTP_FLAG_SECURE = 0x00800000
 const WINHTTP_QUERY_STATUS_CODE_NUMBER = 0x20000013
 const WINHTTP_QUERY_CONTENT_LENGTH = 5
+const WINHTTP_QUERY_CONTENT_RANGE = 53
+const WINHTTP_QUERY_ETAG = 54
+const CHUNK_BYTES = 65536
+const FILE_CHANGED = "Die Datei hat sich seit der Prüfung geändert. Bitte erneut prüfen."
 
 struct HubEvent
   kind
@@ -38,6 +46,44 @@ struct DownloadState
   request
   file
   partialPath
+end struct
+
+struct Preset
+  title
+  repo
+  filename
+  projector
+  revision
+  textTests
+  projectorTests
+end struct
+
+function presets()
+  return [
+    Preset("Qwen3.5 2B · Q4_K_M (Chat + Bild)", "bartowski/Qwen_Qwen3.5-2B-GGUF", "Qwen_Qwen3.5-2B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-2B-bf16.gguf", "7d26695454df6de5fbcce2e58681e62dae06ce43", "Chat, Tool Calls", "Bildfragen"),
+    Preset("Llama 3.2 1B · Q4_K_M (Chat)", "bartowski/Llama-3.2-1B-Instruct-GGUF", "Llama-3.2-1B-Instruct-Q4_K_M.gguf", "", "main", "", ""),
+    Preset("Qwen3 ASR 0.6B · Q8_0 (Audio)", "ggml-org/Qwen3-ASR-0.6B-GGUF", "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "b98bf43", "", "Transkription"),
+    Preset("Qwen3 0.6B · Q5_0 (Chat)", "second-state/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q5_0.gguf", "", "9c1e90ceb7ee4dfe02235b861aa08f0640f89459", "Chat", "")
+  ]
+end function
+
+function matchingPreset(repo, filename)
+  for each preset in presets()
+    if preset.repo == repo and preset.filename == filename then return preset end if
+  end for
+end function
+
+struct Preview
+  report
+  projectorBytes
+  tested
+  modelStamp
+  projectorStamp
+end struct
+
+struct FileStamp
+  size
+  etag
 end struct
 
 function _bad(message)
@@ -141,12 +187,163 @@ function _fail(state, message)
   return _bad(message)
 end function
 
-function download(repo, filename, revision, events)
+function _request(state, repo, filename, revision, range)
+  state.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
+  if state.session == 0 then return _bad("WinHTTP konnte nicht gestartet werden.") end if
+  WinHttpSetTimeouts(state.session, 15000, 15000, 15000, 30000)
+  state.connection = WinHttpConnect(state.session, "huggingface.co", 443, 0)
+  if state.connection == 0 then return _bad("Hugging Face ist nicht erreichbar.") end if
+  resource = "/" + repo + "/resolve/" + revision + "/" + filename + "?download=true"
+  state.request = WinHttpOpenRequest(state.connection, "GET", resource, 0, 0, 0, WINHTTP_FLAG_SECURE)
+  if state.request == 0 then return _bad("Hugging-Face-Anfrage konnte nicht erstellt werden.") end if
+  if range then
+    header = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity"
+    if not WinHttpAddRequestHeaders(state.request, header, 0xFFFFFFFF, 0x20000000) then
+      return _bad("GGUF-Header-Anfrage konnte nicht vorbereitet werden.")
+    end if
+  end if
+  if not WinHttpSendRequest(state.request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(state.request, 0) then
+    return _bad("Hugging-Face-Anfrage konnte nicht gestartet werden.")
+  end if
+  status = bytes(4)
+  size = bytes(4)
+  rawbytes.writeU32LE(size, 0, 4)
+  if not WinHttpQueryHeaders(state.request, WINHTTP_QUERY_STATUS_CODE_NUMBER, 0, status, size, 0) then
+    return _bad("HTTP-Status konnte nicht gelesen werden.")
+  end if
+  code = rawbytes.readU32LE(status, 0)
+  if code == 200 or (range and code == 206) then return code end if
+  return _bad("Hugging Face antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.")
+end function
+
+function _header(request, level)
+  data = bytes(512)
+  size = bytes(4)
+  rawbytes.writeU32LE(size, 0, len(data))
+  if WinHttpQueryHeaders(request, level, 0, data, size, 0) then return decode16Z(data) end if
+  return ""
+end function
+
+function _contentLength(request)
+  value = toNumber(_header(request, WINHTTP_QUERY_CONTENT_LENGTH))
+  if typeof(value) == "int" and value > 0 then return value end if
+  return 0
+end function
+
+function _rangeLength(request)
+  header = _header(request, WINHTTP_QUERY_CONTENT_RANGE)
+  parts = strings.split(header, "/")
+  if len(parts) != 2 or not strings.startsWith(parts[0], "bytes 0-") then
+    return _bad("Hugging Face lieferte keinen gültigen GGUF-Dateianfang.")
+  end if
+  last = toNumber(strings.substr(parts[0], 8, len(parts[0]) - 8))
+  total = toNumber(parts[1])
+  if typeof(last) != "int" or typeof(total) != "int" or last < 0 or last >= total or last >= gguf.MAX_INDEX_BYTES then
+    return _bad("Ungültige Länge der GGUF-Teilantwort.")
+  end if
+  return [last + 1, total]
+end function
+
+// Evaluate a single response in growing prefixes and stop reading as soon
+// as all metadata and tensor descriptors are available.
+function _readPrefix(request, status)
+  total = _contentLength(request)
+  limit = gguf.MAX_INDEX_BYTES
+  if status == 206 then
+    sizes = _rangeLength(request)
+    limit = sizes[0]
+    total = sizes[1]
+  else if total > 0 then
+    limit = math.min(limit, total)
+  end if
+  if limit < 24 then return _bad("GGUF-Datei ist zu kurz.") end if
+  block = bytes(CHUNK_BYTES)
+  amount = bytes(4)
+  done = 0
+  prefix = bytes(math.min(limit, CHUNK_BYTES))
+  while true
+    while done < len(prefix)
+      if threadStopRequested() then return _bad("GGUF-Prüfung abgebrochen.") end if
+      if not WinHttpReadData(request, block, math.min(CHUNK_BYTES, len(prefix) - done), amount) then
+        return _bad("Netzwerkfehler beim Lesen des GGUF-Headers.")
+      end if
+      count = rawbytes.readU32LE(amount, 0)
+      if count == 0 then break end if
+      copyBytes(prefix, done, block, 0, count)
+      done = done + count
+    end while
+    if done < 24 then return _bad("GGUF-Datei ist zu kurz.") end if
+    data = prefix
+    if done < len(prefix) then data = slice(prefix, 0, done) end if
+    report = try(gguf.inspectIndex(data, total))
+    if typeof(report) != "error" or report.message != gguf.INCOMPLETE_INDEX then return report end if
+    if done < len(prefix) or done >= limit then return _bad("GGUF-Metadaten sind unvollständig oder der Index ist größer als 64 MiB.") end if
+    next = bytes(math.min(limit, len(prefix) * 2))
+    copyBytes(next, 0, prefix, 0, done)
+    prefix = next
+  end while
+end function
+
+function _inspectFile(repo, filename, revision)
+  valid = _validate(repo, filename, revision)
+  target = modelPath(repo, filename)
+  if fs.isFile(target) then
+    header = gguf.open(target)
+    closed = header.close()
+    return [header, FileStamp(header.fileSize, "")]
+  end if
+  state = DownloadState(0, 0, 0, void, "")
+  status = try(_request(state, repo, filename, revision, true))
+  result = status
+  if typeof(status) != "error" then result = try(_readPrefix(state.request, status)) end if
+  etag = ""
+  if typeof(result) != "error" then etag = _header(state.request, WINHTTP_QUERY_ETAG) end if
+  _cleanup(state)
+  if typeof(result) == "error" then return result end if
+  return [result, FileStamp(result.fileSize, etag)]
+end function
+
+function inspect(repo, filename, revision, projectorName, context)
+  if typeof(context) != "int" or context < 64 or context > 131072 then
+    return _bad("Kontextgröße zwischen 64 und 131072 wählen.")
+  end if
+  checkedModel = _inspectFile(repo, filename, revision)
+  projector = void
+  projectorBytes = 0
+  projectorStamp = void
+  if projectorName != "" then
+    checkedProjector = _inspectFile(repo, projectorName, revision)
+    projector = checkedProjector[0]
+    projectorStamp = checkedProjector[1]
+    projectorBytes = projector.fileSize
+  end if
+  report = loaders.inspect(checkedModel[0], context, projector)
+  tested = []
+  preset = matchingPreset(repo, filename)
+  if preset is not void and revision == preset.revision and revision != "main" then
+    if preset.textTests != "" then tested = [preset.textTests] end if
+    if projectorName == preset.projector and preset.projectorTests != "" then tested = tested + [preset.projectorTests] end if
+  end if
+  return Preview(report, projectorBytes, tested, checkedModel[1], projectorStamp)
+end function
+
+function _matchesStamp(expected, size, etag)
+  if expected is void then return true end if
+  if expected.size > 0 and size > 0 and expected.size != size then return false end if
+  if expected.etag != "" and etag != "" and expected.etag != etag then return false end if
+  return true
+end function
+
+function download(repo, filename, revision, events, expected = void)
   valid = try(_validate(repo, filename, revision))
   if typeof(valid) == "error" then return valid end if
   target = try(modelPath(repo, filename))
   if typeof(target) == "error" then return target end if
-  if fs.isFile(target) then return target end if
+  if fs.isFile(target) then
+    size = fs.fileSize(target)
+    if not _matchesStamp(expected, size, "") then return _bad(FILE_CHANGED) end if
+    return target
+  end if
   models = try(ensureDirectories())
   if typeof(models) == "error" then return models end if
   folder = path.directoryName(target)
@@ -154,29 +351,10 @@ function download(repo, filename, revision, events)
   if typeof(created) == "error" then return created end if
   state = DownloadState(0, 0, 0, void, target + ".part")
   if fs.exists(state.partialPath) then fs.delete(state.partialPath) end if
-  state.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
-  if state.session == 0 then return _fail(state, "WinHTTP konnte nicht gestartet werden.") end if
-  WinHttpSetTimeouts(state.session, 15000, 15000, 15000, 30000)
-  state.connection = WinHttpConnect(state.session, "huggingface.co", 443, 0)
-  if state.connection == 0 then return _fail(state, "Hugging Face ist nicht erreichbar.") end if
-  resource = "/" + repo + "/resolve/" + revision + "/" + filename + "?download=true"
-  state.request = WinHttpOpenRequest(state.connection, "GET", resource, 0, 0, 0, WINHTTP_FLAG_SECURE)
-  if state.request == 0 then return _fail(state, "Hugging-Face-Anfrage konnte nicht erstellt werden.") end if
-  if not WinHttpSendRequest(state.request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(state.request, 0) then return _fail(state, "Hugging-Face-Download konnte nicht gestartet werden.") end if
-  status = bytes(4, 0)
-  statusLength = bytes(4, 0)
-  rawbytes.writeU32LE(statusLength, 0, 4)
-  if not WinHttpQueryHeaders(state.request, WINHTTP_QUERY_STATUS_CODE_NUMBER, 0, status, statusLength, 0) then return _fail(state, "HTTP-Status konnte nicht gelesen werden.") end if
-  code = rawbytes.readU32LE(status, 0)
-  if code != 200 then return _fail(state, "Hugging Face antwortete mit HTTP " + str(code) + ". Bei geschützten Modellen ist eine Freigabe nötig.") end if
-  total = 0
-  lengthText = bytes(64, 0)
-  lengthSize = bytes(4, 0)
-  rawbytes.writeU32LE(lengthSize, 0, 128)
-  if WinHttpQueryHeaders(state.request, WINHTTP_QUERY_CONTENT_LENGTH, 0, lengthText, lengthSize, 0) then
-    parsed = toNumber(decode16Z(lengthText))
-    if typeof(parsed) == "int" and parsed > 0 then total = parsed end if
-  end if
+  status = try(_request(state, repo, filename, revision, false))
+  if typeof(status) == "error" then return _fail(state, status.message) end if
+  total = _contentLength(state.request)
+  if not _matchesStamp(expected, total, _header(state.request, WINHTTP_QUERY_ETAG)) then return _fail(state, FILE_CHANGED) end if
   state.file = files.createNew(state.partialPath)
   if typeof(state.file) == "error" then state.file = void return _fail(state, "Temporäre Modelldatei konnte nicht angelegt werden.") end if
   received = bytes(4, 0)
@@ -198,6 +376,7 @@ function download(repo, filename, revision, events)
     end if
   end while
   if total > 0 and done != total then return _fail(state, "Download ist unvollständig.") end if
+  if not _matchesStamp(expected, done, "") then return _fail(state, FILE_CHANGED) end if
   if done < 1024 then return _fail(state, "Antwort enthält keine gültige GGUF-Datei.") end if
   header = bytes(4, 0)
   readCount = state.file.readAt(0, header, 0, 4)

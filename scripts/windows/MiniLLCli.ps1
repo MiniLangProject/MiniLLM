@@ -6,6 +6,9 @@ param(
   [string]$SettingsPath = '',
   [string]$CompilerRoot = '',
   [switch]$DemoTools,
+  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'Vulkan',
+  [string]$NvrtcBin = '',
   [switch]$CpuOnly,
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$ChatOptions
@@ -22,9 +25,10 @@ if ($ModelPath -eq '' -and $SettingsPath -eq '') {
 } elseif ($ModelPath -eq '' -and $usingExampleSettings) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
 }
-& (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -CpuOnly:$CpuOnly
+& (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
 $outputFolder = 'build/windows-x64'
-if ($CpuOnly) { $outputFolder = 'build/windows-x64-cpu' }
+if ($CpuOnly) { $Backend = 'CPU' }
+if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
 $executable = Join-Path $repo "$outputFolder/MiniLLCli.exe"
 $arguments = @()
 if ($SettingsPath -ne '') { $arguments += @('--settings', [IO.Path]::GetFullPath($SettingsPath)) }

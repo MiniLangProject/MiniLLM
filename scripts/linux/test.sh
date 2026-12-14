@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the CPU reference tests and optionally validate Vulkan and media.
+# Run CPU tests and optional GPU inference and media tests.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -7,7 +7,7 @@ compiler_root="${MINILANG_HOME:-$(dirname "$repo")/MiniLangCompilerML}"
 compiler="$compiler_root/build/mlc_linux_x64"
 backend="${MLLM_BACKEND:-cpu}"
 
-if [[ $# != 0 && ( $# != 6 || "$backend" != vulkan ) ]]; then
+if [[ $# != 0 && ( $# != 6 || "$backend" == cpu ) ]]; then
   echo "Usage: $0 [VISION.gguf VISION_PROJECTOR.gguf IMAGE ASR.gguf ASR_PROJECTOR.gguf AUDIO]" >&2
   exit 2
 fi
@@ -15,9 +15,9 @@ fi
 bash "$repo/scripts/linux/build.sh"
 output="$repo/build/linux-x64"
 options=(--heap-reserve 24g)
-if [[ "$backend" == vulkan ]]; then
-  output="$repo/build/linux-x64-vulkan"
-  options+=(-DMLLM_MINILANG_VULKAN=1)
+if [[ "$backend" != cpu ]]; then
+  output="$repo/build/linux-x64-$backend"
+  options+=("-DMLLM_MINILANG_${backend^^}=1")
 fi
 
 run_test() {
@@ -31,5 +31,8 @@ run_test() {
 run_test llm_cpu_batch_smoke
 if [[ "$backend" == vulkan ]]; then
   run_test llm_vulkan_smoke
-  if [[ $# == 6 ]]; then run_test llm_media "$@"; fi
 fi
+if [[ -n "${MLLM_TEST_MODEL:-}" && "$backend" != cpu ]]; then
+  run_test llm_native_smoke "$MLLM_TEST_MODEL"
+fi
+if [[ $# == 6 ]]; then run_test llm_media "$@"; fi

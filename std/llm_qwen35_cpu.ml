@@ -116,7 +116,8 @@ struct QwenModel
             _closeState(states)
             return accelerator
           end if
-        else
+        end if
+        if accelerator is void then
           weights = array(delta.valueHeads * delta.headWidth * delta.headWidth, 0.0)
         end if
         states[i] = DeltaCache(array(delta.convWidth - 1), weights, accelerator)

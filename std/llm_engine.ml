@@ -3,7 +3,7 @@ package std.llm_engine
 
 import std.llm_gguf as gguf
 import std.llm_llama_cpu as llama
-import std.llm_qwen35_cpu as qwen
+import std.llm_loaders as loaders
 import std.ds.hashmap as map
 import std.ds.list as lists
 import std.concurrent.thread_pool as workers
@@ -12,33 +12,49 @@ import std.math as math
 import std.random as random
 import std.string as strings
 import std.time as clock
-#if defined(MLLM_MINILANG_VULKAN)
-import std.llm_vulkan as vk
-import std.llm_qwen_gpu as qwenGpu
-#endif
-#if defined(MLLM_MINILANG_VULKAN)
-import std.llm_qwen_vision as vision
-import std.llm_qwen_audio as asr
+import std.llm_backend as backends
+
+#if TARGET_OS == "windows"
+extern function _activeProcessors(groups as u32) from "kernel32.dll" symbol "GetActiveProcessorCount" returns u32
+#else
+extern function _activeProcessors() from "libc.so.6" symbol "get_nprocs" returns i32
 #endif
 
-function _load(file)
-  architecture = file.scalar("general.architecture", "")
-  if architecture == "llama" then return llama.readModel(file) end if
-  if architecture == "qwen35" then return qwen.readModel(file) end if
-  if architecture == "qwen3" then return qwen.readDenseModel(file, architecture, false) end if
-  if architecture == "qwen3vl" and strings.contains(file.scalar("tokenizer.chat_template", ""), "<asr_text>") then
-    return qwen.readDenseModel(file, architecture, true)
-  end if
-  return error(1793, "unsupported MiniLang CPU architecture: " + architecture)
+function _cpuWorkers()
+#if TARGET_OS == "windows"
+  available = _activeProcessors(65535)
+#else
+  available = _activeProcessors()
+#endif
+  // Quantized GEMV is bandwidth-sensitive. Allow explicit overrides for
+  // workstations with more memory channels or tighter CPU budgets.
+  return math.max(1, math.min(8, available))
 end function
 
-function open(path)
+function _openModel(path)
   file = gguf.open(path)
-  model = try(_load(file))
+  loader = try(loaders.find(file))
+  if typeof(loader) == "error" then
+    file.close()
+    return loader
+  end if
+  if loader is void then
+    architecture = try(file.scalar("general.architecture", ""))
+    file.close()
+    if typeof(architecture) == "error" then return architecture end if
+    return error(1793, "unsupported MiniLang architecture or variant: " + architecture)
+  end if
+  readDecoder = loader.readDecoder
+  model = try(readDecoder(file))
   closed = try(file.close())
   if typeof(model) == "error" then return model end if
   if typeof(closed) == "error" then return closed end if
-  return model
+  return [model, loader]
+end function
+
+function open(path)
+  opened = _openModel(path)
+  return opened[0]
 end function
 
 struct Engine
@@ -48,25 +64,22 @@ struct Engine
   gpuBytes
   projector
   mediaKind
+  loader
+  backend
 
   function attachProjector(path)
-#if defined(MLLM_MINILANG_VULKAN)
-    if this.compute is void or not (this.model is qwen.QwenModel) then
-      return error(1796, "media inference requires a compatible Qwen model and Vulkan")
+#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
+    openProjector = this.loader.openProjector
+    if this.compute is void or openProjector is void then
+      return error(1796, "media inference requires a compatible model and GPU")
     end if
     if this.projector is not void then return error(1796, "reopen the model before replacing its projector") end if
-    if this.model.audioDecoder then
-      this.projector = asr.open(path, this.compute, this.model.width)
-      this.mediaKind = "audio"
-    else
-      if len(this.model.ropeSections) < 3 then return error(1796, "Qwen model lacks image position metadata") end if
-      this.projector = vision.open(path, this.compute, this.model.width)
-      this.mediaKind = "image"
-    end if
+    this.projector = openProjector(path, this.compute, this.model)
+    this.mediaKind = this.loader.media
     this.gpuBytes = this.compute.residentBytes
     return true
 #else
-    return error(1796, "multimodal inference requires a Vulkan build")
+    return error(1796, "multimodal inference requires a GPU build")
 #endif
   end function
 
@@ -78,24 +91,33 @@ struct Engine
   end function
 end struct
 
-function openEngine(path, requireGpu, gpuLayers)
-  gpuRequested = requireGpu or gpuLayers > 0
-#if defined(MLLM_MINILANG_VULKAN)
-  model = open(path)
-  if gpuRequested then
-    compute = vk.open()
+function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto")
+  available = backends.availableGpu()
+  selected = "cpu"
+  if requestedBackend == "auto" then
+    if requireGpu or gpuLayers > 0 then selected = available end if
+  else
+    selected = requestedBackend
+    if selected != "cpu" and gpuLayers == 0 then gpuLayers = -1 end if
+  end if
+  if selected == "" or (selected != "cpu" and selected != available) then
+    supported = "CPU"
+    if available != "" then supported = supported + " and " + backends.label(available) end if
+    return error(1793, "requested backend " + requestedBackend + " is unavailable in this build (" + supported + ")")
+  end if
+  opened = _openModel(path)
+  model = opened[0]
+  loader = opened[1]
+  if selected != "cpu" then
+    compute = backends.open()
     uploaded = try(model.upload(compute, gpuLayers))
     if typeof(uploaded) == "error" then
       compute.close()
       return uploaded
     end if
-    return Engine(model, compute, "Vulkan · " + compute.name, compute.residentBytes, void, "")
+    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected)
   end if
-#else
-  if gpuRequested then return error(1793, "this build provides MiniLang CPU inference only") end if
-  model = open(path)
-#endif
-  return Engine(model, void, "CPU", 0, void, "")
+  return Engine(model, void, "CPU", 0, void, "", loader, selected)
 end function
 
 struct MediaPrompt
@@ -254,11 +276,10 @@ struct Generation
   checkpoints
   reused
   backend
+  deviceGraph
 
   function close()
-#if defined(MLLM_MINILANG_VULKAN)
-    if this.decoder is qwenGpu.Session then return this.decoder.close() end if
-#endif
+    if this.deviceGraph then return this.decoder.close() end if
     if this.decoder.pool is not void then this.decoder.pool.close() end if
     this.decoder.close()
   end function
@@ -371,9 +392,7 @@ struct Generation
     this.topK = topK
     this.topP = topP
     this.penalty = penalty
-#if defined(MLLM_MINILANG_VULKAN)
-    if this.decoder is qwenGpu.Session then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
-#endif
+    if this.deviceGraph then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
     this.rng = random.seeded(seed)
     this.started = started
     this.ended = -1
@@ -406,12 +425,11 @@ struct Generation
     deadline = 0
     if this.timeout > 0 then deadline = this.started + this.timeout end if
     ready = void
-#if defined(MLLM_MINILANG_VULKAN)
-    if len(this.rotary) != 0 and this.decoder is qwenGpu.Session then
+    if len(this.rotary) != 0 and this.deviceGraph then
       ready = try(this.decoder.prefillAt(this.prompt, this.rotary, this.position, count, deadline))
+    else
+      ready = try(this.decoder.prefill(this.prompt, this.position, count, deadline))
     end if
-#endif
-    if ready is void then ready = try(this.decoder.prefill(this.prompt, this.position, count, deadline)) end if
     if typeof(ready) == "error" then
       invalidated = this._resetCache()
       return ready
@@ -473,17 +491,12 @@ struct Generation
       logits = void
       if this.position < len(this.prompt) then
         text = len(this.rotary) == 0
-        batched = text
-#if defined(MLLM_MINILANG_VULKAN)
-        if this.decoder is qwenGpu.Session then batched = true end if
-#endif
-        if this.batchTokens > 1 and batched then
+        graph = this.deviceGraph
+        if this.batchTokens > 1 and (text or graph) then
           count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
-#if defined(MLLM_MINILANG_VULKAN)
           // Recurrent checkpoints must describe the boundary at which the
           // batched decoder actually stopped, never a token inside the batch.
-          if text and this.decoder is qwenGpu.Session and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
-#endif
+          if text and graph and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
           if count > 1 then
             ready = this._prefill(count)
             if not ready then break end if
@@ -543,27 +556,33 @@ function newGeneration(engine, context, batchTokens, threads)
   decoder = void
   batch = 1
   backend = "cpu"
-#if defined(MLLM_MINILANG_VULKAN)
+#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
   if engine.compute is not void then
-    backend = "vulkan-mixed"
+    backend = engine.backend + "-mixed"
     if engine.model.output.accelerator is not void then
-      backend = "vulkan-layerwise"
-      accelerated = try(qwenGpu.open(engine.model, engine.compute, context, batchTokens))
-      if accelerated is qwenGpu.Session then
-        decoder = accelerated
-        batch = decoder.batch
-        backend = "vulkan-graph"
+      backend = engine.backend + "-layerwise"
+      openGraph = engine.loader.openGraph
+      if openGraph is not void then
+        accelerated = try(openGraph(engine.model, engine.compute, context, batchTokens))
+        if accelerated is not void and typeof(accelerated) != "error" then
+          decoder = accelerated
+          batch = decoder.batch
+          backend = engine.backend + "-graph"
+        end if
       end if
     end if
   end if
 #endif
   reference = decoder is void
-  if reference then decoder = engine.model.newSession(context) end if
+  if reference then
+    decoder = engine.model.newSession(context)
+    if threads == 0 then threads = _cpuWorkers() end if
+  end if
   if reference and threads > 1 then
     pool = try(workers.ThreadPool.new(threads))
     if typeof(pool) == "error" then decoder.close() return pool end if
     decoder.pool = pool
   end if
   if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
-  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend)
+  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend, not reference)
 end function

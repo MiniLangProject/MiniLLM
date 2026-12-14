@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.llm_gguf as gguf
+import std.llm_loaders as loaders
 import std.llm_tensor as tensor
 import std.llm_tokenizer as tokenizer
 
@@ -13,6 +14,13 @@ function main(args)
   architecture = model.scalar("general.architecture", void)
   print "architecture=" + architecture
   print "tensor data offset=" + str(model.dataOffset)
+  prefix = gguf.inspectIndex(model.index, model.fileSize)
+  if prefix.file is not void or prefix.dataOffset != model.dataOffset then return error(1790, "GGUF preview did not reuse the model index") end if
+  truncated = try(gguf.inspectIndex(slice(model.index, 0, 24), model.fileSize))
+  if typeof(truncated) != "error" or truncated.message != gguf.INCOMPLETE_INDEX then return error(1790, "GGUF preview failed to distinguish a short prefix") end if
+  preview = loaders.inspect(prefix, 4096, void)
+  if preview.architecture != architecture or preview.loader is void or len(preview.formats) == 0 then return error(1790, "GGUF model registry could not identify the model") end if
+  if architecture == "qwen35" and (len(preview.problems) != 0 or preview.vramBytes <= 0) then return error(1790, "Qwen3.5 preview did not estimate VRAM") end if
   vocab = tokenizer.load(model)
   prompt = "Grüße, 東京! 2026"
   tokenIds = vocab.tokenize(prompt, false)

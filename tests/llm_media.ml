@@ -1,5 +1,6 @@
 // Opt-in in-process image and audio integration using two pinned GGUF pairs.
 import std.llm_chat as chat
+import std.llm_backend as backends
 import std.llm_settings as cfg
 import std.string as strings
 
@@ -12,7 +13,7 @@ function main(args)
   visualChat = try(chat.Chat.open(vision))
   if typeof(visualChat) == "error" then return visualChat end if
   if not visualChat.model.supportsVision() or visualChat.model.supportsAudio() then return error(1785, "wrong Qwen3.5 media capabilities") end if
-  if visualChat.session.executionBackend() != "vulkan-graph" then return error(1785, "vision decoder did not select the Vulkan graph") end if
+  if visualChat.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1785, "vision decoder did not select the GPU graph") end if
   agent = chat.Agent.create(visualChat)
   seen = try(agent.runMedia("What color is the square? Answer with one word.", args[2]))
   if typeof(seen) == "error" then return seen end if
@@ -27,7 +28,7 @@ function main(args)
   audioChat = try(chat.Chat.open(audio))
   if typeof(audioChat) == "error" then return audioChat end if
   if audioChat.model.supportsVision() or not audioChat.model.supportsAudio() then return error(1785, "wrong ASR media capabilities") end if
-  if audioChat.session.executionBackend() != "vulkan-graph" then return error(1785, "ASR decoder did not select the Vulkan graph") end if
+  if audioChat.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1785, "ASR decoder did not select the GPU graph") end if
   transcript = try(audioChat.sendMedia("Transcribe this audio.", args[5]))
   if typeof(transcript) == "error" then return transcript end if
   if not strings.contains(strings.toLowerAscii(transcript.text), "hallo welt") then return error(1785, "audio transcript missed expected phrase") end if

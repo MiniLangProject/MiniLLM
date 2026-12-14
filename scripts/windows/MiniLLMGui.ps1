@@ -5,6 +5,9 @@ param(
   [string]$SettingsPath = '',
   [string]$CompilerRoot = '',
   [switch]$DownloadTestModel,
+  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'Vulkan',
+  [string]$NvrtcBin = '',
   [switch]$CpuOnly
 )
 
@@ -14,9 +17,10 @@ if ($DownloadTestModel) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   if ($ModelPath -eq '') { $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf' }
 }
-& (Join-Path $PSScriptRoot 'build.ps1') -App Gui -CompilerRoot $CompilerRoot -CpuOnly:$CpuOnly
+& (Join-Path $PSScriptRoot 'build.ps1') -App Gui -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
 $outputFolder = 'build/windows-x64'
-if ($CpuOnly) { $outputFolder = 'build/windows-x64-cpu' }
+if ($CpuOnly) { $Backend = 'CPU' }
+if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
 $executable = Join-Path $repo "$outputFolder/MiniLLMGui.exe"
 $launchArguments = @()
 if ($SettingsPath -ne '') {
