@@ -44,12 +44,13 @@ struct Settings
   protectedApiKey
   remoteSampling
   remoteUsage
+  stopOnRepetition
 
   static function defaults(modelPath = "")
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true)
+    return Settings(modelPath, "", true, -1, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
 #else
-    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true)
+    return Settings(modelPath, "", false, 0, 4096, 512, 0, 256, 0, [], 0.0, 40, 0.95, 0, 1.0, 4, 4096, 8192, "drop_oldest", 2000, "auto", "You are a helpful assistant.", "auto", "auto", "", "", "", "", false, true, true)
 #endif
   end function
 
@@ -62,7 +63,7 @@ struct Settings
     end if
     keys = ["modelPath", "projectorPath", "requireGpu", "gpuLayers", "contextTokens", "batchTokens", "threads", "maxTokens", "timeoutMs", "stopSequences", "temperature", "topK", "topP", "seed", "repeatPenalty", "maxToolCalls", "maxToolArgumentChars", "maxToolResultChars", "contextOverflow", "maxSummaryChars", "chatProfile", "systemPrompt", "reasoningMode", "backend", "remoteEndpoint", "remoteModel", "keyEnvironment", "protectedApiKey", "remoteSampling", "remoteUsage"]
     values = [json.string(this.modelPath), json.string(this.projectorPath), json.bool(this.requireGpu), json.number(this.gpuLayers), json.number(this.contextTokens), json.number(this.batchTokens), json.number(this.threads), json.number(this.maxTokens), json.number(this.timeoutMs), json.array(stops), json.number(this.temperature), json.number(this.topK), json.number(this.topP), json.number(this.seed), json.number(this.repeatPenalty), json.number(this.maxToolCalls), json.number(this.maxToolArgumentChars), json.number(this.maxToolResultChars), json.string(this.contextOverflow), json.number(this.maxSummaryChars), json.string(this.chatProfile), json.string(this.systemPrompt), json.string(this.reasoningMode), json.string(this.backend), json.string(this.remoteEndpoint), json.string(this.remoteModel), json.string(this.keyEnvironment), json.string(this.protectedApiKey), json.bool(this.remoteSampling), json.bool(this.remoteUsage)]
-    return json.stringify(json.object(keys, values))
+    return json.stringify(json.object(keys + ["stopOnRepetition"], values + [json.bool(this.stopOnRepetition)]))
   end function
 
   function validate()
@@ -95,6 +96,7 @@ struct Settings
     if (typeof(this.topP) != "float" and typeof(this.topP) != "int") or this.topP <= 0 or this.topP > 1 then return _bad("topP must be >0 and <=1") end if
     if typeof(this.seed) != "int" or this.seed < 0 or this.seed > 4294967295 then return _bad("seed must be uint32") end if
     if (typeof(this.repeatPenalty) != "float" and typeof(this.repeatPenalty) != "int") or this.repeatPenalty <= 0 or this.repeatPenalty > 5 then return _bad("repeatPenalty must be >0 and <=5") end if
+    if typeof(this.stopOnRepetition) != "bool" then return _bad("stopOnRepetition must be a boolean") end if
     if typeof(this.maxToolCalls) != "int" or this.maxToolCalls < 0 or this.maxToolCalls > 64 then return _bad("maxToolCalls must be 0..64") end if
     if typeof(this.maxToolArgumentChars) != "int" or this.maxToolArgumentChars < 1 or this.maxToolArgumentChars > 1000000 then return _bad("maxToolArgumentChars must be 1..1000000") end if
     if typeof(this.maxToolResultChars) != "int" or this.maxToolResultChars < 1 or this.maxToolResultChars > 1000000 then return _bad("maxToolResultChars must be 1..1000000") end if
@@ -213,6 +215,7 @@ end function
 function _apply(settings, key, value)
   if key == "remoteSampling" then settings.remoteSampling = _boolValue(value) return true end if
   if key == "remoteUsage" then settings.remoteUsage = _boolValue(value) return true end if
+  if key == "stopOnRepetition" then settings.stopOnRepetition = _boolValue(value) return true end if
   if key == "remoteEndpoint" then settings.remoteEndpoint = value return true end if
   if key == "remoteModel" then settings.remoteModel = value return true end if
   if key == "protectedApiKey" then settings.protectedApiKey = value return true end if

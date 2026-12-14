@@ -128,6 +128,13 @@ struct Session
     return true
   end function
 
+  function setRepetitionStop(enabled)
+    if this.closed then return _error("session is closed") end if
+    if typeof(enabled) != "bool" then return _error("repetition stop must be a boolean") end if
+    this.handle.stopOnRepetition = enabled
+    return true
+  end function
+
   function generate(prompt, maxTokens = 64)
     return this.generateWithOptions(prompt, maxTokens, 0.0, 40, 0.95, 0, 1.0)
   end function

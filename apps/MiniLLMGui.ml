@@ -433,6 +433,7 @@ struct TuningControls
   contextOverflow
   maxToolCalls
   maxSummaryChars
+  stopOnRepetition
 end struct
 
 struct GuiState
@@ -1687,6 +1688,9 @@ function _showSettings()
   SetWindowTextW(gApp.tuning.contextOverflow, settings.contextOverflow)
   SetWindowTextW(gApp.tuning.maxToolCalls, str(settings.maxToolCalls))
   SetWindowTextW(gApp.tuning.maxSummaryChars, str(settings.maxSummaryChars))
+  repeatState = 0
+  if settings.stopOnRepetition then repeatState = 1 end if
+  SendMessageW(gApp.tuning.stopOnRepetition, BM_SETCHECK, repeatState, 0)
   SetWindowTextW(gPrompt.systemEdit, settings.systemPrompt)
   reasoningIndex = 0
   if settings.reasoningMode == "off" then reasoningIndex = 1 end if
@@ -1805,7 +1809,8 @@ function _buildControls(hwnd)
     _tuningField("Stop-Sequenzen (|)", "", 260, 402),
     _tuningField("Kontextüberlauf", "drop_oldest", 404, 516),
     _tuningField("Max. Tool-Aufrufe", "4", 404, 402),
-    _tuningField("Zusammenfassung", "2000", 548, 516)
+    _tuningField("Zusammenfassung", "2000", 548, 516),
+    _control("BUTTON", "Schleifen stoppen", WS_TABSTOP | 0x3, 548, 247, 142, 29, 0)
   )
   contextLabel = _control("STATIC", "Kontext-Tokens", 0, 260, 516, 142, 20, 0)
   gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 260, 537, 142, 28, 0)
@@ -1815,7 +1820,7 @@ function _buildControls(hwnd)
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
   for each item in gLayout.drawerItems
-    if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.hwnd == backendLabel or item.hwnd == gProfileUi.backend or item.hwnd == reasoningLabel or item.hwnd == gPrompt.reasoningCombo or item.hwnd == gApp.tuning.maxToolCalls) then
+    if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.hwnd == backendLabel or item.hwnd == gProfileUi.backend or item.hwnd == reasoningLabel or item.hwnd == gPrompt.reasoningCombo or item.hwnd == gApp.tuning.maxToolCalls or item.hwnd == gApp.tuning.stopOnRepetition) then
       gProfileUi.localFields = gProfileUi.localFields + [item.hwnd]
     end if
   end for
@@ -2939,6 +2944,7 @@ function _settingsFromControls()
   settings.topP = toNumber(_numericText(strings.trim(_readText(gApp.tuning.topP))))
   settings.seed = toNumber(strings.trim(_readText(gApp.tuning.seed)))
   settings.repeatPenalty = toNumber(_numericText(strings.trim(_readText(gApp.tuning.repeatPenalty))))
+  settings.stopOnRepetition = SendMessageW(gApp.tuning.stopOnRepetition, BM_GETCHECK, 0, 0) == 1
   settings.timeoutMs = toNumber(strings.trim(_readText(gApp.tuning.timeout)))
   stopText = strings.trim(_readText(gApp.tuning.stopSequences))
   if stopText == "" then settings.stopSequences = [] else settings.stopSequences = strings.split(stopText, "|") end if
@@ -3661,8 +3667,10 @@ function _checkQueueSmoke()
 end function
 
 function _doneStatus(stats)
-  if stats.outputTokens <= 0 then return "Fertig · " + str(stats.elapsedMs) + " ms · " + stats.finishReason end if
-  return "Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + stats.finishReason
+  reason = stats.finishReason
+  if reason == "repetition" then reason = "Wiederholung gestoppt" end if
+  if stats.outputTokens <= 0 then return "Fertig · " + str(stats.elapsedMs) + " ms · " + reason end if
+  return "Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + reason
 end function
 
 function _handleEvent(event)
@@ -4189,7 +4197,7 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new())
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)
@@ -4317,7 +4325,8 @@ function main(args)
       _command(ID_PROFILE_PATHS)
       pathsHidden = not IsWindowVisible(gApp.modelEdit) and _readText(gProfileUi.modelName) == "fixture.gguf"
       _command(ID_TUNING_TAB)
-      secondPage = not IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gProfileUi.backend) and IsWindowVisible(gApp.contextEdit) and IsWindowVisible(gApp.tuning.gpuLayers) and IsWindowVisible(gApp.modelLoad)
+      secondPage = not IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gProfileUi.backend) and IsWindowVisible(gApp.contextEdit) and IsWindowVisible(gApp.tuning.gpuLayers) and IsWindowVisible(gApp.modelLoad) and IsWindowVisible(gApp.tuning.stopOnRepetition)
+      SendMessageW(gApp.tuning.stopOnRepetition, BM_SETCHECK, 0, 0)
       _command(ID_PROFILE_BASIC)
       SetWindowTextW(gPrompt.systemEdit, "Smoke system prompt")
       SetWindowTextW(gProfileUi.nameEdit, "Smoke remote")
@@ -4327,7 +4336,11 @@ function main(args)
       SetWindowTextW(gProfileUi.remoteModel, "test-model")
       _command(ID_LOAD_MODEL)
       stored = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
-      promptApplied = typeof(stored) != "error" and stored.defaultId != "" and stored.find(stored.defaultId).settings.systemPrompt == "Smoke system prompt"
+      profileSaved = typeof(stored) != "error" and stored.defaultId != ""
+      if profileSaved then
+        applied = stored.find(stored.defaultId).settings
+        profileSaved = applied.systemPrompt == "Smoke system prompt" and not applied.stopOnRepetition
+      end if
       _command(ID_HUB_TAB)
       catalogPage = IsWindowVisible(gCatalog.query) and IsWindowVisible(gCatalog.results) and not IsWindowVisible(gHub.repoEdit)
       _command(ID_LOCAL_MODELS_TAB)
@@ -4349,7 +4362,7 @@ function main(args)
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)
       result = "drawer failed"
-      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and promptApplied and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and profileSaved and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if

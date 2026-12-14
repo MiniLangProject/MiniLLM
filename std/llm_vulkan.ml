@@ -124,6 +124,7 @@ const TRANSFER_DST_USAGE = 2
 const GRAPH_FIRST_SAVE = 3
 const GRAPH_FIRST_RESTORE = GRAPH_FIRST_SAVE + gpuPlan.CHECKPOINTS
 const GRAPH_INITIALIZE = GRAPH_FIRST_RESTORE + gpuPlan.CHECKPOINTS
+const MIN_STAGED_WEIGHT_BYTES = 1048576
 const VULKAN_1_0 = 0x00400000
 const VULKAN_1_1 = 0x00401000
 const VULKAN_1_3 = 0x00403000
@@ -152,6 +153,7 @@ struct Buffer
   memory
   size
   address
+  systemMemory
 
   function close(device)
     if this.address != 0 then _unmapMemory(device, this.memory) end if
@@ -537,7 +539,7 @@ function _buffer(compute, job, size, localMemory, usage = STORAGE_USAGE, mapped 
   _put(info, 24, size)
   raw.writeU32LE(info, 32, usage)
   checked = _check(_createBuffer(device, info, 0, slot), "vkCreateBuffer")
-  buffer = Buffer(_get(slot, 0), 0, size, 0)
+  buffer = Buffer(_get(slot, 0), 0, size, 0, systemMemory)
   job.buffers = job.buffers + [buffer]
   req = bytes(24)
   _bufferRequirements(device, buffer.handle, req)
@@ -752,7 +754,8 @@ end function
 
 function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable, systemMemory)
   matrix = void
-  if mutable or systemMemory then matrix = _buffer(compute, job, paddedSize, false, STORAGE_USAGE, true, systemMemory)
+  if systemMemory then matrix = _buffer(compute, job, paddedSize, false, STORAGE_USAGE | TRANSFER_SRC_USAGE, true, true)
+  else if mutable then matrix = _buffer(compute, job, paddedSize, false)
   else matrix = _buffer(compute, job, paddedSize, true, STORAGE_USAGE | TRANSFER_DST_USAGE, false) end if
   vector = _buffer(compute, job, inputBytes, false)
   product = _buffer(compute, job, rows * 4, false)
@@ -854,6 +857,7 @@ struct Graph
   header
   plan
   savedPositions
+  weightStaging
 
   function run(position, count, input, hidden, wantLogits, greedy)
     if this.job is void or this.compute.device == 0 then return error(VULKAN_ERROR, "Vulkan graph is closed") end if
@@ -900,6 +904,26 @@ function _prepareGraph(compute, plan)
   return result
 end function
 
+function _graphWeightStaging(compute, job, plan)
+  if process.environment("MLLM_VULKAN_DIRECT_HOST_WEIGHTS") == "1" then return end if
+  size = 0
+  for each commands in [plan.body, plan.head]
+    for each step in commands
+      buffer = step.backing
+      if buffer is Buffer and buffer.systemMemory and buffer.size > size then size = buffer.size end if
+    end for
+  end for
+  if size < MIN_STAGED_WEIGHT_BYTES then return end if
+  stagingJob = Job(compute.device, [], 0, 0, void, void, void)
+  staged = try(_buffer(compute, stagingJob, size, true, STORAGE_USAGE | TRANSFER_DST_USAGE, false))
+  if typeof(staged) == "error" then
+    stagingJob.close()
+    return
+  end if
+  job.buffers = job.buffers + stagingJob.buffers
+  return staged
+end function
+
 function _initializeGraph(compute, job, plan)
   arena = _buffer(compute, job, plan.arenaWords * 4, false, STORAGE_USAGE | INDIRECT_USAGE, true)
   states = []
@@ -925,7 +949,8 @@ function _initializeGraph(compute, job, plan)
   inputs = bytes(16)
   header = bytes(20)
   submission = _structure(72, 4)
-  graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(gpuPlan.CHECKPOINTS, -1))
+  staging = _graphWeightStaging(compute, job, plan)
+  graph = Graph(compute, job, arena, states, recurrent, commands, inputs, submission, header, plan, array(gpuPlan.CHECKPOINTS, -1), staging)
   _descriptorPoolFor(job, len(plan.body) + len(plan.head), bytes(8))
   _commandBuffers(compute, job, commands, commandCount)
   sets = map.HashMap.new()
@@ -976,6 +1001,8 @@ end function
 
 function _recordGraph(graph, index, dispatches, batch, sets)
   command = _beginAt(graph.commands, index)
+  region = bytes(24)
+  staging = graph.weightStaging
   first = true
   for each dispatch in dispatches
     if not first and dispatch.waitBefore then _shaderBarrier(command, 0x800, 0x60) end if
@@ -994,6 +1021,14 @@ function _recordGraph(graph, index, dispatches, batch, sets)
     backing = dispatch.backing
     if backing is void then backing = graph.arena
     else if typeof(backing) == "int" then backing = graph.states[backing] end if
+    if staging is not void and backing.systemMemory and backing.size >= MIN_STAGED_WEIGHT_BYTES then
+      // Reusing the device buffer only needs an execution dependency on its previous readers.
+      _barrier(command, 0x800, 0x1000, 0, 0, void, 0, 0, 0, 0)
+      _put(region, 16, backing.size)
+      _copyBuffer(command, backing.handle, staging.handle, 1, region)
+      _transferBarrier(command, 0x800, 0x20)
+      backing = staging
+    end if
     slot = sets.get(backing.handle)
     if slot is void then
       slot = _allocateSet(graph.job, program.descriptors, [backing, graph.arena, graph.arena])

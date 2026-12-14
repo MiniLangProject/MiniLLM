@@ -183,6 +183,44 @@ function _better(a, b)
   return a[1] > b[1]
 end function
 
+function _siftWorst(candidates, index)
+  rank = candidates[index]
+  count = len(candidates)
+  while index * 2 + 1 < count
+    child = index * 2 + 1
+    if child + 1 < count and _better(candidates[child], candidates[child + 1]) then child += 1 end if
+    if not _better(rank, candidates[child]) then break end if
+    candidates[index] = candidates[child]
+    index = child
+  end while
+  candidates[index] = rank
+end function
+
+function _rankCandidates(logits, topK)
+  count = len(logits)
+  if topK > 0 then count = math.min(count, topK) end if
+  candidates = array(count)
+  for i = 0 to count - 1
+    candidates[i] = [i, logits[i]]
+  end for
+  if count < len(logits) then
+    // Keep only the best K candidates, with the worst retained token at the root.
+    parent = count div 2 - 1
+    while parent >= 0
+      _siftWorst(candidates, parent)
+      parent -= 1
+    end while
+    for i = count to len(logits) - 1
+      score = logits[i]
+      // Candidates arrive in token-ID order, so an equal later score loses.
+      if score <= candidates[0][1] then continue end if
+      candidates[0] = [i, score]
+      _siftWorst(candidates, 0)
+    end for
+  end if
+  return sorting.sortFastBy(candidates, _better)
+end function
+
 function _sample(logits, recent, temperature, topK, topP, penalty, rng)
   if penalty != 1.0 then
     seen = map.HashMap.new()
@@ -201,13 +239,8 @@ function _sample(logits, recent, temperature, topK, topP, penalty, rng)
     end for
   end if
   if temperature == 0 then return llama.greedy(logits) end if
-  candidates = array(len(logits))
-  for i = 0 to len(logits) - 1
-    candidates[i] = [i, logits[i]]
-  end for
-  sorted = sorting.sortFastBy(candidates, _better)
+  sorted = _rankCandidates(logits, topK)
   count = len(sorted)
-  if topK > 0 and topK < count then count = topK end if
   maximum = sorted[0][1]
   weights = array(count)
   sum = 0.0
@@ -252,6 +285,59 @@ function _completePrefix(data)
   return index
 end function
 
+const REPEAT_WINDOW = 512
+const MIN_REPEAT_TOKENS = 32
+const MAX_REPEAT_PERIOD = 128
+const REPEAT_CONFIRM_TOKENS = 8
+const REPEAT_EMIT = 0
+const REPEAT_HOLD = 1
+const REPEAT_STOP = 2
+
+struct RepetitionGuard
+  tokens
+  count
+  period
+  matched
+
+  static function new()
+    return RepetitionGuard(array(REPEAT_WINDOW), 0, 0, 0)
+  end function
+
+  function observe(token)
+    last = this.count
+    mask = REPEAT_WINDOW - 1
+    tokens = this.tokens
+    tokens[last & mask] = token
+    this.count = last + 1
+    if this.period > 0 then
+      if tokens[(last - this.period) & mask] == token then
+        this.matched = this.matched + 1
+        if this.matched == REPEAT_CONFIRM_TOKENS then return REPEAT_STOP end if
+        return REPEAT_HOLD
+      end if
+      this.period = 0
+      this.matched = 0
+    end if
+    minimum = MIN_REPEAT_TOKENS - REPEAT_CONFIRM_TOKENS
+    if this.count < minimum then return REPEAT_EMIT end if
+    maxPeriod = math.min(MAX_REPEAT_PERIOD, this.count div 2)
+    for period = 1 to maxPeriod
+      if tokens[(last - period) & mask] != token then continue end if
+      size = math.max(minimum, 2 * period)
+      offset = 1
+      while offset < size - period
+        if tokens[(last - offset) & mask] != tokens[(last - offset - period) & mask] then break end if
+        offset = offset + 1
+      end while
+      if offset == size - period then
+        this.period = period
+        break
+      end if
+    end for
+    return REPEAT_EMIT
+  end function
+end struct
+
 struct Generation
   decoder
   vocabulary
@@ -287,6 +373,9 @@ struct Generation
   reused
   backend
   deviceGraph
+  stopOnRepetition
+  repetition
+  repetitionBytes
 
   function close()
     if this.deviceGraph then return this.decoder.close() end if
@@ -412,6 +501,9 @@ struct Generation
     this.pendingText = ""
     this.result = ""
     this.reason = "none"
+    this.repetition = void
+    this.repetitionBytes = bytes(0)
+    if this.stopOnRepetition then this.repetition = RepetitionGuard.new() end if
     return true
   end function
 
@@ -494,6 +586,31 @@ struct Generation
     return piece
   end function
 
+  function _repeatAction(token)
+    guard = this.repetition
+    if guard is void then return REPEAT_EMIT end if
+    action = guard.observe(token)
+    if guard.period > 0 and guard.matched == 0 then
+      // Completing a structured tool call takes precedence over the chat loop guard.
+      output = this.result + this.pendingText
+      if strings.lastIndexOf(output, "<tool_call>") > strings.lastIndexOf(output, "</tool_call>") then guard.period = 0 end if
+    end if
+    return action
+  end function
+
+  function _decodePiece(piece)
+    raw = this.pendingBytes + piece
+    complete = _completePrefix(raw)
+    this.pendingBytes = slice(raw, complete, len(raw) - complete)
+    if complete > 0 then this.pendingText = this.pendingText + decode(slice(raw, 0, complete)) end if
+  end function
+
+  function _releaseRepeatBytes()
+    if len(this.repetitionBytes) == 0 then return end if
+    this._decodePiece(this.repetitionBytes)
+    this.repetitionBytes = bytes(0)
+  end function
+
   function next()
     if this.ended >= 0 then return this._takeText(true) end if
     while this.ended < 0
@@ -543,14 +660,26 @@ struct Generation
       this.count = this.count + 1
       this.nextToken = token
       this.history.add(token)
-      raw = this.pendingBytes + this.vocabulary.piece(token)
-      complete = _completePrefix(raw)
-      this.pendingBytes = slice(raw, complete, len(raw) - complete)
-      if complete > 0 then this.pendingText = this.pendingText + decode(slice(raw, 0, complete)) end if
-      if this.count >= this.limit then this.finish("max_tokens") end if
+      action = this._repeatAction(token)
+      if action == REPEAT_STOP then
+        this.repetitionBytes = bytes(0)
+        this.finish("repetition")
+        break
+      end if
+      raw = this.vocabulary.piece(token)
+      if action == REPEAT_HOLD then this.repetitionBytes = this.repetitionBytes + raw
+      else
+        this._releaseRepeatBytes()
+        this._decodePiece(raw)
+      end if
+      if this.count >= this.limit then
+        this._releaseRepeatBytes()
+        this.finish("max_tokens")
+      end if
       piece = this._takeText(this.ended >= 0)
       if piece is not void then return piece end if
     end while
+    this._releaseRepeatBytes()
     return this._takeText(true)
   end function
 
@@ -596,5 +725,5 @@ function newGeneration(engine, context, batchTokens, threads)
     decoder.pool = pool
   end if
   if engine.compute is void then batch = math.min(batchTokens, math.max(1, 131072 div engine.model.width)) end if
-  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend, not reference)
+  return Generation(decoder, engine.model.vocabulary, context, batch, 0, [], [], void, 0, -1, 0, 0.0, 0, 1.0, 1.0, void, -1, 0, -1, 0, bytes(0), "", "", "none", engine.projector, engine.mediaKind, [], [], 0, lists.List.new(), [], 0, backend, not reference, false, void, bytes(0))
 end function

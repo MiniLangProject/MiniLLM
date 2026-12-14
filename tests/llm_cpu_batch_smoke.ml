@@ -1,10 +1,91 @@
 // SPDX-License-Identifier: Apache-2.0
 import std.concurrent.thread_pool as workers
 import std.llm as llm
+import std.llm_engine as engine
+import std.llm_settings as cfg
 import std.llm_gguf as gguf
 import std.llm_llama_cpu as llama
 import std.llm_qwen35_cpu as qwen
 import std.llm_tensor as tensor
+
+struct LoopVocabulary
+  function tokenize(prompt, addSpecial) return [0] end function
+  function isEnding(token) return false end function
+  function piece(token) return bytes(1, token) end function
+end struct
+
+struct LoopDecoder
+  position
+  pool
+  mismatch
+
+  function reset() this.position = 0 return true end function
+  function canRewind() return true end function
+  function forward(token, wantLogits)
+    next = 65 + this.position % 16
+    if this.position == this.mismatch then next = 90 end if
+    this.position = this.position + 1
+    return next
+  end function
+end struct
+
+struct LoopModel
+  width
+  vocabulary
+  mismatch
+
+  function newSession(context) return LoopDecoder(0, void, this.mismatch) end function
+end struct
+
+function verifyRepetition()
+  defaults = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\"}")
+  if not defaults.stopOnRepetition then return error(1, "an older profile did not enable the repetition stop") end if
+  defaults.stopOnRepetition = false
+  restored = cfg.Settings.fromJson(defaults.toJson())
+  if restored.stopOnRepetition then return error(1, "repetition setting did not round-trip") end if
+  guard = engine.RepetitionGuard.new()
+  for i = 0 to 599
+    if guard.observe(i) != engine.REPEAT_EMIT then return error(1, "distinct tokens triggered the repetition stop") end if
+  end for
+  for i = 0 to 38
+    if guard.observe(i % 16) == engine.REPEAT_STOP then return error(1, "the loop was stopped before the confirmation prefix") end if
+  end for
+  if guard.observe(7) != engine.REPEAT_STOP then return error(1, "a repeated sequence survived the ring-buffer wrap") end if
+
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  generation = engine.newGeneration(fixture, 128, 1, 1)
+  session = llm.Session(generation, void, false)
+  session.setRepetitionStop(true)
+  trimmed = session.generate("test", 64)
+  if session.stats().finishReason != "repetition" or len(trimmed) != 32 then return error(1, "generation did not discard the confirmed prefix of the third repetition") end if
+  session.setRepetitionStop(false)
+  full = session.generate("test", 64)
+  if session.stats().finishReason != "max_tokens" or len(full) != 64 then return error(1, "the repetition stop could not be disabled") end if
+
+  fixture.model.mismatch = 36
+  session = llm.Session(engine.newGeneration(fixture, 128, 1, 1), void, false)
+  session.setRepetitionStop(true)
+  resumed = session.generate("test", 52)
+  session.setRepetitionStop(false)
+  expected = session.generate("test", 52)
+  if resumed != expected or len(resumed) != 52 then return error(1, "a diverging response lost its buffered prefix") end if
+  print "Repetition stop [OK]"
+end function
+
+function verifyTopK()
+  scores = array(4096)
+  for i = 0 to len(scores) - 1
+    scores[i] = ((i * 43) % 103 - 52) * 0.125
+  end for
+  expected = engine._rankCandidates(scores, 0)
+  for each count in [1, 2, 40, 100, 4096, 6000]
+    actual = engine._rankCandidates(scores, count)
+    for i = 0 to len(actual) - 1
+      if actual[i] != expected[i] then return error(1, "Top-K pruning changed token rank or tie-breaking") end if
+    end for
+  end for
+  print "Top-K ranking [OK]"
+end function
 
 function matrix(width, rows)
   weights = array(width * rows)
@@ -45,6 +126,8 @@ function verifyModel(path)
 end function
 
 function main(args)
+  repetitions = verifyRepetition()
+  ranking = verifyTopK()
   pool = workers.ThreadPool.new(2)
   if pool.workerCount() != 2 then return 1 end if
   weights = matrix(128, 4096)

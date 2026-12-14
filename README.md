@@ -351,6 +351,7 @@ unknown keys, and out-of-range values.
 | `topK` / `topP` | `40` / `0.95` | Sampling limits |
 | `seed` | `0` | Sampling seed |
 | `repeatPenalty` | `1.0` | Repetition penalty |
+| `stopOnRepetition` | `true` | Stop local chat generation when a long, exact token loop repeats. Turn this off for prompts that intentionally request repeated text. |
 | `maxToolCalls` | `4` | Tool calls per agent run |
 | `maxToolArgumentChars` | `4096` | Limit per tool argument |
 | `maxToolResultChars` | `8192` | Limit per tool result |
@@ -439,10 +440,12 @@ scratch buffers, and projector. Use one active caller per session handle.
 
 On Vulkan devices with coherent system memory, partial placement uses the same
 decoder graph with weights in both VRAM and system RAM (`vulkan-split-graph`).
-`gpuLayers` controls the number of layers in VRAM. The GPU reads the other
-weights from system RAM, so memory bandwidth still affects generation speed.
-Devices that cannot allocate compatible system buffers retain the CPU/GPU
-execution path.
+`gpuLayers` controls the number of layers kept in VRAM. The graph streams large
+system-memory weight blocks through a reusable device buffer of up to 128 MiB.
+This lets projection shaders read those weights locally while keeping peak
+VRAM bounded. Vulkan uses direct system-memory reads when the buffer is
+unavailable or `MLLM_VULKAN_DIRECT_HOST_WEIGHTS=1` is set. Devices that cannot
+allocate compatible system buffers retain the CPU/GPU execution path.
 
 ### Adding model loaders
 

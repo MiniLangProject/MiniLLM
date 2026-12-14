@@ -693,6 +693,7 @@ struct Chat
   end function
 
   function prepareMedia()
+    if this.profile != "remote" then configured = this.session.setRepetitionStop(this.settings.stopOnRepetition) end if
     cleared = try(this.session.clearMedia())
     if typeof(cleared) == "error" then return cleared end if
     if this.messages.len() > 0 then
