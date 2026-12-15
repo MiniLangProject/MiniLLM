@@ -46,6 +46,14 @@ struct Generator
   weights
   steps
 
+  function isFlux()
+    return this.key == "flux3" or this.key == "flux3-int8"
+  end function
+
+  function usesInt8()
+    return this.key == "flux3-int8" or this.key == "sd35-int8"
+  end function
+
   function missing(root)
     for each name in this.weights
       path = paths.join(root, name)
@@ -56,9 +64,12 @@ struct Generator
 end struct
 
 function catalog()
+  sdFiles = ["sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors", "clip-merges.txt", "t5-tokenizer.json"]
   return [
-    Generator("sd35", "Stable Diffusion 3.5 Medium", ".png", ["sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors", "clip-merges.txt", "t5-tokenizer.json"], 28),
+    Generator("sd35", "Stable Diffusion 3.5 Medium", ".png", sdFiles, 28),
+    Generator("sd35-int8", "Stable Diffusion 3.5 Medium INT8", ".png", sdFiles, 28),
     Generator("flux3", "FLUX 3 Image Klein", ".png", ["flux3-image-klein-Q4_0.gguf", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "flux2-vae.safetensors"], 16),
+    Generator("flux3-int8", "FLUX 3 Image Klein INT8", ".png", ["flux3-image-klein-Q8_0.gguf", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "flux2-vae.safetensors"], 16),
     Generator("drama3", "Fish Audio Drama 3", ".wav", ["drama-3-backbone-8bit-experts-Q2_K.gguf"], 0)
   ]
 end function
@@ -115,9 +126,11 @@ function _infer(g, job, root, seed)
     return dac.decode(g, frames)
   end if
   latents = 0
-  if job.model.key == "flux3" then latents = flux.sample(g, job, root, seed)
+  if job.model.isFlux() then latents = flux.sample(g, job, root, seed)
   else latents = sd.sample(g, job, root, seed) end if
-  return vae.decode(g, job, latents)
+  data = vae.decode(g, job, latents)
+  if job.model.isFlux() and g.cache is not void then g.swapModel() end if
+  return data
 end function
 #endif
 
@@ -129,7 +142,49 @@ function available()
 #endif
 end function
 
-function _generate(job, root, target)
+// Probe the selected OpenCL compiler and run real arithmetic without
+// allocating a model-sized arena or requiring any downloaded weights.
+function checkDevice()
+#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
+  return compute.probe()
+#else
+  return _bad("This CPU build supports chat only. Install a GPU build for media generation.")
+#endif
+end function
+
+// A single owner may reuse one image graph for consecutive variants.
+// The cache holds prompt tensors, never a completed image or random state.
+struct ImageSession
+  graph
+  root
+  key
+  prompt
+  width
+  height
+  lastUse
+
+  static function create()
+    return ImageSession(void, "", "", "", 0, 0, 0)
+  end function
+
+  function close()
+#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
+    if this.graph is not void then this.graph.close() end if
+#endif
+    this.graph = void
+    this.prompt = ""
+  end function
+
+  function releaseIdle()
+    if this.graph is not void and clock.ticks() - this.lastUse >= 60000 then this.close() end if
+  end function
+
+  function matches(job, root)
+    return this.graph is not void and this.root == root and this.key == job.model.key and this.prompt == job.prompt and this.width == job.width and this.height == job.height
+  end function
+end struct
+
+function _generate(job, root, target, session)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
   started = clock.ticks()
   capacity = 128000000
@@ -139,10 +194,31 @@ function _generate(job, root, target)
   end if
   seed = job.seed
   if seed == -1 then seed = started & 0x7FFFFFFF end if
-  g = compute.open(job.timeoutMs, capacity)
+  g = void
+  if session is not void then
+    if session.matches(job, root) then g = session.graph
+    else session.close() end if
+  end if
+  if g is void then
+    g = compute.open(job.timeoutMs, capacity, job.model.extension == ".png", job.model.usesInt8())
+    if session is not void and job.model.extension == ".png" then
+      g.enableReuse()
+      if g.cache is not void then
+        session.graph = g
+        session.root = root
+        session.key = job.model.key
+        session.prompt = job.prompt
+        session.width = job.width
+        session.height = job.height
+      end if
+    end if
+  end if
+  g.top = 16
+  g.timeout = job.timeoutMs
   g.started = started
   data = try(_infer(g, job, root, seed))
-  g.close()
+  if g.cache is void then g.close()
+  else session.lastUse = clock.ticks() end if
   if typeof(data) == "error" then return data end if
   g.check()
   return generatedMedia.save(target, data)
@@ -183,7 +259,7 @@ struct Request
         if not _integer(n, 256, 2048) or n % 16 != 0 then return _bad("Image dimensions must be multiples of 16 in 256..2048") end if
       end for
       if not _integer(this.steps, 1, 100) then return _bad("Steps must be in 1..100") end if
-      if this.model.key == "flux3" and (this.steps < 4 or this.steps > 16) then return _bad("FLUX 3 Image Klein expects 4..16 steps") end if
+      if this.model.isFlux() and (this.steps < 4 or this.steps > 16) then return _bad("FLUX 3 Image Klein expects 4..16 steps") end if
     else
       if not _integer(this.cpuExpertLayers, 0, 40) then return _bad("CPU expert layers must be in 0..40") end if
     end if
@@ -191,6 +267,10 @@ struct Request
   end function
 
   function run()
+    return this.runIn(void)
+  end function
+
+  function runIn(session)
     checked = try(this.validate())
     if typeof(checked) == "error" then return checked end if
     root = directory()
@@ -199,9 +279,10 @@ struct Request
     // Stage under a unique name and publish only a complete file.
     id = uuid.v4()
     target = paths.join(paths.directoryName(this.output), "minillm-" + id + this.model.extension)
-    result = try(_generate(this, root, target))
+    result = try(_generate(this, root, target, session))
     if typeof(result) != "error" then result = try(_publish(target, this)) end if
     if typeof(result) == "error" then
+      if session is not void then session.close() end if
       if fs.isFile(target) then fs.delete(target) end if
       return result
     end if

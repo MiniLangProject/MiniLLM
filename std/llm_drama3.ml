@@ -89,7 +89,13 @@ function _vector(g, x, name, width, outputs, offset = 0)
   if t.kind == 8 then bytesPerRow = width * 34 div 32 end if
   if (outputs + offset) * bytesPerRow > t.byteCount then return op.fail("Truncated projection: " + name) end if
   dst = g.alloc(outputs)
-  op.run(g, "matvec", [x, dst, width, outputs, t.kind, 0, 0, offset], outputs, 1, 1, 128, 1, op.buffer(g, key))
+  handle = 0
+  if offset > 0 then
+    handle = op.bufferSlice(g, t, offset * bytesPerRow, outputs * bytesPerRow)
+  else
+    handle = op.buffer(g, key)
+  end if
+  op.run(g, "matvec", [x, dst, width, outputs, t.kind, 0, 0, 0], outputs, 1, 1, 128, 1, handle)
   return dst
 end function
 
@@ -112,34 +118,99 @@ struct State
   delta
   keys
   values
-  staging
-  transfer
+  cache
   offload
   pos
   seed
 end struct
 
-function _experts(g, state, x, key, width, outputs, routes, selected)
+// Stream the gate, up and down projections together. Each ticket denotes
+// one complete expert in the circular device buffer. Tickets also identify
+// stale entries without a device-to-host lookup or a per-token scan.
+struct ExpertCache
+  handle
+  slots
+  next
+  tickets
+end struct
+
+function _newCache(g, offload)
+  if offload == 0 then return end if
+  slots = 8
+  // Use up to six offloaded layers' worth of storage on 16 GiB cards.
+  // Never increase the total expert footprint when raising offload.
+  // Lower-memory devices still coalesce the transfers into one write.
+  if g.memory >= 15 * 1073741824 and offload > 14 then
+    slots = (offload - 14) * 256
+    if slots > 1536 then slots = 1536 end if
+  end if
+  handle = try(g.driver.allocate(slots * 3 * EXPERT_BYTES))
+  if typeof(handle) == "error" then
+    slots = 8
+    handle = g.driver.allocate(slots * 3 * EXPERT_BYTES)
+  end if
+  g.resident.set("expert-transfer", handle)
+  tickets = array(256 * offload)
+  for i = 0 to len(tickets) - 1
+    tickets[i] = -1
+  end for
+  return ExpertCache(handle, slots, 0, tickets)
+end function
+
+function _expertTensor(g, key)
   t = g.model.tensor(key)
   if t.kind != 10 or t.byteCount != 256 * EXPERT_BYTES then return op.fail("Invalid Drama 3 experts") end if
-  handle = 0
-  if selected is void then
-    handle = op.buffer(g, key)
-  else
-    handle = state.transfer
-    for i = 0 to 7
-      id = raw.readU32LE(selected, i * 4)
-      if id < 0 or id > 255 then return op.fail("Invalid expert index") end if
-      start = g.model.dataOffset + t.offset + id * EXPERT_BYTES
-      g.model.file.readExactAt(start, state.staging, i * EXPERT_BYTES, EXPERT_BYTES)
-    end for
-    g.driver.write(handle, 0, nativeBytesPtr(state.staging), len(state.staging))
-    routes = 0
+  return t
+end function
+
+function _stageExperts(g, cache, layer, key, selected)
+  offsets = []
+  for each name in ["gate_proj.weight", "up_proj.weight", "down_proj.weight"]
+    t = _expertTensor(g, key + name)
+    offsets = offsets + [g.model.tensorOffset(t)]
+  end for
+  // Reserve eight consecutive slots before checking hits. No slot used by
+  // this group can be overwritten by a later miss in the same group.
+  first = cache.next % cache.slots
+  if first + 8 > cache.slots then
+    cache.next = cache.next + cache.slots - first
+    first = 0
   end if
+  oldest = cache.next + 8 - cache.slots
+  locations = array(8)
+  count = 0
+  for i = 0 to 7
+    id = raw.readU32LE(selected, 4 * i)
+    if id < 0 or id > 255 then return op.fail("Invalid expert index") end if
+    index = layer * 256 + id
+    ticket = cache.tickets[index]
+    if ticket < 0 or ticket < oldest then
+      ticket = cache.next + count
+      cache.tickets[index] = ticket
+      for j = 0 to 2
+        g.model.file.readExactAt(offsets[j] + id * EXPERT_BYTES, g.staging, (3 * count + j) * EXPERT_BYTES, EXPERT_BYTES)
+      end for
+      count = count + 1
+    end if
+    locations[i] = (ticket % cache.slots) * 3
+  end for
+  if count > 0 then
+    g.driver.write(cache.handle, first * 3 * EXPERT_BYTES, nativeBytesPtr(g.staging), count * 3 * EXPERT_BYTES)
+    cache.next = cache.next + count
+  end if
+  return locations
+end function
+
+function _experts(g, state, x, key, width, outputs, routes, selected, projection)
   dst = g.alloc(8 * outputs)
   stride = 0
   if width == 512 then stride = width end if
-  op.run(g, "matvec", [x, dst, width, outputs, 10, routes, stride, 0], outputs, 8, 1, 128, 1, handle)
+  if selected is void then
+    t = _expertTensor(g, key)
+    op.run(g, "matvec", [x, dst, width, outputs, 10, routes, stride, 0], outputs, 8, 1, 128, 1, op.buffer(g, key))
+  else
+    op.run(g, "matvec", [x, dst, width, outputs, 10, -1, stride, projection] + selected, outputs, 8, 1, 128, 1, state.cache.handle)
+  end if
   return dst
 end function
 
@@ -148,14 +219,14 @@ function _moe(g, state, x, z, base, i)
   routes = g.alloc(16)
   op.run(g, "topEight", [router, routes], 1)
   selected = void
-  if i < state.offload then selected = g.read(routes, 32) end if
+  key = base + "experts."
+  if i < state.offload then selected = _stageExperts(g, state.cache, i, key, g.read(routes, 32)) end if
   shared = _ff(g, z, base + "shared_expert.", 2048, 512, true)
   weight = _vector(g, z, base + "shared_expert_gate", 2048, 1)
-  key = base + "experts."
-  gate = _experts(g, state, z, key + "gate_proj.weight", 2048, 512, routes, selected)
-  up = _experts(g, state, z, key + "up_proj.weight", 2048, 512, routes, selected)
+  gate = _experts(g, state, z, key + "gate_proj.weight", 2048, 512, routes, selected, 0)
+  up = _experts(g, state, z, key + "up_proj.weight", 2048, 512, routes, selected, 1)
   op.point(g, op.SWIGLU, gate, 4096, up)
-  y = _experts(g, state, gate, key + "down_proj.weight", 512, 2048, routes, selected)
+  y = _experts(g, state, gate, key + "down_proj.weight", 512, 2048, routes, selected, 2)
   op.eachOp(g, "mixture", [2048, x, y, shared, weight, routes])
 end function
 
@@ -205,8 +276,27 @@ function _attention(g, state, z, base, slot, tower)
   return _vector(g, h, base + output, 4096, 2048)
 end function
 
+// Only prompt tokens and the semantic band are read. Keep these rows
+// instead of uploading the entire 252k-token input vocabulary.
+function _embedding(g, token)
+  key = LM + "embed_tokens.weight"
+  t = g.model.tensor(key)
+  if t.kind != 8 or t.dimensions[0] != 2048 then return op.weight(g, key, 2048, token * 2048) end if
+  first = token
+  count = 1
+  if token >= 248099 and token < 248099 + 4096 then
+    first = 248099
+    count = 4096
+  end if
+  bytesPerRow = 2048 * 34 div 32
+  handle = op.bufferSlice(g, t, first * bytesPerRow, count * bytesPerRow)
+  dst = g.alloc(2048)
+  op.eachOp(g, "decode", [2048, dst, 8, (token - first) * 2048, 0, 0, 1065353216], handle)
+  return dst
+end function
+
 function _backbone(g, state, token, frame)
-  x = op.weight(g, LM + "embed_tokens.weight", 2048, token * 2048)
+  x = _embedding(g, token)
   if frame is not void then
     extra = op.weight(g, "model_weights/audio_decoder.codebook_embeddings.weight", 2048, (4096 + frame[1]) * 2048)
     op.point(g, op.ADD, x, 2048, extra)
@@ -347,10 +437,8 @@ end function
 function sample(g, prompt, seed, offload, limit)
   ids = promptIds(prepare(g.model), prompt)
   if len(ids) >= MAX_ROWS - 32 then return op.fail("Speech prompt too long") end if
-  staging = bytes(8 * EXPERT_BYTES)
-  transfer = g.driver.allocate(len(staging))
-  g.resident.set("expert-transfer", transfer)
-  state = State(g.alloc(30 * 24576), g.alloc(30 * 524288), g.alloc(23 * MAX_ROWS * 512), g.alloc(23 * MAX_ROWS * 512), staging, transfer, offload, 0, seed)
+  cache = _newCache(g, offload)
+  state = State(g.alloc(30 * 24576), g.alloc(30 * 524288), g.alloc(23 * MAX_ROWS * 512), g.alloc(23 * MAX_ROWS * 512), cache, offload, 0, seed)
   // Unconditioned voices can stay silent until the frame limit. Replay
   // from a fresh cache with a deterministic next seed in that case.
   for attempt = 0 to 2

@@ -16,6 +16,23 @@ function _conv(g, name, dst, x, width, height, scale = 1)
   b = op.weight(g, name + ".bias", outputs)
   rows = width * height
   chunk = math.min(rows, 8192)
+  padded = (chunk + 63) div 64 * 64
+  if channels % 16 == 0 and op._canTile(g, chunk, depth, outputs) then
+    g.top = g.top + g.top % 2
+    weights = g.alloc(outputs * depth div 2)
+    tiles = g.alloc(padded * depth div 2)
+    op.eachOp(g, "packConv", [outputs * depth div 4, outputs, k, channels, w, weights, 0])
+    pos = 0
+    while pos < rows
+      n = math.min(chunk, rows - pos)
+      blocks = (n + 63) div 64
+      op.eachOp(g, "packConv", [blocks * 16 * depth, n, k, channels, x, tiles, width, height, scale, pos])
+      op.run(g, "tensorProduct", [n, outputs, depth, tiles, weights, dst + pos * outputs, b], blocks, outputs div 64, 1, 32)
+      pos = pos + n
+    end while
+    g.top = mark
+    return
+  end if
   columns = g.alloc(chunk * depth)
   pos = 0
   while pos < rows
@@ -31,8 +48,23 @@ function _group(g, name, dst, src, rows, channels, activate = true)
   mark = g.top
   w = op.weight(g, name + ".weight", channels)
   b = op.weight(g, name + ".bias", channels)
-  op.run(g, "norm", [channels div 32, src, w, b, 0, op.bits(0.000001), 32, rows, dst, 0], 32)
-  if activate then op.point(g, op.SILU, dst, rows * channels) end if
+  if g.mma and rows >= 4096 and g.capacity - g.top >= 32832 then
+    count = rows * (channels div 32)
+    parts = math.min(1024, (count + 511) div 512)
+    partial = g.alloc(parts * 32)
+    mean = g.alloc(32)
+    scale = g.alloc(32)
+    op.run(g, "groupSum", [rows, channels, src, partial, 0], parts, 32)
+    op.run(g, "groupStat", [parts, partial, mean, count, 0], 32)
+    op.run(g, "groupSum", [rows, channels, src, partial, mean], parts, 32)
+    op.run(g, "groupStat", [parts, partial, scale, count, 1], 32)
+    silu = 0
+    if activate then silu = 1 end if
+    op.eachOp(g, "groupApply", [rows * channels, channels, src, dst, mean, scale, w, b, silu])
+  else
+    op.run(g, "norm", [channels div 32, src, w, b, 0, op.bits(0.000001), 32, rows, dst, 0], 32)
+    if activate then op.point(g, op.SILU, dst, rows * channels) end if
+  end if
   g.top = mark
 end function
 
@@ -52,6 +84,38 @@ function _block(g, base, x, y, shortcut, width, height, channels, outputs, flux)
   op.point(g, op.ADD, x, rows * outputs, shortcut)
 end function
 
+// The decoder's single head has 512 features. Pack its K and transposed
+// V once, then stream a bounded stripe of query scores through FP32 softmax.
+function _decoderAttention(g, q, k, v, n)
+  stripe = math.min(n, 512)
+  required = n * (512 + 3 * 256) + stripe * n * 3 div 2 + 1
+  if not g.useInt8 or n % 64 != 0 or required > g.capacity - g.top then
+    return op.attention(g, q, k, v, n, 512, 1, 1)
+  end if
+  dst = g.alloc(n * 512)
+  mark = g.top
+  g.top = mark + mark % 2
+  pq = g.alloc(n * 256)
+  pk = g.alloc(n * 256)
+  pv = g.alloc(n * 256)
+  scores = g.alloc(stripe * n)
+  packed = g.alloc(stripe * n div 2)
+  op.run(g, "packAttention", [n * 128, n, 512, n, 1, q, k, v, pq, pk, pv], n)
+  scale = op.bits(1.0 / math.sqrt(512))
+  start = 0
+  while start < n
+    rows = math.min(n - start, stripe)
+    op.run(g, "tensorProduct", [rows, n, 512, pq + start * 256, pk, scores, 0], rows div 64, n div 64, 1, 32)
+    op.point(g, op.AFFINE, scores, rows * n, 0, 0, 1, scale)
+    op.run(g, "softmax", [n, scores], rows)
+    op.eachOp(g, "packMatrix", [rows * n div 4, rows, n, scores, packed, -1])
+    op.run(g, "tensorProduct", [rows, 512, n, packed, pv, dst + start * 512, 0], rows div 64, 8, 1, 32)
+    start += rows
+  end while
+  g.top = mark
+  return dst
+end function
+
 function _attention(g, x, y, n, flux)
   mark = g.top
   base = "first_stage_model.decoder.mid.attn_1."
@@ -64,7 +128,7 @@ function _attention(g, x, y, n, flux)
   q = op.linear(g, y, n, base + names[1], 512, 512)
   k = op.linear(g, y, n, base + names[2], 512, 512)
   v = op.linear(g, y, n, base + names[3], 512, 512)
-  h = op.attention(g, q, k, v, n, 512, 1, 1)
+  h = _decoderAttention(g, q, k, v, n)
   op.point(g, op.ADD, x, n * 512, op.linear(g, h, n, base + names[4], 512, 512))
   g.top = mark
 end function
@@ -133,7 +197,7 @@ end function
 function decode(g, job, latents)
   width = job.width
   height = job.height
-  flux = job.model.key == "flux3"
+  flux = job.model.isFlux()
   if width * height <= 1048576 then
     return generatedMedia.png(width, height, _pixels(g, width, height, latents, flux))
   end if

@@ -504,6 +504,7 @@ struct InferenceQueue
   modelKey
   drafts
   outcomes
+  images
 end struct
 
 struct ProfileControls
@@ -3189,6 +3190,7 @@ function _loadModel()
   if gApp.settings.remoteEndpoint == "" and not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
   _status("Modell wird geladen ...")
   UpdateWindow(gApp.hwnd)
+  gInference.images.close()
   if gApp.conversation is not void then gApp.conversation.close() end if
   gApp.conversation = void
   gApp.agent = void
@@ -3308,12 +3310,13 @@ function _worker(request)
     gApp.agent = void
     gInference.boundChatId = ""
     gInference.modelKey = ""
-    result = try(turn.generator.run())
+    result = try(turn.generator.runIn(gInference.images))
     if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, void, void))
     else if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
     else events.Send(chat.AgentEvent("error", result.message, void, void, void)) end if
     return true
   end if
+  gInference.images.close()
   agent = try(_prepareTurn(turn))
   if typeof(agent) == "error" then events.Send(chat.AgentEvent("error", agent.message, void, void, void)) return agent end if
   if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
@@ -3476,6 +3479,7 @@ function _refreshProfiles()
     if not generation.available() then break end if
     label = model.name
     if model.key == "sd35" then label = "Stable Diffusion 3.5" end if
+    if model.key == "sd35-int8" then label = "SD 3.5 Medium INT8" end if
     SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, label)
   end for
   SendMessageW(gProfileUi.listBox, LB_SETCURSEL, selected, 0)
@@ -3707,7 +3711,7 @@ end function
 
 function _poll()
   global gApp, gHub, gInference, gWorkspace
-  if gApp.worker is void then return end if
+  if gApp.worker is void then gInference.images.releaseIdle() return end if
   turn = gInference.running
   for i = 0 to 99
     received = gApp.events.TryReceive()
@@ -4284,6 +4288,7 @@ function _wndproc(hwnd, message, wParam, lParam)
   end if
   if message == WM_DESTROY then
     KillTimer(hwnd, 1)
+    gInference.images.close()
     if gApp.conversation is not void then gApp.conversation.close() end if
     if gGdiToken != 0 then GdiplusShutdown(gGdiToken) end if
     _freeSkin()
@@ -4433,7 +4438,7 @@ function main(args)
   gProfileUi = ProfileControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], initialProfileId, initialProfileId, 0, 0, 0, 0, 0, 0, false, 0)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
-  gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new())
+  gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)

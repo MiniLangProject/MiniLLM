@@ -1,7 +1,7 @@
 # Run the installed models in the desktop inference queue and reload the saved outputs.
 [CmdletBinding()]
 param(
-  [ValidateSet('flux3', 'sd35', 'drama3', 'all')]
+  [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3', 'all')]
   [string]$Model = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -10,8 +10,8 @@ $gui = Join-Path $repo 'build/windows-x64/MiniLLMGui.exe'
 $root = Join-Path $repo ('build/generation-test-' + [guid]::NewGuid().ToString('N'))
 $previousAppData = $env:APPDATA
 try {
-  foreach ($key in 'drama3', 'sd35', 'flux3') {
-    if ($Model -notin @('all', $key)) { continue }
+  $models = if ($Model -eq 'all') { @('drama3', 'sd35', 'flux3') } else { $Model }
+  foreach ($key in $models) {
     $env:APPDATA = [IO.Directory]::CreateDirectory((Join-Path $root $key)).FullName
     $log = Join-Path $env:APPDATA 'result.txt'
     $process = Start-Process -FilePath $gui -WindowStyle Hidden -Wait -PassThru -ArgumentList @('--smoke-generate', $key, ('"' + $log + '"'))

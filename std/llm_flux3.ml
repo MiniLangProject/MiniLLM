@@ -2,6 +2,7 @@
 package std.llm_flux3
 
 import std.llm_generation_compute as op
+import std.llm_image_int8 as i8
 import std.llm_tokenizer as tokenizer
 import std.path as paths
 
@@ -52,22 +53,36 @@ function _blocks(g, prefix, count, x, n, textRows, width, textMod, imageMod)
     z = op.norm(g, x, n, 3072, "", 0)
     if split > 0 then op.point(g, op.MODULATE, z, split, 0, textMod + 3072, 3072, textMod) end if
     if split < total then op.point(g, op.MODULATE, z + split, total - split, 0, imageMod + 3072, 3072, imageMod) end if
+    // The four projections that consume z share exactly one quantization.
+    packed = 0
+    if g.useInt8 then packed = i8.pack(g, z, n, 3072) end if
     attn = g.alloc(total)
     scratch = g.top
-    q = op.linear(g, z, n, base + "q_proj", 3072, 3072)
-    k = op.linear(g, z, n, base + "k_proj", 3072, 3072)
-    v = op.linear(g, z, n, base + "v_proj", 3072, 3072)
-    q = op.norm(g, q, n * 24, 128, base + "norm.query_norm.scale")
-    k = op.norm(g, k, n * 24, 128, base + "norm.key_norm.scale")
-    op.eachOp(g, "rope", [total div 2, q, 64, 24, width, textRows])
-    op.eachOp(g, "rope", [total div 2, k, 64, 24, width, textRows])
-    h = op.attention(g, q, k, v, n, 128, 24, 24)
-    op.move(g, attn, op.linear(g, h, n, base + "attn_out", 3072, 3072), total)
-    g.top = scratch
-    both = op.linear(g, z, n, base + "mlp_in", 3072, 18432)
-    gate = g.alloc(n * 9216)
-    op.eachOp(g, "swiglu", [n * 9216, gate, both, 9216])
-    op.point(g, op.ADD, attn, total, op.linear(g, gate, n, base + "mlp_out", 9216, 3072))
+    if g.useInt8 then
+      q = i8.project(g, packed, n, base + "q_proj", 3072, 3072)
+      k = i8.project(g, packed, n, base + "k_proj", 3072, 3072)
+      v = i8.project(g, packed, n, base + "v_proj", 3072, 3072)
+      h = i8.fluxAttention(g, q, k, v, n, base, width, textRows)
+      i8.project(g, i8.pack(g, h, n, 3072), n, base + "attn_out", 3072, 3072, false, attn)
+      g.top = scratch
+      gate = i8.project(g, packed, n, base + "mlp_in", 3072, 9216, true)
+      op.point(g, op.ADD, attn, total, i8.project(g, i8.pack(g, gate, n, 9216), n, base + "mlp_out", 9216, 3072))
+    else
+      q = op.linear(g, z, n, base + "q_proj", 3072, 3072)
+      k = op.linear(g, z, n, base + "k_proj", 3072, 3072)
+      v = op.linear(g, z, n, base + "v_proj", 3072, 3072)
+      q = op.norm(g, q, n * 24, 128, base + "norm.query_norm.scale")
+      k = op.norm(g, k, n * 24, 128, base + "norm.key_norm.scale")
+      op.eachOp(g, "rope", [total div 2, q, 64, 24, width, textRows])
+      op.eachOp(g, "rope", [total div 2, k, 64, 24, width, textRows])
+      h = op.attention(g, q, k, v, n, 128, 24, 24)
+      op.move(g, attn, op.linear(g, h, n, base + "attn_out", 3072, 3072), total)
+      g.top = scratch
+      both = op.linear(g, z, n, base + "mlp_in", 3072, 18432)
+      gate = g.alloc(n * 9216)
+      op.eachOp(g, "swiglu", [n * 9216, gate, both, 9216])
+      op.point(g, op.ADD, attn, total, op.linear(g, gate, n, base + "mlp_out", 9216, 3072))
+    end if
     if split > 0 then op.point(g, op.GATED_ADD, x, split, attn, textMod + 6144, 3072) end if
     if split < total then op.point(g, op.GATED_ADD, x + split, total - split, attn + split, imageMod + 6144, 3072) end if
     g.top = mark
@@ -107,9 +122,22 @@ function sample(g, job, root, seed)
   n = job.width * job.height div 256
   latents = g.alloc(n * 128)
   op.eachOp(g, "noise", [n * 128, latents, seed])
-  g.load(paths.join(root, names[1]))
-  context = _encode(g, job.prompt)
-  g.load(paths.join(root, names[0]))
+  context = void
+  if g.cache is not void and g.cache.conditioning is not void then
+    context = g.cache.conditioning
+    g.top = g.cache.top
+  else
+    g.load(paths.join(root, names[1]))
+    mixed = g.mma
+    g.mma = false
+    context = _encode(g, job.prompt)
+    g.mma = mixed
+    g.load(paths.join(root, names[0]))
+    if g.cache is not void then
+      g.cache.conditioning = context
+      g.cache.top = g.top
+    end if
+  end if
   t = 1.0
   mark = g.top
   for i = 1 to job.steps
@@ -119,8 +147,13 @@ function sample(g, job, root, seed)
     g.top = mark
     t = target
   end for
-  g.load(paths.join(root, names[2]))
-  g.top = latents + n * 128
+  if g.cache is void then
+    g.load(paths.join(root, names[2]))
+    g.top = latents + n * 128
+  else
+    if g.cache.otherModel is void then g.cache.otherModel = op.openWeights(paths.join(root, names[2])) end if
+    g.swapModel()
+  end if
   op.point(g, op.UNNORMALIZE, latents, n * 128, 0, op.weight(g, "bn.running_var", 128), 128, op.weight(g, "bn.running_mean", 128))
   return latents
 end function

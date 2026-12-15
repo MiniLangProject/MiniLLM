@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
-  [ValidateSet('flux3', 'sd35', 'drama3', 'all')]
+  [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3', 'all')]
   [string]$Model,
   [string]$Root = $env:MINILLM_GENERATORS
 )
@@ -34,9 +34,13 @@ function Get-GeneratorAsset([string]$Url, [string]$Destination, [string]$Sha256)
 }
 
 [IO.Directory]::CreateDirectory($Root) | Out-Null
-foreach ($key in 'flux3', 'sd35', 'drama3') {
-  if ($Model -notin @('all', $key)) { continue }
-  foreach ($asset in $manifest | Where-Object Model -eq $key) {
+# SD quantizes the standard checkpoint during loading.
+$models = if ($Model -eq 'all') { @('flux3', 'sd35', 'drama3') } else { $Model }
+foreach ($key in $models) {
+  $groups = @($key)
+  if ($key -eq 'sd35-int8') { $groups = @('sd35') }
+  if ($key -in @('flux3', 'flux3-int8')) { $groups += 'flux3-shared' }
+  foreach ($asset in $manifest | Where-Object Model -in $groups) {
     Get-GeneratorAsset $asset.Url (Join-Path $Root $asset.File) $asset.Sha256
   }
   Write-Host "$key ready in $Root"

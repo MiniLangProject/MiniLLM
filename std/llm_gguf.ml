@@ -253,7 +253,7 @@ struct ModelFile
     return value
   end function
 
-  function readTensor(tensor)
+  function tensorOffset(tensor)
     if this.file is void then return _bad("GGUF file is closed") end if
     if tensor.byteCount <= 0 or tensor.byteCount > MAX_TENSOR_BYTES then
       return _bad("unsupported tensor encoding or size: " + tensor.name)
@@ -262,6 +262,11 @@ struct ModelFile
     if offset < this.dataOffset or offset > this.fileSize or tensor.byteCount > this.fileSize - offset then
       return _bad("GGUF tensor data outside file: " + tensor.name)
     end if
+    return offset
+  end function
+
+  function readTensor(tensor)
+    offset = this.tensorOffset(tensor)
     data = bytes(tensor.byteCount)
     files.readExactAt(this.file, offset, data, 0, tensor.byteCount)
     return data

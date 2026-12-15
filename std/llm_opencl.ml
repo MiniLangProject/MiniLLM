@@ -206,15 +206,37 @@ function _initialize(driver, device, programText)
   return error(nativeGpu.DEVICE_ERROR, "OpenCL kernel build failed (" + str(built) + "): " + raw.decodeUtf8Z(log))
 end function
 
-function compileProgram(programText, minimumGroup = 128)
+function compileProgram(programText, minimumGroup = 128, allowMma = false, requireInt8 = false)
   device = _select(minimumGroup)
   name = bytes(256)
   checked = nativeGpu.status(_deviceInfo(device, 0x102B, len(name), name, 0), "clGetDeviceInfo device name")
   limit = _property(device, 0x1010, 8)
+  memory = _property(device, 0x101F, 8)
+  unified = _property(device, 0x1035, 4)
+  vendor = bytes(256)
+  checked = nativeGpu.status(_deviceInfo(device, 0x102C, len(vendor), vendor, 0), "clGetDeviceInfo vendor")
+  // NVIDIA's OpenCL compiler can accept inline PTX. Probe the actual device
+  // and still allow the portable program on drivers without that extension.
+  mma = false
+  if allowMma and process.environment("MINILLM_GENERATION_FP32") != "1" and _property(device, 0x1001, 4) == 0x10DE then
+    major = try(_property(device, 0x4000, 4)) // CL_DEVICE_COMPUTE_CAPABILITY_MAJOR_NV
+    if typeof(major) == "int" and major >= 8 then mma = true end if
+  end if
+  if requireInt8 then
+    if not mma then return error(nativeGpu.DEVICE_ERROR, "INT8 needs NVIDIA Tensor Cores (compute capability 8.0+) with MINILLM_GENERATION_FP32 unset. Use sd35 or flux3 for portable generation.") end if
+    programText = "#define MLLM_INT8 1\n" + programText
+  end if
   driver = Driver(0, 0, 0, bytes(16), bytes(24), bytes(24))
+  if mma then
+    initialized = try(_initialize(driver, device, "#define MLLM_MMA 1\n" + programText))
+    if typeof(initialized) != "error" then return [driver, raw.decodeUtf8Z(name), limit, true, memory, unified, raw.decodeUtf8Z(vendor)] end if
+    driver.close()
+    if requireInt8 then return initialized end if
+    driver = Driver(0, 0, 0, bytes(16), bytes(24), bytes(24))
+  end if
   initialized = try(_initialize(driver, device, programText))
   if typeof(initialized) == "error" then driver.close() return initialized end if
-  return [driver, raw.decodeUtf8Z(name), limit]
+  return [driver, raw.decodeUtf8Z(name), limit, false, memory, unified, raw.decodeUtf8Z(vendor)]
 end function
 
 #if defined(MLLM_MINILANG_OPENCL)

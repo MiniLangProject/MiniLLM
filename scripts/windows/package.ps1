@@ -35,7 +35,23 @@ For image or audio input in the GUI, select a matching projector before loading 
 In the CLI, also pass --projector C:\path\to\mmproj.gguf.
 This GPU build also requires the system OpenCL loader.
 Local image and speech generation uses the GPU OpenCL driver and optional model files.
+Before downloading models, open PowerShell in this directory and run
+  .\MiniLLCli.exe --check-generators
+The probe checks the OpenCL compiler and a small matrix product. A full model
+needs more memory. Shared memory on an integrated GPU includes system RAM.
+To select another OpenCL GPU, set $env:MINILLM_GPU_DEVICE='1' (indices start at 0).
+Copy your existing generators folder next to MiniLLCli.exe, set
+$env:MINILLM_GENERATORS to its full path or download the models below.
 Run .\scripts\windows\setup-generators.ps1 -Model flux3 (or sd35, drama3, all).
+For FLUX INT8 on NVIDIA GPUs with compute capability 8.0 or later, run
+  .\scripts\windows\setup-generators.ps1 -Model flux3-int8
+This optional variant shares the text encoder and VAE with flux3. Select
+FLUX 3 Image Klein INT8 in the desktop app or use --generate flux3-int8.
+Stable Diffusion 3.5 Medium INT8 uses the same files as sd35. On a compatible
+NVIDIA GPU, choose SD 3.5 Medium INT8 in a new chat or use --generate sd35-int8.
+Check installed files with .\MiniLLCli.exe --list-generators
+For two image variants with consecutive seeds, run
+  .\MiniLLCli.exe --generate flux3 --prompt "A red fox" --seed 23 --count 2 --output fox.png
 Choose a generator in a new chat or run .\MiniLLCli.exe --help for CLI options.
 Model weights are distributed separately under their own licenses.
 See MINILLM_LICENSE.

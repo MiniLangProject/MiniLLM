@@ -227,7 +227,9 @@ stay out of the request. You can use **Stop** to cancel it.
 | CLI ID | Desktop model | Installed weights | Output |
 | --- | --- | --- | --- |
 | `sd35` | [Stable Diffusion 3.5](https://stability.ai/news-updates/introducing-stable-diffusion-3-5) Medium | [Checkpoint with both CLIPs and T5](https://huggingface.co/Comfy-Org/stable-diffusion-3.5-fp8), 11.6 GB | PNG, 28 steps |
+| `sd35-int8` | SD 3.5 Medium INT8 | Same files as `sd35`, no extra download | PNG, 28 steps, NVIDIA only |
 | `flux3` | [FLUX 3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein) | [Distilled Q4_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), Qwen3-VL 4B and FLUX.2 VAE, 6.3 GB total | PNG, 16 steps |
+| `flux3-int8` | FLUX 3 Image Klein INT8 | [Distilled Q8_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), same Qwen3-VL and VAE as `flux3`, 9.0 GB total | PNG, 16 steps, NVIDIA only |
 | `drama3` | [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) | [Q8 backbone and Q2_K experts with codec](https://huggingface.co/Jmica/Drama-3-GGUF), 17.1 GB | WAV, 44.1 kHz |
 
 ### Setup
@@ -238,10 +240,12 @@ uses the existing MiniLang OpenCL driver and [arithmetic kernels](kernels/genera
 for generation, including when chat uses Vulkan or CUDA. Install a 64-bit
 OpenCL loader and the GPU vendor's OpenCL driver. The setup scripts download
 only [weights and tokenizer data](scripts/generators.csv) and check SHA-256. Review
-each model's license before use. Allow about 36 GB of disk space for all
-three. Replace `all` with a single ID to install just that model.
+each model's license before use. The `all` option installs the three standard
+models (about 36 GB). Replace `all` with a single ID to install just that model.
+Install `flux3-int8` separately. It adds 6.15 GB if `flux3` is already installed.
 
 ```powershell
+.\build\windows-x64\MiniLLCli.exe --check-generators
 .\scripts\windows\setup-generators.ps1 -Model all
 .\build\windows-x64\MiniLLCli.exe --list-generators
 ```
@@ -249,6 +253,7 @@ three. Replace `all` with a single ID to install just that model.
 ```bash
 # Ubuntu x86_64 with curl, ocl-icd-libopencl1 and a GPU OpenCL driver
 MLLM_BACKEND=opencl bash scripts/linux/build.sh
+build/linux-x64-opencl/MiniLLCli --check-generators
 bash scripts/linux/setup-generators.sh all
 build/linux-x64-opencl/MiniLLCli --list-generators
 ```
@@ -257,7 +262,24 @@ By default, the scripts install into `build/generators/` in a checkout or
 `generators/` beside the packaged executables. To use another directory,
 set `MINILLM_GENERATORS` before setup and when starting MiniLLM. Generation
 works offline after setup. The desktop queue releases the current chat model
-first to free VRAM. Each job owns its GPU buffers and releases them on exit.
+first to free VRAM. For consecutive image variants at the same size, with
+the same prompt and model, MiniLLM can retain the weights and text encoding
+on GPUs reporting at least 12 GiB. The desktop releases them after 60 seconds
+of inactivity, on a different request or when closing the app.
+
+On a new PC, run `--check-generators` before downloading the weights. This
+compiles the image kernels and verifies a small matrix product. It reports
+the GPU, available compute path, total memory and single allocation limit.
+It does not load any models or check how much memory is free. The default
+Windows build also needs a Vulkan loader. Use the OpenCL build if necessary.
+The portable FP32 path requires a GPU with an OpenCL C 1.2 compiler and
+workgroups of 256 threads. It ran both image models on the integrated AMD
+Radeon in a Ryzen 9 9900X. Integrated GPUs may report shared system RAM
+and can take much longer. Other devices, including Intel Arc and older
+NVIDIA GPUs, need a compatible driver and sufficient memory. For 1024² the
+activation buffer alone can use about 2.9 GiB in one allocation. Start with
+smaller images on constrained devices. A 16 GB dedicated GPU is a practical
+starting point for running all three models individually at default settings.
 
 Desktop results live in `%APPDATA%\MiniLLM\Generated`. Images appear inline.
 **Letzte Datei öffnen** opens the latest result in your default viewer or
@@ -267,7 +289,7 @@ files. Keep the originals when moving or backing up chats.
 ### Command line and MiniLang
 
 ```powershell
-.\build\windows-x64\MiniLLCli.exe --generate flux3 --prompt "A timber lighthouse on a rocky Baltic island at sunset, gouache poster, deep blue sea" --output coast.png --seed 23
+.\build\windows-x64\MiniLLCli.exe --generate flux3 --prompt "A timber lighthouse on a rocky Baltic island at sunset, gouache poster, deep blue sea" --output coast.png --seed 23 --count 4
 .\build\windows-x64\MiniLLCli.exe --generate sd35 --prompt "A fox asleep in a snowy forest" --width 1152 --height 768 --output fox.png
 .\build\windows-x64\MiniLLCli.exe --generate drama3 --prompt "Guten Morgen! [laughs] Die Sonne scheint." --output guten-morgen.wav
 ```
@@ -275,6 +297,9 @@ files. Keep the originals when moving or backing up chats.
 Use the same arguments with the Linux binary. Supply a new path in an
 existing directory. MiniLLM checks the output header before moving the
 temporary file into place. A fixed `--seed` requests repeatable sampling.
+For images, `--count 4` writes `coast.png`, `coast-2.png`, `coast-3.png`
+and `coast-4.png` in sequence. A specified seed increments for each variant.
+Each image has its own timer and deadline. Exiting the CLI frees the cache.
 `--timeout-ms 0` disables the job deadline. The default `--backend auto`
 selects an OpenCL GPU. You can also pass `--backend opencl` and set
 `MINILLM_GPU_DEVICE` to a zero-based OpenCL GPU index. Stop and timeout are
@@ -287,15 +312,76 @@ Above 1,048,576 pixels the VAE decodes overlapping tiles. Large images may
 show seams or exceed device memory. FLUX accepts up to 1024 text tokens
 including the chat template. SD uses up to 75 CLIP and 255 T5 prompt tokens.
 
+On NVIDIA GPUs with compute capability 8.0 or higher, MiniLLM tries a
+Tensor Core path for image generation. It uses FP16 operands with FP32
+accumulators for supported projections and image attention. The text
+encoders retain the original arithmetic. The OpenCL driver compiles the
+kernels at runtime and falls back to the portable program if compilation
+fails. No CUDA toolkit or additional runtime is required. Rounding can
+change pixels even with the same seed. Set `MINILLM_GENERATION_FP32=1`
+before launching the CLI or desktop app to use the original FP32 kernels.
+
+#### Optional INT8 for Stable Diffusion and FLUX
+
+Both variants require an NVIDIA GPU with compute capability 8.0 or higher,
+an OpenCL driver supporting integer Tensor Core instructions and enough
+free VRAM. An explicit INT8 request fails if those instructions are unavailable.
+Use `sd35` or `flux3` on other devices or with `MINILLM_GENERATION_FP32=1`.
+
+Select **SD 3.5 Medium INT8** in a new desktop chat or use
+the CLI. Both SD variants use the same checkpoint. Skip setup if `sd35`
+is installed. On Linux use `bash scripts/linux/setup-generators.sh sd35-int8`.
+
+```powershell
+.\scripts\windows\setup-generators.ps1 -Model sd35-int8
+.\build\windows-x64\MiniLLCli.exe --generate sd35-int8 --prompt "A red lighthouse at sunset" --seed 42 --count 4 --output coast.png
+```
+
+The [MiniLang transformer](std/llm_image_int8.ml) quantizes the SD attention
+and feed-forward projections on first use. It keeps an FP32 scale and bias
+per output channel, quantizes activations per token and accumulates in INT32.
+The text encoders, modulation and output head keep their usual precision.
+Details may differ at the same seed. To reproduce the [RTX 5080 results](benchmarks/rtx-5080-sd35-int8.md)
+run `scripts/windows/benchmark-image-int8.ps1 -Model sd35 -Steps 30`
+or pass `-Steps 28` for the MiniLLM default.
+
+Select **FLUX 3 Image Klein INT8** in a new desktop chat or use the CLI.
+
+```powershell
+.\scripts\windows\setup-generators.ps1 -Model flux3-int8
+.\build\windows-x64\MiniLLCli.exe --generate flux3-int8 --prompt "A red lighthouse at sunset" --width 1024 --height 1024 --steps 16 --seed 42 --count 4 --output lighthouse.png
+```
+
+On Linux use `bash scripts/linux/setup-generators.sh flux3-int8` and the same
+CLI options. The same MiniLang transformer converts Q8_0
+blocks to one signed INT8 scale per output channel on the first pass.
+It quantizes activations per token and uses INT32 accumulators for Q, K, V,
+the attention output and both feed-forward projections. Attention and VAE
+matrix products use mixed precision. The text encoder retains Q4_K_M weights.
+Changing the checkpoint or arithmetic can change details even at the same seed.
+Run `scripts/windows/benchmark-flux-int8.ps1` with both variants installed to
+reproduce the [RTX 5080 timings](benchmarks/rtx-5080-flux-int8.md).
+
+#### Speech and benchmarks
+
 For Drama 3, `--cpu-expert-layers` streams the eight selected experts from
 host memory for the first 0–40 layers. The default of 20 was tested on a
-16 GB RTX 5080. Increasing it trades bandwidth and time for lower VRAM use.
+16 GB RTX 5080. MiniLLM batches the three projections of each selected
+expert in one upload. On GPUs reporting at least 15 GiB, a circular cache
+retains up to 1,536 experts (1,512 MiB) across tokens within a request.
+Increasing the number of streamed layers above 20 reduces VRAM use.
 All expert arithmetic runs on the GPU. Use short passages. Speech stops at
 the end token, 960 audio frames (about 44.6 seconds), or 1024 combined
 prompt and audio positions, whichever comes first.
 If the first 48 frames (about 2.2 seconds) contain only silence, Drama 3
 retries with the next seed, up to twice. An explicit seed makes this sequence
 repeatable. Avoid starting prompts with a long deliberate pause.
+
+To time local generation on Windows, run
+`./scripts/windows/benchmark-generators.ps1` after building the CLI and
+installing the models. Each run starts a new process and includes loading
+and saving. See the [RTX 5080 before/after measurements](benchmarks/rtx-5080-optimized.md)
+and [single images versus series](benchmarks/rtx-5080-image-series.md).
 
 The following example uses the imports prepared by the build scripts.
 Compile it with the matching GPU define, such as `-DMLLM_MINILANG_VULKAN=1`.
@@ -315,6 +401,11 @@ and output protection without model weights. After a Windows Vulkan build
 and model setup, run `scripts/windows/test-generators.ps1` to exercise the
 desktop queue, file creation and history reload with real models. Use
 `-Model flux3`, `-Model sd35` or `-Model drama3` to test one model.
+Run `scripts/windows/test-image-series.ps1` to compare the second image of a
+series with a standalone request using the same seed on each standard image model.
+Use `-Model sd35-int8` or `-Model flux3-int8` with either script for INT8.
+`tests/llm_flux_int8.ml` verifies INT8 arithmetic, the SD attention layout
+and decoder attention. Pass the Q8_0 GGUF as its first argument to check FLUX attention too.
 
 ## Terminal chat
 

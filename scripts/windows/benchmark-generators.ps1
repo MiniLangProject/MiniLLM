@@ -1,11 +1,14 @@
 # End-to-end generation benchmark. Requires local weights and a GPU build.
+# Use -ReferenceCases for the 30-step SD run and the longer speech prompt.
+# Each output gets a new process. Timings include model loading and file export.
 [CmdletBinding()]
 param(
-  [ValidateSet('flux3', 'sd35', 'drama3', 'all')]
+  [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3', 'all')]
   [string]$Model = 'all',
   [ValidateRange(1, 30)][int]$Repeats = 3,
   [string]$Cli = '',
   [string]$OutputDirectory = '',
+  [switch]$ReferenceCases,
   [switch]$NoTelemetry
 )
 $ErrorActionPreference = 'Stop'
@@ -19,16 +22,28 @@ if (Test-Path -LiteralPath $OutputDirectory) { throw "Use a fresh output directo
 $folder = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 Write-Host "Results in $folder"
 $imageText = 'A red and white lighthouse on a rocky coast at sunset, sky reflected in the water, oil painting'
-$cases = @(
-  @{ Key='flux3'; Side=512; Steps=4; Text=$imageText }
-  @{ Key='sd35'; Side=512; Steps=4; Text=$imageText }
-  @{ Key='drama3'; Text='Hallo Welt.'; Label='short'; Seed=42 }
-  @{ Key='flux3'; Side=1024; Steps=4; Text=$imageText }
-  @{ Key='sd35'; Side=1024; Steps=4; Text=$imageText }
-  @{ Key='drama3'; Text='Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.'; Label='sentence'; Seed=23 }
-  @{ Key='flux3'; Side=1024; Steps=16; Text=$imageText }
-  @{ Key='sd35'; Side=1024; Steps=28; Text=$imageText }
-) | Where-Object { $Model -eq 'all' -or $_.Key -eq $Model }
+$cases = if ($ReferenceCases) {
+  @(
+    @{ Key='drama3'; Text='Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer. Heute Abend fahren die Schiffe nach Hause.'; Label='long'; Seed=23 }
+    @{ Key='sd35'; Side=1024; Steps=30; Text=$imageText }
+    @{ Key='flux3'; Side=1024; Steps=16; Text=$imageText }
+  )
+} else {
+  @(
+    @{ Key='flux3'; Side=512; Steps=4; Text=$imageText }
+    @{ Key='sd35'; Side=512; Steps=4; Text=$imageText }
+    @{ Key='drama3'; Text='Hallo Welt.'; Label='short'; Seed=42 }
+    @{ Key='flux3'; Side=1024; Steps=4; Text=$imageText }
+    @{ Key='sd35'; Side=1024; Steps=4; Text=$imageText }
+    @{ Key='drama3'; Text='Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.'; Label='sentence'; Seed=23 }
+    @{ Key='flux3'; Side=1024; Steps=16; Text=$imageText }
+    @{ Key='sd35'; Side=1024; Steps=28; Text=$imageText }
+  )
+}
+if ($Model.EndsWith('-int8')) {
+  foreach ($case in $cases) { if (($case.Key + '-int8') -eq $Model) { $case.Key = $Model } }
+}
+$cases = $cases | Where-Object { $Model -eq 'all' -or $_.Key -eq $Model }
 $monitor = $null
 $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
 $info = [ordered]@{
@@ -92,10 +107,27 @@ try {
         Seconds=[Math]::Round($seconds,4); AudioSeconds=$duration; RTF=$rtf
         Start=$start.ToString('o'); End=$end.ToString('o'); Output=$name
         SHA256=(Get-FileHash -LiteralPath $output).Hash; Prompt=$case.Text
-      } | Export-Csv -LiteralPath (Join-Path $folder 'runs.csv') -NoTypeInformation -Encoding UTF8 -Append
+      } | Export-Csv -LiteralPath (Join-Path $folder 'runs.csv') -Encoding UTF8 -Append
       Write-Host "$name $([Math]::Round($seconds,2)) s"
     }
   }
 } finally {
   if ($monitor -and !$monitor.HasExited) { $monitor.Kill(); $monitor.WaitForExit() }
 }
+
+$stats = Import-Csv -LiteralPath (Join-Path $folder 'runs.csv') | Group-Object Model, Case | ForEach-Object {
+  $values = @($_.Group | ForEach-Object { [double]::Parse($_.Seconds) } | Sort-Object)
+  $mid = [int][Math]::Floor($values.Count / 2)
+  $median = ($values[$mid] + $values[$values.Count - 1 - $mid]) / 2
+  [pscustomobject]@{
+    Model = $_.Group[0].Model
+    Case = $_.Group[0].Case
+    Runs = $values.Count
+    MedianSeconds = [Math]::Round($median, 3)
+    MinSeconds = $values[0]
+    MaxSeconds = $values[-1]
+    DistinctOutputs = @($_.Group.SHA256 | Sort-Object -Unique).Count
+  }
+}
+$stats | Format-Table
+$stats | Export-Csv -LiteralPath (Join-Path $folder 'summary.csv') -Encoding UTF8

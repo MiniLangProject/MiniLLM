@@ -4,6 +4,7 @@ import std.llm_chat as chat
 import std.llm_settings as cfg
 import std.llm_generation as generation
 import std.string as strings
+import std.time as clock
 
 #if TARGET_OS == "windows"
 extern function _writeStdout(fd as i32, text as cstr, count as u32) from "ucrtbase.dll" symbol "_write" returns i32
@@ -20,9 +21,10 @@ end function
 
 function _usage()
   print "usage: MiniLLCli --list-generators"
-  print "       MiniLLCli --generate sd35|flux3|drama3 --prompt TEXT --output FILE.png|FILE.wav"
+  print "       MiniLLCli --check-generators"
+  print "       MiniLLCli --generate sd35|sd35-int8|flux3|flux3-int8|drama3 --prompt TEXT --output FILE.png|FILE.wav"
   print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
-  print "       Images: [--width N] [--height N] [--steps N]  Speech: [--cpu-expert-layers N]"
+  print "       Images: [--width N] [--height N] [--steps N] [--count N]  Speech: [--cpu-expert-layers N]"
   print "       MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
   print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
@@ -41,6 +43,7 @@ function _generate(args)
   job = try(generation.Request.create(args[1], "", ""))
   if typeof(job) == "error" then print job.message return 2 end if
   image = job.model.extension == ".png"
+  count = 1
   i = 2
   while i < len(args)
     option = args[i]
@@ -53,13 +56,30 @@ function _generate(args)
     else if image and option == "--width" then job.width = toNumber(value)
     else if image and option == "--height" then job.height = toNumber(value)
     else if image and option == "--steps" then job.steps = toNumber(value)
+    else if image and option == "--count" then count = toNumber(value)
     else if not image and option == "--cpu-expert-layers" then job.cpuExpertLayers = toNumber(value)
     else print "Invalid option for " + job.model.name + ": " + option return 2 end if
     i += 2
   end while
   checked = try(job.validate())
   if typeof(checked) == "error" then print checked.message return 2 end if
+  if typeof(count) != "int" or count < 1 then print "Expected a positive image count" return 2 end if
   print "Generating with " + job.model.name
+  if count > 1 then
+    session = generation.ImageSession.create()
+    initial = job.seed
+    stem = strings.substr(job.output, 0, len(job.output) - 4)
+    for index = 0 to count - 1
+      if index > 0 then job.output = stem + "-" + str(index + 1) + ".png" end if
+      if initial >= 0 then job.seed = (initial + index) & 0x7FFFFFFF end if
+      start = clock.ticks()
+      output = try(job.runIn(session))
+      if typeof(output) == "error" then session.close() print output.message return 1 end if
+      print "Saved " + output + " (" + str(clock.ticks() - start) + " ms)"
+    end for
+    session.close()
+    return 0
+  end if
   output = try(job.run())
   if typeof(output) == "error" then print output.message return 1 end if
   print "Saved " + output
@@ -92,6 +112,12 @@ function _setOption(settings, option, value)
 end function
 
 function main(args)
+  if len(args) == 1 and args[0] == "--check-generators" then
+    result = try(generation.checkDevice())
+    if typeof(result) == "error" then print result.message return 1 end if
+    print result
+    return 0
+  end if
   if len(args) == 1 and args[0] == "--list-generators" then
     root = generation.directory()
     print "Local generators in " + root

@@ -10,11 +10,12 @@ param(
   [string]$Backend = 'Vulkan',
   [string]$NvrtcBin = '',
   [switch]$CpuOnly,
-  [ValidateSet('flux3', 'sd35', 'drama3')]
+  [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3')]
   [string]$Generate,
   [string]$Prompt,
   [string]$OutputPath,
   [switch]$ListGenerators,
+  [switch]$CheckGenerators,
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$ChatOptions
 )
@@ -24,13 +25,15 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $exampleJson = [IO.Path]::GetFullPath((Join-Path $repo 'examples/chat.json'))
 $exampleXml = [IO.Path]::GetFullPath((Join-Path $repo 'examples/chat.xml'))
 $usingExampleSettings = $SettingsPath -ne '' -and ([IO.Path]::GetFullPath($SettingsPath) -eq $exampleJson -or [IO.Path]::GetFullPath($SettingsPath) -eq $exampleXml)
-if ($ListGenerators) {
+if ($CheckGenerators) {
+  $ChatOptions = @('--check-generators')
+} elseif ($ListGenerators) {
   $ChatOptions = @('--list-generators')
 } elseif ($Generate) {
   if (!$Prompt -or !$OutputPath) { throw 'Use -Generate with -Prompt and -OutputPath.' }
   $ChatOptions = @('--generate', $Generate, '--prompt', $Prompt, '--output', [IO.Path]::GetFullPath($OutputPath)) + $ChatOptions
 }
-$mediaMode = $ChatOptions -and $ChatOptions[0] -in @('--generate', '--list-generators')
+$mediaMode = $ChatOptions -and $ChatOptions[0] -in @('--generate', '--list-generators', '--check-generators')
 if ($mediaMode -and ($ModelPath -or $ProjectorPath -or $SettingsPath -or $DemoTools)) {
   throw 'Generator mode cannot be combined with a chat model, projector, chat settings or demo tools.'
 }

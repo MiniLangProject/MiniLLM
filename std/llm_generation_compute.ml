@@ -85,16 +85,56 @@ function openWeights(path)
   return model
 end function
 
-function open(timeout, capacity)
-  device = cl.compileProgram(kernels.source(), 256)
+function _graph(device, timeout, capacity, useInt8 = false)
   driver = device[0]
   size = math.min(capacity, device[2] div 4)
   arena = try(driver.allocate(size * 4))
   if typeof(arena) == "error" then driver.close() return arena end if
-  return GenerationGraph(driver, arena, size, 16, map.HashMap.new(), map.HashMap.new(), void, clock.ticks(), timeout, bytes(64))
+  return GenerationGraph(driver, arena, size, 16, map.HashMap.new(), map.HashMap.new(), void, clock.ticks(), timeout, bytes(64), device[3], bytes(33554432), device[4], void, useInt8)
 end function
 
-// A call owns its driver, weight cache and activation stack. Stack marks
+function open(timeout, capacity, allowMma = false, requireInt8 = false)
+  return _graph(cl.compileProgram(kernels.source(), 256, allowMma, requireInt8), timeout, capacity, requireInt8)
+end function
+
+function _probeProduct(g)
+  x = g.alloc(64 * 64)
+  w = g.alloc(64 * 64)
+  dst = g.alloc(64 * 64)
+  point(g, ZERO, x, 8192)
+  point(g, AFFINE, x, 8192, 0, 0, 1, 0, bits(1.0))
+  product(g, dst, x, w, 64, 64, 64)
+  data = g.read(dst, 4096 * 4)
+  target = bits(64.0)
+  for i = 0 to 4095
+    if raw.readU32LE(data, i * 4) != target then return fail("OpenCL matrix test failed") end if
+  end for
+  return true
+end function
+
+function probe()
+  device = cl.compileProgram(kernels.source(), 256, true)
+  g = _graph(device, 0, 32768)
+  result = try(_probeProduct(g))
+  g.close()
+  if typeof(result) == "error" then return result end if
+  mode = "portable FP32"
+  if device[3] then mode = "NVIDIA Tensor Cores (FP16 / FP32)" end if
+  memory = "Device memory"
+  if device[5] != 0 then memory = "Shared memory (includes system RAM)" end if
+  return "OpenCL GPU: " + device[1] + " (" + device[6] + ")\n" + memory + ": " + str(device[4] div 1048576) + " MiB, max allocation: " + str(device[2] div 1048576) + " MiB\nImage path: " + mode + "\nMatrix test passed. Available memory for full models was not tested."
+end function
+
+// The denoiser and decoder for FLUX are separate files. Keep their buffer
+// namespaces independent even if a checkpoint uses overlapping tensor names.
+struct ImageCache
+  conditioning
+  top
+  otherModel
+  otherBuffers
+end struct
+
+// A graph owns its driver, weight cache and activation stack. Stack marks
 // may be restored as soon as the consuming ops are in the in-order queue.
 struct GenerationGraph
   driver
@@ -107,6 +147,25 @@ struct GenerationGraph
   started
   timeout
   params
+  mma
+  staging
+  memory
+  cache
+  useInt8
+
+  function enableReuse()
+    // Keep the original peak-memory policy on smaller GPUs.
+    if this.memory >= 12 * 1073741824 then this.cache = ImageCache(void, 0, void, map.HashMap.new()) end if
+  end function
+
+  function swapModel()
+    model = this.model
+    buffers = this.resident
+    this.model = this.cache.otherModel
+    this.resident = this.cache.otherBuffers
+    this.cache.otherModel = model
+    this.cache.otherBuffers = buffers
+  end function
 
   function check()
     if threadStopRequested() then return fail("Generation cancelled") end if
@@ -131,6 +190,11 @@ struct GenerationGraph
   function close()
     this.flush()
     if this.model is not void then this.model.close() end if
+    if this.cache is not void and this.cache.otherModel is not void then
+      this.swapModel()
+      this.flush()
+      this.model.close()
+    end if
     for each name in this.programs.keysArray()
       this.driver.releaseKernel(this.programs.get(name))
     end for
@@ -178,16 +242,34 @@ function eachOp(g, name, args, weights = 0)
   return run(g, name, args, (args[0] + 127) div 128, 1, 1, 128, 1, weights)
 end function
 
+function _upload(g, key, t, start, size)
+  offset = g.model.tensorOffset(t)
+  if start < 0 or size <= 0 or start > t.byteCount - size then return fail("Invalid tensor range: " + t.name) end if
+  handle = g.driver.allocate(size)
+  g.resident.set(key, handle)
+  // Blocking writes allow one bounded staging allocation for all tensors.
+  written = 0
+  while written < size
+    n = math.min(size - written, len(g.staging))
+    g.model.file.readExactAt(offset + start + written, g.staging, 0, n)
+    g.driver.write(handle, written, nativeBytesPtr(g.staging), n)
+    written = written + n
+  end while
+  return handle
+end function
+
 function buffer(g, key)
   handle = g.resident.get(key)
-  if handle is void then
-    t = g.model.tensor(key)
-    data = g.model.readTensor(t)
-    handle = g.driver.allocate(len(data))
-    g.resident.set(key, handle)
-    g.driver.write(handle, 0, nativeBytesPtr(data), len(data))
-  end if
-  return handle
+  if handle is not void then return handle end if
+  t = g.model.tensor(key)
+  return _upload(g, key, t, 0, t.byteCount)
+end function
+
+function bufferSlice(g, t, start, size)
+  key = t.name + "#" + str(start) + "+" + str(size)
+  handle = g.resident.get(key)
+  if handle is not void then return handle end if
+  return _upload(g, key, t, start, size)
 end function
 
 // Some kernels read packed data directly. Check its encoding and length
@@ -238,7 +320,29 @@ function point(g, mode, x, count, y = 0, z = 0, width = 1, extra = 0, other = 0)
   return x
 end function
 
+// Tensor tiles are temporary. Keep the model in its original compressed
+// format and use the normal FP32 path for unsupported shapes and tight arenas.
+function _canTile(g, rows, features, outputs)
+  if not g.mma or rows < 16 or features % 16 != 0 or outputs % 64 != 0 then return false end if
+  padded = (rows + 63) div 64 * 64
+  return g.top + g.top % 2 + (padded + outputs) * features div 2 <= g.capacity
+end function
+
+function _tiled(g, dst, x, w, rows, features, outputs, bias, kind = -1, handle = 0)
+  mark = g.top
+  g.top = mark + mark % 2
+  padded = (rows + 63) div 64 * 64
+  a = g.alloc(padded * features div 2)
+  b = g.alloc(outputs * features div 2)
+  eachOp(g, "packMatrix", [padded * features div 4, rows, features, x, a, -1])
+  eachOp(g, "packMatrix", [outputs * features div 4, outputs, features, w, b, kind], handle)
+  run(g, "tensorProduct", [rows, outputs, features, a, b, dst, bias], padded div 64, outputs div 64, 1, 32)
+  g.top = mark
+  return true
+end function
+
 function product(g, dst, x, w, rows, features, outputs, bias = 0)
+  if _canTile(g, rows, features, outputs) then return _tiled(g, dst, x, w, rows, features, outputs, bias) end if
   return run(g, "product", [rows, outputs, features, x, w, dst, bias, 0], (outputs + 63) div 64, (rows + 63) div 64, 1, 16, 16, 0)
 end function
 
@@ -247,7 +351,22 @@ function linear(g, x, rows, base, features, outputs)
   mark = g.top
   bias = 0
   if g.model.tensors.has(base + ".bias") then bias = weight(g, base + ".bias", outputs) end if
-  w = weight(g, base + ".weight", features * outputs)
+  key = base + ".weight"
+  if (rows == 1 and g.mma) or _canTile(g, rows, features, outputs) then
+    t = g.model.tensor(key)
+    if len(t.dimensions) == 2 and t.dimensions[0] == features and t.dimensions[1] == outputs and (t.kind == 1 or t.kind == 2 or t.kind == 30 or t.kind == 0) then
+      if rows == 1 then
+        // Time and modulation vectors would waste 63 rows in a matrix tile.
+        run(g, "matvec", [x, dst, features, outputs, t.kind, 0, 0, 0], outputs, 1, 1, 128, 1, buffer(g, key))
+        if bias != 0 then point(g, ADD, dst, outputs, bias) end if
+      else
+        _tiled(g, dst, x, 0, rows, features, outputs, bias, t.kind, buffer(g, key))
+      end if
+      g.top = mark
+      return dst
+    end if
+  end if
+  w = weight(g, key, features * outputs)
   product(g, dst, x, w, rows, features, outputs, bias)
   g.top = mark
   return dst
@@ -274,6 +393,21 @@ function attention(g, q, k, v, rows, d, heads, kvHeads, causal = 0, bias = 0, ke
   if bias != 0 then scale = 1065353216 end if
   dst = g.alloc(rows * heads * d)
   mark = g.top
+  if g.mma and (d == 64 or d == 128) and heads == kvHeads and rows == keys and causal == 0 and window == 0 and bias == 0 then
+    padded = (rows + 127) div 128 * 128
+    count = padded * heads * d div 2
+    if mark + mark % 2 + 3 * count <= g.capacity then
+      g.top = mark + mark % 2
+      pq = g.alloc(count)
+      pk = g.alloc(count)
+      pv = g.alloc(count)
+      pairs = padded * d div 4
+      run(g, "packAttention", [pairs, rows, d, padded, heads, q, k, v, pq, pk, pv], pairs div 128, heads)
+      run(g, "imageAttention" + str(d), [rows, padded, heads, pq, pk, pv, dst, bits(1.4426950408889634 / math.sqrt(d))], (rows + 15) div 16, heads, 1, 32)
+      g.top = mark
+      return dst
+    end if
+  end if
   size = math.min(rows, 128)
   scores = g.alloc(size * heads * keys)
   start = 0

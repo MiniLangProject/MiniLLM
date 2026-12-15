@@ -32,6 +32,10 @@ Omit --cpu when using the Vulkan package with a compatible Vulkan driver.
 GPU builds require the system OpenCL loader. The CPU build supports chat only.
 Local image and speech generation uses the GPU OpenCL driver and optional model files.
 Run bash scripts/linux/setup-generators.sh flux3 (or sd35, drama3, all).
+For the optional FLUX INT8 variant on NVIDIA GPUs with compute capability
+8.0 or later, use bash scripts/linux/setup-generators.sh flux3-int8
+and ./MiniLLCli --generate flux3-int8 with your normal image options.
+Use --generate sd35-int8 on the same GPUs with the standard sd35 files.
 See ./MiniLLCli --help for generation options.
 Model weights are distributed separately under their own licenses.
 See MINILLM_LICENSE.

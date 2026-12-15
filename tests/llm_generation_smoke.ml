@@ -32,6 +32,18 @@ function main(args)
     fs.delete(output)
     if typeof(existing) != "error" then return error(1802, "overwrite allowed") end if
   end for
+  standard = generation.find("sd35")
+  sd = generation.Request.create("sd35-int8", "test", prefix + ".png")
+  if standard.usesInt8() or not sd.model.usesInt8() or sd.model.isFlux() or sd.steps != 28 then return error(1802, "wrong SD variant or defaults") end if
+  if len(sd.model.weights) != len(standard.weights) then return error(1802, "unexpected SD assets") end if
+  for i = 0 to len(standard.weights) - 1
+    if sd.model.weights[i] != standard.weights[i] then return error(1802, "SD checkpoint mismatch") end if
+  end for
+  sd.steps = 30
+  sd.validate()
+  sd.steps = 0
+  invalid = try(sd.validate())
+  if typeof(invalid) != "error" then return error(1802, "zero SD steps accepted") end if
   bad = try(generation.Request.create("unknown", "test", prefix + ".png"))
   if typeof(bad) != "error" then return error(1802, "unknown model accepted") end if
   // One 16-bit PCM sample. Exercise successful publication even on WSL mounts

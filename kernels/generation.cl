@@ -78,6 +78,398 @@ OP(point) {
     }
     a[p.s1+i]=x;
 }
+
+// NVIDIA Ampere or newer. A warp consumes one contiguous 8 x 16 half
+// fragment at a time. Each lane holds K pairs (2j,2j+1) and (2j+8,2j+9).
+#ifdef MLLM_MMA
+#define MMA_ROWS 4
+#define MMA_COLS 8
+inline uint pair16(float x,float y) {
+    uint d;
+    asm("cvt.rn.f16x2.f32 %0,%1,%2;" : "=r"(d) : "f"(y),"f"(x));
+    return d;
+}
+inline float4 mma16(uint2 a, uint2 b, uint2 c, float4 sum) {
+    float x=sum.x,y=sum.y,z=sum.z,w=sum.w;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(x),"+f"(y),"+f"(z),"+f"(w)
+        : "r"(a.x),"r"(b.x),"r"(a.y),"r"(b.y),"r"(c.x),"r"(c.y));
+    return (float4)(x,y,z,w);
+}
+inline float2 readPair(global const uchar *w, global const float *a, int base, int kind, int at) {
+    if(kind<0) return vload2(0,a+base+at);
+    return (float2)(unpack(w,kind,at),unpack(w,kind,at+1));
+}
+OP(packMatrix) {
+    INDEX;
+    int k=p.s2,r=(i/(k*2))*8+(i/4)%8,col=(i/32)%(k/16)*16+(i%4)*2;
+    uint2 packed=(uint2)(0);
+    if(r<p.s1) {
+        float2 lo=readPair(w,a,p.s3,p.s5,r*k+col);
+        float2 hi=readPair(w,a,p.s3,p.s5,r*k+col+8);
+        packed=(uint2)(pair16(lo.x,lo.y),pair16(hi.x,hi.y));
+    }
+    ((global uint2*)(a+p.s4))[i]=packed;
+}
+// Arrange both sides of the convolution with channels contiguous. Gather
+// directly into the MMA layout instead of materialising FP32 im2col.
+OP(packConv) {
+    INDEX;
+    int rows=p.s1,k=p.s2,channels=p.s3,depth=channels*k*k;
+    int row=(i/(depth*2))*8+(i/4)%8,col=(i/32)%(depth/16)*16+(i%4)*2;
+    int tap=col/channels,c=col%channels;
+    uint2 packed=(uint2)(0);
+    if(p.s6==0) {
+        int at=p.s4+row*depth+c*k*k+tap;
+        packed=(uint2)(pair16(a[at],a[at+k*k]),pair16(a[at+8*k*k],a[at+9*k*k]));
+    } else if(row<rows) {
+        int width=p.s6,scale=p.s8,pos=row+p.s9;
+        int x=pos%width+tap%k-k/2,y=pos/width+tap/k-k/2;
+        if(x>=0 && x<width && y>=0 && y<p.s7) {
+            int at=p.s4+((y/scale)*(width/scale)+x/scale)*channels+c;
+            packed=(uint2)(pair16(a[at],a[at+1]),pair16(a[at+8],a[at+9]));
+        }
+    }
+    ((global uint2*)(a+p.s5))[i]=packed;
+}
+OP(tensorProduct) {
+    int l=get_local_id(0),i=l/4,j=(l%4)*2;
+    // Consecutive groups reuse the same packed weight tile across rows.
+    int m=p.s0,n=p.s1,k=p.s2,r=get_group_id(0)*16*MMA_ROWS,c=get_group_id(1)*8*MMA_COLS;
+    global const uint2 *A=(global const uint2*)(a+p.s3);
+    global const uint2 *B=(global const uint2*)(a+p.s4);
+    float4 sums[MMA_ROWS][MMA_COLS]={0};
+    for(int h=0;h<k;h+=16) {
+        uint2 ax[MMA_ROWS*2],bx[MMA_COLS];
+        #pragma unroll
+        for(int t=0;t<MMA_ROWS*2;t++) ax[t]=A[(r/8+t)*(k*2)+h*2+l];
+        #pragma unroll
+        for(int t=0;t<MMA_COLS;t++) bx[t]=B[(c/8+t)*(k*2)+h*2+l];
+        #pragma unroll
+        for(int y=0;y<MMA_ROWS;y++) {
+            #pragma unroll
+            for(int x=0;x<MMA_COLS;x++)
+                sums[y][x]=mma16(ax[2*y],ax[2*y+1],bx[x],sums[y][x]);
+        }
+    }
+    #pragma unroll
+    for(int y=0;y<MMA_ROWS;y++) {
+        #pragma unroll
+        for(int x=0;x<MMA_COLS;x++) {
+            int row=r+16*y+i,col=c+8*x+j;
+            int dst=p.s5+row*n+col;
+            float2 bias=p.s6?vload2(0,a+p.s6+col):(float2)(0);
+            if(row<m) vstore2(sums[y][x].xy+bias,0,a+dst);
+            if(row+8<m) vstore2(sums[y][x].zw+bias,0,a+dst+n*8);
+        }
+    }
+}
+
+#ifdef MLLM_INT8
+// Symmetric per-row activation and per-output weight quantization. Rows are
+// padded to 64 and each 8 x 32 fragment is contiguous for one warp load.
+// Scales follow the signed bytes. SD stores its bias after the scales.
+kernel void packInt8(global uchar *w, global float *a, int16 p) {
+    int r=get_group_id(0),l=get_local_id(0),k=p.s1,padded=p.s2;
+    global const float *src=a+p.s3;
+    global uint *out=p.s5?(global uint*)w:(global uint*)(a+p.s4);
+    local float peak[128];
+    float maximum=0;
+    if(r<p.s0) {
+        for(int j=l;j<k/4;j+=128) {
+            float4 v=fabs(vload4(j,src+r*k));
+            maximum=fmax(maximum,fmax(fmax(v.x,v.y),fmax(v.z,v.w)));
+        }
+    }
+    peak[l]=maximum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(int s=64;s;s/=2) {
+        if(l<s) peak[l]=fmax(peak[l],peak[l+s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float scale=peak[0]/127.f;
+    float inv=scale>0?1.f/scale:0;
+    if(!l) out[padded*k/4+r]=as_uint(scale);
+    if(!l && p.s5==2) out[padded*k/4+padded+r]=as_uint(a[p.s6+r]);
+    for(int j=l;j<k/4;j+=128) {
+        float4 v=r<p.s0?vload4(j,src+r*k):(float4)(0);
+        int dst=(r/8)*k*2+(j/8)*64+(r%8)*8+(j%4)*2+(j%8)/4;
+        out[dst]=as_uint(convert_char4_sat_rte(v*inv));
+    }
+}
+
+inline int4 mma8(uint2 a,uint2 b,uint2 c,int4 sum) {
+    int x=sum.x,y=sum.y,z=sum.z,w=sum.w;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+r"(x),"+r"(y),"+r"(z),"+r"(w)
+        : "r"(a.x),"r"(b.x),"r"(a.y),"r"(b.y),"r"(c.x),"r"(c.y));
+    return (int4)(x,y,z,w);
+}
+
+// 64 x 64 result tile. For SwiGLU the right half holds the corresponding
+// up projection, so the full pair never has to go through global memory.
+inline void int8Product(global const uchar *w,global float *a,int16 p,int mode) {
+    int gate=mode==1;
+    int l=get_local_id(0),i=l/4,j=(l%4)*2;
+    int m=p.s0,n=p.s1,k=p.s2,r=get_group_id(0)*64,c=get_group_id(1)*(gate?32:64);
+    global const uint2 *A=(global const uint2*)(a+p.s3);
+    global const uint2 *B=(global const uint2*)w;
+    global const float *as=a+p.s3+get_num_groups(0)*64*k/4;
+    global const float *bs=(global const float*)(w+n*k*(gate?2:1));
+    int4 sums[4][8]={0};
+    for(int h=0;h<k;h+=32) {
+        uint2 ax[8],bx[8];
+        #pragma unroll
+        for(int t=0;t<8;t++) {
+            ax[t]=A[(r/8+t)*k+h+l];
+            bx[t]=B[(c/8+t+(gate && t>=4?n/8-4:0))*k+h+l];
+        }
+        #pragma unroll
+        for(int y=0;y<4;y++) {
+            #pragma unroll
+            for(int x=0;x<8;x++)
+                sums[y][x]=mma8(ax[2*y],ax[2*y+1],bx[x],sums[y][x]);
+        }
+    }
+    #pragma unroll
+    for(int y=0;y<4;y++) {
+        int row=r+16*y+i;
+        float4 scale=(float4)(as[row],as[row],as[row+8],as[row+8]);
+        #pragma unroll
+        for(int x=0;x<(gate?4:8);x++) {
+            int col=c+8*x+j;
+            float4 value=convert_float4(sums[y][x])*scale*vload2(0,bs+col).xyxy;
+            if(gate) {
+                float4 up=convert_float4(sums[y][x+4])*scale*vload2(0,bs+n+col).xyxy;
+                value=value/(1.f+exp(-value))*up;
+            } else if(mode>=2) {
+                value+=vload2(0,bs+n+col).xyxy;
+                if(mode==3) value=0.5f*value*(1.f+tanh(0.79788456f*value*(1.f+0.044715f*value*value)));
+            }
+            int dst=p.s4+row*n+col;
+            if(row<m) vstore2(value.xy,0,a+dst);
+            if(row+8<m) vstore2(value.zw,0,a+dst+n*8);
+        }
+    }
+}
+OP(linearInt8) { int8Product(w,a,p,0); }
+OP(swigluInt8) { int8Product(w,a,p,1); }
+OP(biasInt8) { int8Product(w,a,p,2); }
+OP(geluInt8) { int8Product(w,a,p,3); }
+#endif
+
+// Unmasked image self-attention. Store K and transposed V in the same
+// 8 x 16 layout as the projections so a warp can stream both in order.
+OP(packAttention) {
+    INDEX;
+    int rows=p.s1,d=p.s2,pad=p.s3,heads=p.s4,head=get_group_id(1);
+    int lane=i%32,y=lane/4,x=2*(lane%4),block=i/32;
+    int row=(block/(d/16))*8+y,col=block%(d/16)*16+x;
+    int stride=d*heads,offset=row*stride+head*d+col;
+    int dst=head*p.s0+i;
+    uint2 q=(uint2)(0),k=(uint2)(0);
+    if(row<rows) {
+        global const float *qa=a+p.s5+offset,*ka=a+p.s6+offset;
+        q=(uint2)(pair16(qa[0],qa[1]),pair16(qa[8],qa[9]));
+        k=(uint2)(pair16(ka[0],ka[1]),pair16(ka[8],ka[9]));
+    }
+    ((global uint2*)(a+p.s8))[dst]=q;
+    ((global uint2*)(a+p.s9))[dst]=k;
+    row=block%(pad/16)*16+x;
+    col=(block/(pad/16))*8+y;
+    int start=p.s7+head*d+col+row*stride;
+    uint lo=pair16(row<rows?a[start]:0,row+1<rows?a[start+stride]:0);
+    uint hi=pair16(row+8<rows?a[start+8*stride]:0,row+9<rows?a[start+9*stride]:0);
+    ((global uint2*)(a+p.sa))[dst]=(uint2)(lo,hi);
+}
+
+inline float exchange(float x,int delta) {
+    float y;
+    asm("shfl.sync.bfly.b32 %0,%1,%2,31,0xffffffff;" : "=f"(y) : "f"(x),"r"(delta));
+    return y;
+}
+#ifdef MLLM_INT8
+// Fuse FLUX's 128-wide RMS norms, rotary embedding and the attention
+// layout conversion. A warp handles a row. Eight warps transpose V together.
+inline float fluxScale(float4 x) {
+    float2 s=x.xy*x.xy+x.zw*x.zw;
+    #pragma unroll
+    for(int delta=16;delta;delta/=2) {
+        s.x+=exchange(s.x,delta);
+        s.y+=exchange(s.y,delta);
+    }
+    return rsqrt((s.x+s.y)/128.f+1e-6f);
+}
+inline uint rotatedHalf(float2 x,float2 sc) {
+    return pair16(x.x*sc.x-x.y*sc.y,x.x*sc.y+x.y*sc.x);
+}
+OP(fluxAttentionInput) {
+    int t=get_local_id(0),l=t%32,warp=t/32,block=get_group_id(0);
+    int head=get_group_id(1),row=block*8+warp,pad=p.s1;
+    int offset=row*3072+head*128;
+    float4 q=(float4)(0),k=q,v=q;
+    if(row<p.s0) {
+        q=(float4)(vload2(l,a+p.s2+offset),vload2(l,a+p.s2+offset+64));
+        k=(float4)(vload2(l,a+p.s3+offset),vload2(l,a+p.s3+offset+64));
+        v=vload4(l,a+p.s4+offset);
+    }
+    local float tile[8][129];
+    vstore4(v,l,tile[warp]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for(int h=0;h<2;h++) {
+        int col=t/4+h*64,j=2*(t%4);
+        int dst=head*pad*32+(col/8)*pad*2+(block/2)*32+(col%8)*4+t%4;
+        ((global uint*)(a+p.s9))[dst*2+block%2]=pair16(tile[j][col],tile[j+1][col]);
+    }
+    q*=fluxScale(q);
+    k*=fluxScale(k);
+    int pixel=row-p.sb;
+    float freq=pow(10000.f,-(float)(l%16)/16);
+    #pragma unroll
+    for(int h=0;h<2;h++) {
+        int axis=l/16+2*h;
+        float pos=pixel<0?(axis==3?row:0):(axis==1?pixel/p.sa*0.5f:axis==2?pixel%p.sa*0.5f:0);
+        float angle=pos*freq;
+        float2 sc=(float2)(cos(angle),sin(angle));
+        int dst=head*pad*32+block*256+(l/8)*32+warp*4+l%4+h*128;
+        int word=dst*2+(l/4)%2;
+        float2 qv=(h?q.zw:q.xy)*vload2(l+h*32,a+p.s5);
+        float2 kv=(h?k.zw:k.xy)*vload2(l+h*32,a+p.s6);
+        ((global uint*)(a+p.s7))[word]=rotatedHalf(qv,sc);
+        ((global uint*)(a+p.s8))[word]=rotatedHalf(kv,sc);
+    }
+}
+#endif
+inline float rowMax(float x) {
+    x=fmax(x,exchange(x,1));
+    return fmax(x,exchange(x,2));
+}
+inline float rowSum(float x) {
+    x+=exchange(x,1);
+    return x+exchange(x,2);
+}
+// SD3.5 projects Q, K and V in one matrix. Split them and apply the two
+// per-head RMS norms in one pass. Each warp handles one 64-channel head.
+inline float headScale(float x,float y) {
+    float sum=x*x+y*y;
+    #pragma unroll
+    for(int delta=16;delta;delta/=2) sum+=exchange(sum,delta);
+    return rsqrt(sum/64.f+1e-6f);
+}
+#ifdef MLLM_INT8
+// The joint attention can cross from text to image in the middle of
+// an 8-row tile. Normalize each head with the corresponding stream's
+// weights, then write Q/K and transposed V in the attention kernel layout.
+OP(sdAttentionInput) {
+    int t=get_local_id(0),l=t%32,warp=t/32,block=get_group_id(0);
+    int head=get_group_id(1),row=block*8+warp,pad=p.s1;
+    int text=row<p.s2;
+    int src=(text?p.s3:p.s4)+(text?row:row-p.s2)*4608+head*64+l;
+    int qw=(text?p.s5:p.s7)+l,kw=(text?p.s6:p.s8)+l;
+    float q=0,qh=0,k=0,kh=0,v=0,vh=0;
+    if(row<p.s0) {
+        q=a[src]; qh=a[src+32]; k=a[src+1536]; kh=a[src+1568];
+        v=a[src+3072]; vh=a[src+3104];
+        float qs=headScale(q,qh),ks=headScale(k,kh);
+        q=q*qs*a[qw]; qh=qh*qs*a[qw+32];
+        k=k*ks*a[kw]; kh=kh*ks*a[kw+32];
+    }
+    // Even lanes write pairs from channels 0..31, odd lanes from 32..63.
+    int odd=l%2,j=l/2+odd*16;
+    float qPair=exchange(odd?q:qh,1),kPair=exchange(odd?k:kh,1);
+    int word=(head*pad*16+block*128+(j/8)*32+warp*4+j%4)*2+(j/4)%2;
+    ((global uint*)(a+p.s9))[word]=odd?pair16(qPair,qh):pair16(q,qPair);
+    ((global uint*)(a+p.sa))[word]=odd?pair16(kPair,kh):pair16(k,kPair);
+    local float tile[8][65];
+    tile[warp][l]=v; tile[warp][l+32]=vh;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int col=t/4,y=(t%4)*2;
+    int dst=head*pad*16+(col/8)*pad*2+(block/2)*32+(col%8)*4+t%4;
+    ((global uint*)(a+p.sb))[dst*2+block%2]=pair16(tile[y][col],tile[y+1][col]);
+}
+#endif
+OP(splitQkv) {
+    int l=get_local_id(0),head=get_group_id(0),offset=head*64+l;
+    int src=p.s0+offset+head/24*3072;
+    float q=a[src],qh=a[src+32],k=a[src+1536],kh=a[src+1568];
+    float qs=headScale(q,qh),ks=headScale(k,kh);
+    a[p.s1+offset]=q*qs*a[p.s4+l];
+    a[p.s1+offset+32]=qh*qs*a[p.s4+l+32];
+    a[p.s2+offset]=k*ks*a[p.s5+l];
+    a[p.s2+offset+32]=kh*ks*a[p.s5+l+32];
+    a[p.s3+offset]=a[src+3072];
+    a[p.s3+offset+32]=a[src+3104];
+}
+// One warp owns 16 query rows. Online softmax rescales accumulated values
+// when a new block increases the row maximum. No quadratic score buffer.
+inline void imageAttention(global float *a,int16 p,int d) {
+    int l=get_local_id(0),i=l/4,j=(l%4)*2;
+    int r=get_group_id(0)*16,head=get_group_id(1),rows=p.s0,pad=p.s1;
+    int start=head*pad*d/4+l;
+    global const uint2 *Q=(global const uint2*)(a+p.s3)+start+(r/8)*2*d;
+    global const uint2 *K=(global const uint2*)(a+p.s4)+start;
+    global const uint2 *V=(global const uint2*)(a+p.s5)+start;
+    uint2 qa[8],qb[8];
+    float4 out[16]={0};
+    float2 peak=(float2)(-INFINITY),total=(float2)(0);
+    #pragma unroll
+    for(int h=0;h<d/16;h++) {
+        qa[h]=Q[h*32];
+        qb[h]=Q[h*32+2*d];
+    }
+    for(int t=0;t<pad;t+=128) {
+        float4 s[16]={0};
+        #pragma unroll
+        for(int h=0;h<d/16;h++) {
+            #pragma unroll
+            for(int b=0;b<16;b++)
+                s[b]=mma16(qa[h],qb[h],K[(t/8+b)*2*d+h*32],s[b]);
+        }
+        float2 mx=peak;
+        #pragma unroll
+        for(int b=0;b<16;b++) {
+            int key=t+b*8+j;
+            s[b]*=as_float(p.s7);
+            if(t+128>rows) {
+                if(key>=rows) s[b].xz=(float2)(-INFINITY);
+                if(key+1>=rows) s[b].yw=(float2)(-INFINITY);
+            }
+            mx=fmax(mx,fmax(s[b].xz,s[b].yw));
+        }
+        mx=(float2)(rowMax(mx.x),rowMax(mx.y));
+        float2 factor=native_exp2(peak-mx);
+        peak=mx;
+        total*=factor;
+        #pragma unroll
+        for(int b=0;b<16;b++) {
+            s[b]=native_exp2(s[b]-mx.xxyy);
+            total+=s[b].xz+s[b].yw;
+        }
+        #pragma unroll
+        for(int b=0;b<d/8;b++) out[b]*=factor.xxyy;
+        #pragma unroll
+        for(int h=0;h<8;h++) {
+            float4 f=s[2*h],g=s[2*h+1];
+            uint2 top=(uint2)(pair16(f.x,f.y),pair16(g.x,g.y));
+            uint2 bottom=(uint2)(pair16(f.z,f.w),pair16(g.z,g.w));
+            #pragma unroll
+            for(int b=0;b<d/8;b++)
+                out[b]=mma16(top,bottom,V[b*pad*2+t*2+h*32],out[b]);
+        }
+    }
+    float2 inv=1.f/(float2)(rowSum(total.x),rowSum(total.y));
+    int row=r+i,stride=p.s2*d,dst=p.s6+row*stride+head*d+j;
+    #pragma unroll
+    for(int b=0;b<d/8;b++) {
+        if(row<rows) vstore2(out[b].xy*inv.x,0,a+dst+b*8);
+        if(row+8<rows) vstore2(out[b].zw*inv.y,0,a+dst+8*stride+b*8);
+    }
+}
+OP(imageAttention64) { imageAttention(a,p,64); }
+OP(imageAttention128) { imageAttention(a,p,128); }
+#endif
+
 // 64 x 64 result tile, 16-deep shared tiles, register-blocked accumulators.
 OP(product) {
     int u=get_local_id(0),v=get_local_id(1);
@@ -120,6 +512,40 @@ OP(product) {
 }
 #define REDUCE(op) barrier(CLK_LOCAL_MEM_FENCE); for(int s=64;s;s/=2){ if(l<s) buf[l]=op(buf[l],buf[l+s]); barrier(CLK_LOCAL_MEM_FENCE); }
 #define PLUS(a,b) ((a)+(b))
+// Decoder group norm spans up to a million pixels. Distribute each
+// channel group over many workgroups, keeping both passes in FP32.
+OP(groupSum) {
+    int l=get_local_id(0),part=get_group_id(0),group=get_group_id(1);
+    int width=p.s1/32,parts=get_num_groups(0);
+    local float buf[128];
+    float mean=p.s4?a[p.s4+group]:0.f;
+    float sum=0;
+    for(int i=part*128+l;i<p.s0*width;i+=parts*128) {
+        int pos=p.s2+i/width*p.s1+group*width+i%width;
+        float x=a[pos]-mean;
+        sum+=p.s4?x*x:x;
+    }
+    buf[l]=sum; REDUCE(PLUS);
+    if(!l) a[p.s3+group*parts+part]=buf[0];
+}
+OP(groupStat) {
+    int l=get_local_id(0),group=get_group_id(0);
+    local float buf[128];
+    float sum=0;
+    for(int i=l;i<p.s0;i+=128) sum+=a[p.s1+group*p.s0+i];
+    buf[l]=sum; REDUCE(PLUS);
+    if(!l) {
+        float x=buf[0]/p.s3;
+        a[p.s2+group]=p.s4?rsqrt(x+1e-6f):x;
+    }
+}
+OP(groupApply) {
+    INDEX;
+    int c=i%p.s1,group=c/(p.s1/32);
+    float x=(a[p.s2+i]-a[p.s4+group])*a[p.s5+group];
+    x=x*a[p.s6+c]+a[p.s7+c];
+    a[p.s3+i]=p.s8?x/(1+exp(-x)):x;
+}
 OP(norm) {
     int l=get_local_id(0),r=get_group_id(0),n=p.s0,step=p.s6;
     local float buf[128];
@@ -147,23 +573,27 @@ OP(norm) {
         a[p.s8+offset-p.s1+j]=z;
     }
 }
+inline void rotatePair(global float *x,global float *y,float f) {
+    float u=*x,v=*y;
+    *x=u*cos(f)-v*sin(f);
+    *y=v*cos(f)+u*sin(f);
+}
 OP(rope) {
     INDEX;
     int row=i/p.s2,j=i%p.s2,base=p.s1+2*row*p.s2;
-    int token=row/p.s3, first=2*j,second=first+1;
-    float f;
+    int token=row/p.s3;
+    // Keep split and adjacent layouts separate. Merging their indices
+    // after pow() breaks the OpenCL compiler on some Radeon drivers.
     if(p.s4==0) {
         int pos=token>=p.s5?1:token;
-        first=j;second=j+p.s2;
-        f=pos*pow(5000000.f,-(float)j/p.s2);
+        float f=pos*pow(5000000.f,-(float)j/p.s2);
+        rotatePair(a+base+j,a+base+j+p.s2,f);
     } else {
         int axis=j/16,t=token-p.s5;
         float pos=t<0?(axis==3?token:0):(axis==1?t/p.s4*0.5f:axis==2?t%p.s4*0.5f:0);
-        f=pos*pow(10000.f,-(float)(j%16)/16);
+        float f=pos*pow(10000.f,-(float)(j%16)/16);
+        rotatePair(a+base+2*j,a+base+2*j+1,f);
     }
-    float x=a[base+first], y=a[base+second];
-    a[base+first]=x*cos(f)-y*sin(f);
-    a[base+second]=y*cos(f)+x*sin(f);
 }
 // Bounded query tiles. Grouped-query heads can share keys and values.
 OP(scores) {
@@ -259,8 +689,14 @@ OP(position) {
 OP(matvec) {
     int l=get_local_id(0),j=get_group_id(0),e=get_group_id(1);
     int input=p.s0+e*p.s6, dst=p.s1+j+e*p.s3;
-    int expert=p.s5?as_int(a[p.s5+e]):e;
-    int start=(j+expert*p.s3+p.s7)*p.s2;
+    int start=j*p.s2;
+    if(p.s5<0) {
+        // Host-selected Q2_K slots, three projections per cached expert.
+        w+=(p[8+e]+p.s7)*(p.s3*p.s2/256*84);
+    } else {
+        int expert=p.s5?as_int(a[p.s5+e]):e;
+        start+=(expert*p.s3+p.s7)*p.s2;
+    }
     local float buf[128];
     float sum=0;
     for(int i=l;i<p.s2;i+=128) sum=fma(a[input+i],unpack(w,p.s4,start+i),sum);
