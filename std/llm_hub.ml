@@ -63,6 +63,10 @@ struct Preset
   projectorTests
 end struct
 
+function asrPreset()
+  return Preset("Qwen3 ASR 0.6B · Q8_0 (Audio)", "ggml-org/Qwen3-ASR-0.6B-GGUF", "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "b98bf43", "", "Transkription")
+end function
+
 function presets()
   return [
     Preset("Qwen3.5 2B · Q4_K_M (Chat + Bild)", "bartowski/Qwen_Qwen3.5-2B-GGUF", "Qwen_Qwen3.5-2B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-2B-bf16.gguf", "7d26695454df6de5fbcce2e58681e62dae06ce43", "Chat, Tool Calls", "Bildfragen"),
@@ -72,7 +76,7 @@ function presets()
     Preset("Qwen3 14B · Q6_K", "Qwen/Qwen3-14B-GGUF", "Qwen3-14B-Q6_K.gguf", "", "530227a7d994db8eca5ab5ced2fb692b614357fd", "Chat", ""),
     Preset("Devstral Small 2 24B · Q4_K_M", "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF", "mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "", "027695770ae1de77c2f6fb19f8e1ba9d65fcd15d", "Chat, Tool Calls", ""),
     Preset("Llama 3.2 1B · Q4_K_M (Chat)", "bartowski/Llama-3.2-1B-Instruct-GGUF", "Llama-3.2-1B-Instruct-Q4_K_M.gguf", "", "main", "", ""),
-    Preset("Qwen3 ASR 0.6B · Q8_0 (Audio)", "ggml-org/Qwen3-ASR-0.6B-GGUF", "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "b98bf43", "", "Transkription"),
+    asrPreset(),
     Preset("Qwen3 0.6B · Q5_0 (Chat)", "second-state/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q5_0.gguf", "", "9c1e90ceb7ee4dfe02235b861aa08f0640f89459", "Chat", "")
   ]
 end function

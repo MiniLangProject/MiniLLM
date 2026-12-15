@@ -90,7 +90,7 @@ function _graph(device, timeout, capacity, useInt8 = false)
   size = math.min(capacity, device[2] div 4)
   arena = try(driver.allocate(size * 4))
   if typeof(arena) == "error" then driver.close() return arena end if
-  return GenerationGraph(driver, arena, size, 16, map.HashMap.new(), map.HashMap.new(), void, clock.ticks(), timeout, bytes(64), device[3], bytes(33554432), device[4], void, useInt8)
+  return GenerationGraph(driver, arena, size, 16, map.HashMap.new(), map.HashMap.new(), void, clock.ticks(), timeout, bytes(64), device[3], bytes(33554432), device[4], void, useInt8, void, void, false, void)
 end function
 
 function open(timeout, capacity, allowMma = false, requireInt8 = false)
@@ -152,6 +152,10 @@ struct GenerationGraph
   memory
   cache
   useInt8
+  recording
+  speech
+  keepSpeech
+  stopSignal
 
   function enableReuse()
     // Keep the original peak-memory policy on smaller GPUs.
@@ -168,7 +172,7 @@ struct GenerationGraph
   end function
 
   function check()
-    if threadStopRequested() then return fail("Generation cancelled") end if
+    if threadStopRequested() or (this.stopSignal is not void and this.stopSignal.tryWait()) then return fail("Generation cancelled") end if
     if this.timeout > 0 and clock.ticks() - this.started >= this.timeout then return fail("Generator timeout") end if
     return true
   end function
@@ -235,6 +239,15 @@ function run(g, name, args, x, y = 1, z = 1, lx = 128, ly = 1, weights = 0)
   for i = 0 to len(args) - 1
     raw.writeU32LE(g.params, i * 4, args[i] & 0xFFFFFFFF)
   end for
+  if g.recording is not void then
+    // Each recorded command owns its argument bindings. Only a few
+    // parameters (position, context length, expert offsets) change.
+    handle = g.driver.kernel(name)
+    g.programs.set("recorded-" + str(handle), handle)
+    g.driver.launch(handle, weights, g.arena, g.params, x, y, z, lx, ly)
+    g.recording.capture(name, handle, args, g.driver, g.params)
+    return true
+  end if
   return g.driver.launch(handle, weights, g.arena, g.params, x, y, z, lx, ly)
 end function
 

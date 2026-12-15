@@ -30,6 +30,9 @@ run_test() {
 
 run_test llm_cpu_batch_smoke
 run_test llm_generation_smoke
+if [[ "${MLLM_TEST_PLAYBACK:-0}" == 1 ]]; then
+  run_test llm_playback_smoke
+fi
 if [[ "$backend" == opencl ]]; then
   run_test llm_generation_compute
 fi

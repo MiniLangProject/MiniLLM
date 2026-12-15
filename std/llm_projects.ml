@@ -43,13 +43,18 @@ struct Workspace
   theme
   defaultPolicy
   streamResponses
+  speechVoice
+  readReplies
+  readDuringReply
+  asrModelPath
+  asrProjectorPath
 
   static function load()
     root = try(hub.appDirectory())
     if typeof(root) == "error" then return root end if
     prepared = try(_prepare(root))
     if typeof(prepared) == "error" then return prepared end if
-    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true)
+    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true, "1", false, false, "", "")
     location = paths.join(root, "workspace.json")
     if not fs.isFile(location) then return workspace end if
     source = try(files.readAllText(location, 1000000))
@@ -62,6 +67,14 @@ struct Workspace
     if theme == "light" then workspace.theme = "light" end if
     streamResponses = json.get(document, "streamResponses")
     if streamResponses is not void and streamResponses.kind == "bool" then workspace.streamResponses = streamResponses.boolValue end if
+    voice = json.asString(json.get(document, "speechVoice"), "1")
+    if voice == "1" or voice == "2" or voice == "3" or voice == "random" then workspace.speechVoice = voice end if
+    readReplies = json.get(document, "readReplies")
+    if readReplies is not void and readReplies.kind == "bool" then workspace.readReplies = readReplies.boolValue end if
+    during = json.get(document, "readDuringReply")
+    if during is not void and during.kind == "bool" then workspace.readDuringReply = during.boolValue end if
+    workspace.asrModelPath = json.asString(json.get(document, "asrModelPath"), "")
+    workspace.asrProjectorPath = json.asString(json.get(document, "asrProjectorPath"), "")
     defaultPolicy = try(access.Policy.fromJsonValue(json.get(document, "defaultPolicy")))
     if typeof(defaultPolicy) == "error" then return defaultPolicy end if
     workspace.defaultPolicy = defaultPolicy
@@ -121,7 +134,7 @@ struct Workspace
         chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), item.policy.toJsonValue(), json.string(item.modelId)])]
       end for
     end if
-    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses)])
+    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses", "speechVoice", "readReplies", "readDuringReply", "asrModelPath", "asrProjectorPath"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses), json.string(this.speechVoice), json.bool(this.readReplies), json.bool(this.readDuringReply), json.string(this.asrModelPath), json.string(this.asrProjectorPath)])
     content = try(json.stringify(document))
     if typeof(content) == "error" then return content end if
     temporary = paths.join(this.root, "workspace.json.tmp")

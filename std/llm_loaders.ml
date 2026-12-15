@@ -39,6 +39,10 @@ function _readQwen3(file)
   return qwen.readDenseModel(file, "qwen3", false)
 end function
 
+function _readLlama(file)
+  return llama.readModel(file, "llama")
+end function
+
 function _readMistral(file)
   return llama.readModel(file, "mistral3")
 end function
@@ -71,7 +75,7 @@ function registered()
   audio = _openAudio
 #endif
   return [
-    Loader("llama", "Llama 3", void, llama.readModel, graph, false, "", "", "", "", "", void),
+    Loader("llama", "Llama 3", void, _readLlama, graph, false, "", "", "", "", "", void),
     Loader("mistral3", "Mistral 3", void, _readMistral, graph, false, "", "", "", "", "", void),
     Loader("qwen3", "Qwen3", void, _readQwen3, graph, false, "", "", "", "", "", void),
     Loader("gpt-oss", "OpenAI gpt-oss", void, oss.readModel, graph, false, "", "", "", "", "", void),

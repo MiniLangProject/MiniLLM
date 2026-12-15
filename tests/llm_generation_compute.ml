@@ -97,12 +97,10 @@ end function
 // A deliberately small ring exercises hits, partial replacement and wrap.
 // Check each routed projection directly against the checkpoint.
 function checkExpertCache(g)
-  cache = drama._newCache(g, 1)
-  g.driver.release(cache.handle)
-  cache.slots = 16
-  cache.handle = g.driver.allocate(cache.slots * 3 * drama.EXPERT_BYTES)
+  cache = drama._cache(g.driver.allocate(16 * 3 * drama.EXPERT_BYTES), 16)
   g.resident.set("expert-transfer", cache.handle)
   base = drama.LM + "layers.0.mlp.experts."
+  offsets = drama._offsets(g, base)
   routes = bytes(32)
   expected = bytes(128)
   actual = bytes(128)
@@ -110,8 +108,8 @@ function checkExpertCache(g)
     for i = 0 to 7
       raw.writeU32LE(routes, i * 4, start + i)
     end for
-    locations = drama._stageExperts(g, cache, 0, base, routes)
-    if start == 4 and cache.next != 12 then return error(1802, "expert cache missed resident rows") end if
+    locations = drama._stageExperts(g, cache, 0, offsets, routes)
+    if start == 4 and cache.uploads != 12 then return error(1802, "expert cache missed resident rows") end if
     part = 0
     for each name in ["gate_proj.weight", "up_proj.weight", "down_proj.weight"]
       offset = g.model.tensorOffset(g.model.tensor(base + name))
@@ -123,6 +121,9 @@ function checkExpertCache(g)
       part = part + 1
     end for
   end for
+  raw.writeU32LE(routes, 4, 256)
+  bad = try(drama._stageExperts(g, cache, 0, offsets, routes))
+  if typeof(bad) != "error" then return error(1802, "out-of-range expert accepted") end if
   g.flush()
 end function
 
@@ -132,12 +133,27 @@ function checkCodec(path)
   g = op.open(0, 128000000)
   g.load(path)
   tokenizerData = drama.prepare(g.model)
+  // Reference from the original full JSON table reader.
+  ids = drama.promptIds(tokenizerData, "Grüße, Öl! \"Käse\" \\ [laughs] 中文 42")
+  expected = [248045, 8678, 198, 13761, 279, 3766, 1414, 310, 8540, 248046, 198, 248045, 846, 198, 248083, 196321, 11, 184852, 0, 328, 42, 2230, 323, 1, 1088, 498, 69997, 60, 220, 99986, 220, 19, 17, 248046, 198, 248045, 74455, 198, 248081]
+  if len(ids) != len(expected) then return error(1802, "wrong speech prompt length") end if
+  for i = 0 to len(ids) - 1
+    if ids[i] != expected[i] then return error(1802, "wrong speech token at " + str(i)) end if
+  end for
   checkExpertCache(g)
   frames = array(960)
   for i = 0 to 959
     frames[i] = [i, 1, 2, 3, 4, 5, 6, 7, 8, 9]
   end for
   data = dac.decode(g, frames)
+  // Emulate the space used by the speech model. Check boundaries far
+  // beyond the attention window, including a one-frame final block.
+  g.top = 41000000
+  for each count in [1, 8, 16, 24]
+    part = dac.decodeChunk(g, frames, 960 - count)
+    if part != slice(data, 44 + (960 - count) * 4096, count * 4096) then return error(1802, "live PCM differs from full decode") end if
+    if g.top != 41000000 then return error(1802, "live DAC leaked activation space") end if
+  end for
   g.close()
   if len(data) != 960 * 4096 + 44 then return error(1802, "wrong decoded audio length") end if
 end function

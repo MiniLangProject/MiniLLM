@@ -91,6 +91,10 @@ struct Projector
 
   function encode(path)
     samples = audioInput.load(path)
+    return this.encodeSamples(samples)
+  end function
+
+  function encodeSamples(samples)
     features = _mel(this.dft, this.filters, samples)
     tokens = lists.List.new()
     start = 0

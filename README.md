@@ -216,6 +216,30 @@ Run `scripts/windows/test.ps1 -WithMedia` for optional GPU and media checks.
 Use `-WithHubDownload` to exercise the live downloader with a small public
 GGUF file.
 
+## Dictation and voice chat
+
+The Windows app uses **Qwen3-ASR** for local microphone transcription. In
+**Einstellungen → Allgemein → Spracheingabe**, select the ASR GGUF and its
+matching audio projector. The app also finds the Qwen3-ASR 0.6B Q8_0 pair
+downloaded from the built-in Hugging Face model preset. Speech recognition
+requires a GPU build.
+
+- **Diktieren** records from the Windows default microphone. Click **Fertig**
+  to append the transcript to your draft, where you can edit it before sending.
+- **Sprachchat** uses the selected text model. Start with an empty composer,
+  speak, and click **Fertig**. MiniLLM sends the transcript and reads the
+  reply with Fish Audio Drama 3. Set up Drama 3 as described below.
+- **Stop** cancels the recording or active turn. Each recording ends after
+  at most 30 seconds. Audio is held in memory. An online chat profile
+  receives the transcribed text.
+
+The Windows and Linux GPU CLIs can transcribe a file with the same model and
+projector.
+
+```text
+MiniLLCli --transcribe recording.wav --model Qwen3-ASR-0.6B-Q8_0.gguf --projector mmproj-Qwen3-ASR-0.6B-Q8_0.gguf
+```
+
 ## Local image and speech generation
 
 Choose **+ Neuer Chat** and use the **Modell** selector at the lower left. For an
@@ -223,6 +247,34 @@ image, describe a scene. For speech, type the words you want to hear. Select
 **Erzeugen** or press Enter. Each message is an independent request. The
 generator only receives that message. Chat history, tools and attachments
 stay out of the request. You can use **Stop** to cancel it.
+
+For Drama 3 the Windows app enables **Live vorlesen** by default. Audio
+starts on the default output device as soon as the first audible block is
+ready. Clear the checkbox before sending to generate a WAV silently.
+**Stop** cancels generation and playback. If the file has already been
+saved, **Stop** ends playback and keeps the recording.
+
+Choose **Einstellungen → Allgemein → Sprachausgabe · Fish Audio Drama 3**
+to set the voice for speech files and chat replies. MiniLLM remembers the
+selection across restarts. **Stimme 1 · Klar** (default), **Stimme 2 · Tief**
+and **Stimme 3 · Ruhig** each use a built-in synthetic speaker reference.
+Intonation can vary with the text. **Zufällige Stimme** skips the reference.
+
+In a text chat, click **Vorlesen** by the input field to hear the last
+assistant reply. Enable **Antworten automatisch vorlesen** to read each
+new reply once it finishes. Also check **Schon ab dem ersten Satz** to
+start speech as soon as the first sentence is complete. Both settings
+are saved and apply from the next question. The text display setting
+is independent. **Stop** interrupts the active turn and audio playback.
+
+In this mode, MiniLLM prepares the voice in parallel with the chat model
+and sends complete sentences to Drama 3 while text is still arriving.
+An unfinished last sentence is read when the reply ends. Short answers
+can finish before the first sound, particularly while loading the voice.
+If the two models cannot fit together, MiniLLM can unload the local
+chat model after the reply and then start speech. It never replays an
+already audible beginning as part of this fallback. Reading skips fenced
+code and creates neither a new chat message nor a WAV file.
 
 | CLI ID | Desktop model | Installed weights | Output |
 | --- | --- | --- | --- |
@@ -264,8 +316,10 @@ set `MINILLM_GENERATORS` before setup and when starting MiniLLM. Generation
 works offline after setup. The desktop queue releases the current chat model
 first to free VRAM. For consecutive image variants at the same size, with
 the same prompt and model, MiniLLM can retain the weights and text encoding
-on GPUs reporting at least 12 GiB. The desktop releases them after 60 seconds
-of inactivity, on a different request or when closing the app.
+on GPUs reporting at least 12 GiB. For Drama 3, GPUs reporting at least
+15 GiB can reuse the loaded model for different texts and seeds. The desktop
+releases the session after 60 seconds of inactivity, before loading a chat
+model, on an incompatible request or when closing the app.
 
 On a new PC, run `--check-generators` before downloading the weights. This
 compiles the image kernels and verifies a small matrix product. It reports
@@ -364,18 +418,56 @@ reproduce the [RTX 5080 timings](benchmarks/rtx-5080-flux-int8.md).
 
 #### Speech and benchmarks
 
-For Drama 3, `--cpu-expert-layers` streams the eight selected experts from
-host memory for the first 0–40 layers. The default of 20 was tested on a
-16 GB RTX 5080. MiniLLM batches the three projections of each selected
-expert in one upload. On GPUs reporting at least 15 GiB, a circular cache
-retains up to 1,536 experts (1,512 MiB) across tokens within a request.
-Increasing the number of streamed layers above 20 reduces VRAM use.
-All expert arithmetic runs on the GPU. Use short passages. Speech stops at
+Use `--read-aloud` for completed replies or `--read-aloud-live` for
+sentence-by-sentence speech in interactive chat. Both require a Windows
+or Linux GPU build and the Drama 3 weights. The default chat voice is
+`--voice 1`. For `--generate drama3` the default is `--voice random`.
+Choose `--voice 1`, `--voice 2` or `--voice 3` for the same speaker
+references as in the desktop app. These profiles use seed 23 by default.
+A seed alone controls sampling and can give different speakers for
+different texts.
+
+```powershell
+.\build\windows-x64\MiniLLCli.exe --model .\model.gguf --read-aloud-live --voice 2
+```
+
+With `--generate drama3`, use `--play` to listen during synthesis.
+Without this flag the CLI only writes files. Windows uses the default
+WinMM output device. Linux loads SDL2 (`libSDL2-2.0.so.0`, provided by
+`libsdl2-2.0-0` on Ubuntu) only when playback is requested. If audio output
+is unavailable, MiniLLM reports the error and continues saving the recording.
+Repeat `--prompt` to generate several WAV files in one Drama 3 session.
+The example writes `voice.wav` and `voice-2.wav`. Each text starts with
+the specified seed and its own speech history.
+
+```powershell
+.\build\windows-x64\MiniLLCli.exe --generate drama3 --prompt "Guten Morgen!" --prompt "Der Leuchtturm steht am Meer." --output voice.wav --voice 2 --seed 23 --play
+```
+
+By default (`--cpu-expert-layers 20`) on GPUs reporting at least 15 GiB,
+MiniLLM loads experts on demand across all 40 layers. Two GPU buffers hold
+up to 6,656 experts in total. The session also reuses GPU commands and the
+fixed system prefix up to the first user token. The live decoder sends
+contiguous 44.1 kHz PCM blocks to the device and saves the same samples in
+one WAV. The initial buffer adapts to generation speed. Short clips can
+fit in one block. Slower GPUs can run out of queued audio.
+
+On smaller GPUs or with other settings, `--cpu-expert-layers` selects how
+many initial layers (0–40) stream the eight selected experts from host
+memory. Increase the value above 20 to reduce VRAM use. All expert
+arithmetic runs on the GPU. Use short passages. Speech stops at
 the end token, 960 audio frames (about 44.6 seconds), or 1024 combined
 prompt and audio positions, whichever comes first.
 If the first 48 frames (about 2.2 seconds) contain only silence, Drama 3
 retries with the next seed, up to twice. An explicit seed makes this sequence
 repeatable. Avoid starting prompts with a long deliberate pause.
+
+Run `./scripts/windows/benchmark-speech.ps1` with the MiniLang compiler,
+CLI and model installed to compare separate processes and shared sessions.
+Add `-Stream` to measure the first PCM block without playing sound. This
+also checks the streamed samples against the finished WAV, verifies the
+standalone output and cancels a request after its first block.
+See the [RTX 5080 speech timings and output checks](benchmarks/rtx-5080-speech.md).
 
 To time local generation on Windows, run
 `./scripts/windows/benchmark-generators.ps1` after building the CLI and
@@ -401,6 +493,10 @@ and output protection without model weights. After a Windows Vulkan build
 and model setup, run `scripts/windows/test-generators.ps1` to exercise the
 desktop queue, file creation and history reload with real models. Use
 `-Model flux3`, `-Model sd35` or `-Model drama3` to test one model.
+Use `-Model drama3 -Play` to also exercise the Windows audio device.
+On Linux, set `MLLM_TEST_PLAYBACK=1` when running `scripts/linux/test.sh`
+to test queuing and stopping audio. Set `SDL_AUDIODRIVER=dummy` for
+a headless playback test with SDL2 installed.
 Run `scripts/windows/test-image-series.ps1` to compare the second image of a
 series with a standalone request using the same seed on each standard image model.
 Use `-Model sd35-int8` or `-Model flux3-int8` with either script for INT8.

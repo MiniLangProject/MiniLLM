@@ -692,7 +692,7 @@ OP(matvec) {
     int start=j*p.s2;
     if(p.s5<0) {
         // Host-selected Q2_K slots, three projections per cached expert.
-        w+=(p[8+e]+p.s7)*(p.s3*p.s2/256*84);
+        w+=(size_t)(p[8+e]+p.s7)*(p.s3*p.s2/256*84);
     } else {
         int expert=p.s5?as_int(a[p.s5+e]):e;
         start+=(expert*p.s3+p.s7)*p.s2;
@@ -703,6 +703,73 @@ OP(matvec) {
     buf[l]=sum; REDUCE(PLUS);
     if(!l) a[dst]=buf[0];
 }
+// The audio backbone uses RMS normalization with a fixed 128-lane sum.
+// Fetch the gain in place to avoid a separate decode per normalization.
+OP(speechRms) {
+    int r=get_group_id(0),l=get_local_id(0),n=p.s0;
+    int x=p.s1+r*n,dst=p.s2+r*n;
+    local float buf[128];
+    float sum=0;
+    for(int i=l;i<n;i+=128) {
+        float v=a[x+i];
+        sum+=v*v;
+    }
+    buf[l]=sum; REDUCE(PLUS);
+    float scale=rsqrt(buf[0]/n+1e-6f);
+    for(int i=l;i<n;i+=128)
+        a[dst+i]=a[x+i]*scale*(unpack(w,p.s3,i)+p.s4);
+}
+#ifdef MLLM_MMA
+// One warp per audio projection row. Four partial sums per lane retain
+// exactly the reduction tree of the portable 128-thread work group.
+OP(speechVector) {
+    int l=get_local_id(0),j=get_group_id(0),e=get_group_id(1);
+    int input=p.s0+e*p.s6, dst=p.s1+j+e*p.s3;
+    int width=p.s2;
+    float4 sums=0;
+    if(p.s4==10) {
+        int slot=p.s5<0?p[8+e]+p.s7:as_int(a[p.s5+e]);
+        w+=((size_t)slot*p.s3+j)*(width/256*84);
+        for(int i=0;i<width;i+=256,w+=84) {
+            float d=HALF(w+80),m=HALF(w+82);
+            #pragma unroll
+            for(int t=0;t<2;t++) {
+                int bits=w[16+t*32+l];
+                #pragma unroll
+                for(int r=0;r<4;r++) {
+                    int s=w[t*8+r*2+l/16], q=(bits>>(2*r))&3;
+                    float weight=d*(s&15)*q-m*(s>>4);
+                    sums[r]=fma(a[input+i+t*128+r*32+l],weight,sums[r]);
+                }
+            }
+        }
+    } else if(p.s4==8) {
+        w+=j*(width/32*34);
+        for(int i=0;i<width;i+=128,w+=136) {
+            #pragma unroll
+            for(int r=0;r<4;r++)
+                sums[r]=fma(a[input+i+r*32+l],HALF(w+r*34)*(char)w[r*34+2+l],sums[r]);
+        }
+    } else {
+        w+=j*width*2;
+        for(int i=0;i<width;i+=128) {
+            #pragma unroll
+            for(int r=0;r<4;r++)
+                sums[r]=fma(a[input+i+r*32+l],HALF(w+(i+r*32+l)*2),sums[r]);
+        }
+    }
+    float sum=(sums.x+sums.z)+(sums.y+sums.w);
+    #pragma unroll
+    for(int s=16;s;s/=2) sum+=exchange(sum,s);
+    if(!l) {
+        if(p.s4!=10 && p.s6) {
+            float gate=a[dst];
+            sum=gate/(1+exp(-gate))*sum;
+        }
+        a[dst]=sum;
+    }
+}
+#endif
 OP(topEight) {
     int l=get_local_id(0);
     local float buf[128];

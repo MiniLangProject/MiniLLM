@@ -4,7 +4,6 @@ package std.llm_generation
 
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
 import std.llm_generation_compute as compute
-import std.llm_dac as dac
 import std.llm_drama3 as drama
 import std.llm_flux3 as flux
 import std.llm_sd35 as sd
@@ -119,11 +118,10 @@ function _publish(path, job)
 end function
 
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-function _infer(g, job, root, seed)
+function _infer(g, job, root, seed, sink)
   if job.model.key == "drama3" then
-    g.load(paths.join(root, job.model.weights[0]))
-    frames = drama.sample(g, job.prompt, seed, job.cpuExpertLayers, 960)
-    return dac.decode(g, frames)
+    if g.model is void then g.load(paths.join(root, job.model.weights[0])) end if
+    return drama.synthesize(g, job.prompt, seed, job.cpuExpertLayers, 960, sink, job.voice, job.reservedBytes)
   end if
   latents = 0
   if job.model.isFlux() then latents = flux.sample(g, job, root, seed)
@@ -152,8 +150,8 @@ function checkDevice()
 #endif
 end function
 
-// A single owner may reuse one image graph for consecutive variants.
-// The cache holds prompt tensors, never a completed image or random state.
+// A single owner may reuse one graph. Images reuse conditioning, speech
+// reuses weights and command bindings across independently sampled texts.
 struct ImageSession
   graph
   root
@@ -162,9 +160,12 @@ struct ImageSession
   width
   height
   lastUse
+  offload
+  voice
+  reservedBytes
 
   static function create()
-    return ImageSession(void, "", "", "", 0, 0, 0)
+    return ImageSession(void, "", "", "", 0, 0, 0, 0, "", -1)
   end function
 
   function close()
@@ -180,11 +181,13 @@ struct ImageSession
   end function
 
   function matches(job, root)
-    return this.graph is not void and this.root == root and this.key == job.model.key and this.prompt == job.prompt and this.width == job.width and this.height == job.height
+    if this.graph is void or this.root != root or this.key != job.model.key then return false end if
+    if this.key == "drama3" then return this.offload == job.cpuExpertLayers and this.voice == job.voice and this.reservedBytes == job.reservedBytes end if
+    return this.prompt == job.prompt and this.width == job.width and this.height == job.height
   end function
 end struct
 
-function _generate(job, root, target, session)
+function _generate(job, root, target, session, sink, stopSignal)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
   started = clock.ticks()
   capacity = 128000000
@@ -193,6 +196,7 @@ function _generate(job, root, target, session)
     capacity = math.min(1000000000, math.max(160000000, 96000000 + 640 * pixels))
   end if
   seed = job.seed
+  if seed == -1 and job.voice != "random" then seed = 23 end if
   if seed == -1 then seed = started & 0x7FFFFFFF end if
   g = void
   if session is not void then
@@ -200,14 +204,18 @@ function _generate(job, root, target, session)
     else session.close() end if
   end if
   if g is void then
-    g = compute.open(job.timeoutMs, capacity, job.model.extension == ".png", job.model.usesInt8())
-    if session is not void and job.model.extension == ".png" then
-      g.enableReuse()
-      if g.cache is not void then
+    g = compute.open(job.timeoutMs, capacity, true, job.model.usesInt8())
+    if session is not void then
+      if job.model.extension == ".png" then g.enableReuse() end if
+      if g.cache is not void or (job.model.key == "drama3" and (g.memory >= 15 * 1073741824 or job.reservedBytes >= 0)) then
+        g.keepSpeech = job.model.key == "drama3"
         session.graph = g
         session.root = root
         session.key = job.model.key
-        session.prompt = job.prompt
+        session.offload = job.cpuExpertLayers
+        session.voice = job.voice
+        session.reservedBytes = job.reservedBytes
+        if job.model.extension == ".png" then session.prompt = job.prompt end if
         session.width = job.width
         session.height = job.height
       end if
@@ -216,15 +224,31 @@ function _generate(job, root, target, session)
   g.top = 16
   g.timeout = job.timeoutMs
   g.started = started
-  data = try(_infer(g, job, root, seed))
-  if g.cache is void then g.close()
+  g.stopSignal = stopSignal
+  data = try(_infer(g, job, root, seed, sink))
+  if session is void or session.graph is void then g.close()
   else session.lastUse = clock.ticks() end if
   if typeof(data) == "error" then return data end if
   g.check()
+  if target == "" then return true end if
   return generatedMedia.save(target, data)
 #else
   return _bad("Use a GPU build of MiniLLM with an OpenCL driver for generation")
 #endif
+end function
+
+// Run only the fixed voice prefix while the LLM is still producing text.
+// Ordinary requests still reject empty prompts.
+function primeVoice(session, voice, reservedBytes, stopSignal)
+  job = Request.create("drama3", "", "")
+  job.voice = voice
+  job.reservedBytes = reservedBytes
+  root = directory()
+  if job.model.missing(root) != "" then return _bad("Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
+  if session.matches(job, root) then return true end if
+  result = try(_generate(job, root, "", session, void, stopSignal))
+  if typeof(result) == "error" then session.close() end if
+  return result
 end function
 
 struct Request
@@ -238,19 +262,28 @@ struct Request
   backend
   cpuExpertLayers
   timeoutMs
+  voice
+  reservedBytes
 
   static function create(key, prompt, output)
     model = find(key)
     if model is void then return _bad("Unknown generator. Use --list-generators.") end if
-    return Request(model, prompt, output, 1024, 1024, model.steps, -1, "auto", 20, 0)
+    return Request(model, prompt, output, 1024, 1024, model.steps, -1, "auto", 20, 0, "random", -1)
   end function
 
   function validate()
+    return this._validate(false)
+  end function
+
+  function _validate(listenOnly)
     if typeof(this.prompt) != "string" or strings.trim(this.prompt) == "" or len(this.prompt) > 16000 or raw.indexOf(bytes(this.prompt), bytes(1, 0), 0) >= 0 then return _bad("Expected a non-empty prompt up to 16000 bytes") end if
-    if typeof(this.output) != "string" or raw.indexOf(bytes(this.output), bytes(1, 0), 0) >= 0 or not strings.endsWith(strings.toLowerAscii(this.output), this.model.extension) then return _bad("Expected output path ending in " + this.model.extension) end if
-    if fs.exists(this.output) then return _bad("Output already exists: " + this.output) end if
-    parent = paths.directoryName(this.output)
-    if parent != "" and not fs.isDir(parent) then return _bad("Missing output directory: " + parent) end if
+    if not listenOnly then
+      if typeof(this.output) != "string" or raw.indexOf(bytes(this.output), bytes(1, 0), 0) >= 0 or not strings.endsWith(strings.toLowerAscii(this.output), this.model.extension) then return _bad("Expected output path ending in " + this.model.extension) end if
+      if fs.exists(this.output) then return _bad("Output already exists: " + this.output) end if
+      parent = paths.directoryName(this.output)
+      if parent != "" and not fs.isDir(parent) then return _bad("Missing output directory: " + parent) end if
+    end if
+    if this.voice != "random" and (this.model.key != "drama3" or (this.voice != "1" and this.voice != "2" and this.voice != "3")) then return _bad("Expected a Drama 3 voice (1, 2, 3 or random)") end if
     if not _integer(this.seed, -1, 2147483647) then return _bad("Invalid seed (-1 or 0..2147483647)") end if
     if not _integer(this.timeoutMs, 0, 86400000) then return _bad("Invalid timeout (0..86400000 ms)") end if
     if this.backend != "auto" and this.backend != "opencl" then return _bad("Native generation requires --backend auto or opencl") end if
@@ -271,15 +304,27 @@ struct Request
   end function
 
   function runIn(session)
-    checked = try(this.validate())
+    return this.runWithOutput(session, void, void)
+  end function
+
+  // Optional speech sink receives contiguous mono PCM16 blocks at 44.1 kHz.
+  function runWithOutput(session, sink, stopSignal)
+    listenOnly = this.model.key == "drama3" and this.output == "" and sink is not void
+    checked = try(this._validate(listenOnly))
     if typeof(checked) == "error" then return checked end if
     root = directory()
     missing = this.model.missing(root)
     if missing != "" then return _bad("Missing generator file: " + missing) end if
+    if listenOnly then
+      result = try(_generate(this, root, "", session, sink, stopSignal))
+      if typeof(result) == "error" and session is not void then session.close() end if
+      return result
+    end if
     // Stage under a unique name and publish only a complete file.
     id = uuid.v4()
     target = paths.join(paths.directoryName(this.output), "minillm-" + id + this.model.extension)
-    result = try(_generate(this, root, target, session))
+    result = try(_generate(this, root, target, session, sink, stopSignal))
+    if typeof(result) != "error" and stopSignal is not void and stopSignal.tryWait() then result = error(1802, "Generation cancelled") end if
     if typeof(result) != "error" then result = try(_publish(target, this)) end if
     if typeof(result) == "error" then
       if session is not void then session.close() end if

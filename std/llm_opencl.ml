@@ -88,6 +88,10 @@ struct Driver
     return nativeGpu.status(_copy(this.queue, handle, handle, source, destination, size, 0, 0, 0), "clEnqueueCopyBuffer")
   end function
 
+  function transfer(source, destination, size)
+    return nativeGpu.status(_copy(this.queue, source, destination, 0, 0, size, 0, 0, 0), "clEnqueueCopyBuffer prefix")
+  end function
+
   function zero(handle, size)
     return nativeGpu.status(_zero(this.queue, handle, bytes(4), 4, 0, size, 0, 0, 0), "clEnqueueFillBuffer")
   end function
@@ -123,6 +127,14 @@ struct Driver
     nativeGpu.writePointer(this.localSize, 8, localY)
     nativeGpu.writePointer(this.localSize, 16, 1)
     return nativeGpu.status(_enqueue(this.queue, kernel, 3, 0, this.globalSize, this.localSize, 0, 0, 0), "clEnqueueNDRangeKernel")
+  end function
+
+  // Static bindings and dispatch sizes can be reused for each audio frame.
+  function replay(kernel, parameters, grid, group)
+    if parameters is not void then
+      checked = nativeGpu.status(_argument(kernel, 2, 64, nativeBytesPtr(parameters)), "clSetKernelArg replay")
+    end if
+    return nativeGpu.status(_enqueue(this.queue, kernel, 3, 0, grid, group, 0, 0, 0), "clEnqueueNDRangeKernel replay")
   end function
 
   function finish() return nativeGpu.status(_finish(this.queue), "clFinish") end function

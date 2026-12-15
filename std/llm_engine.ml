@@ -141,7 +141,7 @@ end struct
 
 function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
   pieces = strings.split(prompt, "<__media__>")
-  if len(pieces) != len(paths) + 1 then return error(1796, "media placeholders do not match attached files") end if
+  if len(pieces) != len(paths) + 1 then return error(1796, "media placeholders do not match attachments") end if
   startToken = "<|vision_start|>"
   endToken = "<|vision_end|>"
   if mediaKind == "audio" then
@@ -162,7 +162,10 @@ function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
       position = position + 1
     end for
     if i < len(paths) then
-      projection = projector.encode(paths[i])
+      source = paths[i]
+      projection = void
+      if typeof(source) == "array" then projection = projector.encodeSamples(source)
+      else projection = projector.encode(source) end if
       if mediaKind == "audio" then
         for each embedding in projection.states
           values.add(embedding)
@@ -410,6 +413,11 @@ struct Generation
     if len(this.mediaPaths) >= 16 then return error(1796, "too many media files in prompt") end if
     this.mediaPaths = this.mediaPaths + [path]
     return true
+  end function
+
+  function addAudioSamples(samples)
+    if this.mediaKind != "audio" then return error(1796, "attach a compatible audio projector first") end if
+    return this.addMedia(samples)
   end function
 
   function _resetCache()

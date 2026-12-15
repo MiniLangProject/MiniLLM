@@ -2,7 +2,13 @@
 import std.llm_chat as chat
 import std.llm_backend as backends
 import std.llm_settings as cfg
+import std.llm_transcription as transcription
 import std.string as strings
+#if TARGET_OS == "windows"
+import std.llm_audio_windows as audioInput
+#else
+import std.llm_audio_linux as audioInput
+#endif
 
 function main(args)
   if len(args) != 6 then return error(1785, "expected vision model/projector/image and ASR model/projector/audio") end if
@@ -33,5 +39,9 @@ function main(args)
   if typeof(transcript) == "error" then return transcript end if
   if not strings.contains(strings.toLowerAscii(transcript.text), "hallo welt") then return error(1785, "audio transcript missed expected phrase") end if
   audioChat.close()
+
+  samples = audioInput.load(args[5])
+  dictated = transcription.transcribe(args[3], args[4], samples)
+  if not strings.contains(strings.toLowerAscii(dictated), "hallo welt") then return error(1785, "in-memory audio transcript missed expected phrase") end if
   print "LLM MEDIA [OK]"
 end function

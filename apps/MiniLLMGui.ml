@@ -7,6 +7,7 @@ import std.llm_remote as remote
 import std.uuid as uuid
 import std.llm_backend as backends
 import std.concurrent.channel as channels
+import std.threading as threads
 import std.ds.list as list
 import std.ds.hashmap as map
 import std.string as strings
@@ -23,6 +24,10 @@ import std.llm_modules as modules
 import std.llm_json as json
 import std.llm_markdown_rtf as markdown
 import std.llm_generation as generation
+import std.llm_playback as playback
+import std.llm_narration as narration
+import std.llm_capture_windows as capture
+import std.llm_transcription as transcription
 
 extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
@@ -215,6 +220,14 @@ const ID_MODELSCOPE_TAB = 264
 const ID_PROFILE_BASIC = 265
 const ID_PROFILE_PATHS = 266
 const ID_TOOL_RULES_TAB = 267
+const ID_VOICE = 273
+const ID_READ_REPLIES = 274
+const ID_READ_LAST = 275
+const ID_READ_DURING = 276
+const ID_DICTATE = 277
+const ID_VOICE_CHAT = 278
+const ID_ASR_MODEL = 279
+const ID_ASR_PROJECTOR = 280
 const MENU_CHAT_OPEN = 301
 const MENU_CHAT_RENAME = 302
 const MENU_CHAT_EXPORT = 303
@@ -495,6 +508,12 @@ struct QueuedTurn
   modules
   streamResponses
   generator
+  playSpeech
+  audioStatus
+  stopSignal
+  readVoice
+  readParts
+  readDuring
 end struct
 
 struct InferenceQueue
@@ -505,6 +524,17 @@ struct InferenceQueue
   drafts
   outcomes
   images
+end struct
+
+struct SpeechInput
+  dictate
+  voiceChat
+  model
+  projector
+  recorder
+  worker
+  stopSignal
+  voiceTurn
 end struct
 
 struct ProfileControls
@@ -539,6 +569,12 @@ gProfileUi = void
 gInference = void
 gOpenResult = 0
 gOutputFolder = 0
+gLiveSpeech = 0
+gReadLast = 0
+gVoice = 0
+gReadReplies = 0
+gReadDuring = 0
+gSpeechInput = void
 
 function _putPointer(buffer, offset, value)
   rawbytes.writeU32LE(buffer, offset, value & 0xFFFFFFFF)
@@ -1722,7 +1758,8 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
-  global gOpenResult, gOutputFolder
+  global gVoice, gReadReplies, gReadDuring, gSpeechInput
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast
   global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
@@ -1749,6 +1786,12 @@ function _buildControls(hwnd)
   gApp.fileButton = _control("BUTTON", "+ Datei", WS_TABSTOP | BS_OWNERDRAW, 480, 710, 84, 30, ID_FILE)
   gOpenResult = _control("BUTTON", "Letzte Datei öffnen", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 162, 30, ID_OPEN_RESULT)
   gOutputFolder = _control("BUTTON", "Ordner", WS_TABSTOP | BS_OWNERDRAW, 470, 710, 96, 30, ID_OUTPUT_FOLDER)
+  gLiveSpeech = _control("BUTTON", "Live vorlesen", WS_TABSTOP | 0x3, 578, 710, 156, 30, 0)
+  SendMessageW(gLiveSpeech, BM_SETCHECK, 1, 0)
+  ShowWindow(gLiveSpeech, 0)
+  gReadLast = _control("BUTTON", "Vorlesen", WS_TABSTOP | BS_OWNERDRAW, 578, 710, 106, 30, ID_READ_LAST)
+  gSpeechInput.dictate = _control("BUTTON", "Diktieren", WS_TABSTOP | BS_OWNERDRAW, 617, 710, 85, 30, ID_DICTATE)
+  gSpeechInput.voiceChat = _control("BUTTON", "Sprachchat", WS_TABSTOP | BS_OWNERDRAW, 710, 710, 96, 30, ID_VOICE_CHAT)
   gPendingLabel = _control("STATIC", "", 0, 300, 600, 650, 22, 0)
   gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
   gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
@@ -1773,6 +1816,20 @@ function _buildControls(hwnd)
   displayIndex = 0
   if not gWorkspace.streamResponses then displayIndex = 1 end if
   SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, displayIndex, 0)
+
+  _control("STATIC", "Sprachausgabe · Fish Audio Drama 3", 0, 360, 193, 320, 23, 0)
+  gVoice = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 360, 221, 294, 180, ID_VOICE)
+  for each label in ["Stimme 1 · Klar", "Stimme 2 · Tief", "Stimme 3 · Ruhig", "Zufällige Stimme"]
+    SendMessageTextW(gVoice, CB_ADDSTRING, 0, label)
+  end for
+  gReadReplies = _control("BUTTON", "Antworten automatisch vorlesen", WS_TABSTOP | 0x3, 360, 266, 306, 30, ID_READ_REPLIES)
+  gReadDuring = _control("BUTTON", "Schon ab dem ersten Satz", WS_TABSTOP | 0x3, 378, 297, 288, 30, ID_READ_DURING)
+  _control("STATIC", "Die Stimme gilt für Chats und Sprachdateien.", 0, 360, 334, 306, 42, 0)
+  _syncSpeechSettings()
+  _control("STATIC", "Spracheingabe · Qwen3 ASR", 0, 360, 380, 294, 23, 0)
+  gSpeechInput.model = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 410, 294, 32, ID_ASR_MODEL)
+  gSpeechInput.projector = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 454, 294, 32, ID_ASR_PROJECTOR)
+  _syncSpeechInputSettings()
 
   gLayout.buildingPage = 9
   _control("STATIC", "Gespeicherte Profile", 0, 22, 174, 210, 20, 0)
@@ -1956,7 +2013,7 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
-  global gOpenResult, gOutputFolder
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
@@ -1984,11 +2041,15 @@ function _layout()
   end if
   if attached then ShowWindow(gPendingLabel, 5) else ShowWindow(gPendingLabel, 0) end if
   MoveWindow(gApp.inputEdit, contentLeft + 22, composerTop + 18, contentWidth - 44, 62, true)
-  MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 84, 30, true)
-  MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 84, 30, true)
-  MoveWindow(gApp.fileButton, contentLeft + 200, height - 91, 84, 30, true)
+  MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 62, 30, true)
+  MoveWindow(gApp.audioButton, contentLeft + 86, height - 91, 70, 30, true)
+  MoveWindow(gApp.fileButton, contentLeft + 164, height - 91, 70, 30, true)
   MoveWindow(gOpenResult, contentLeft + 16, height - 91, 162, 30, true)
   MoveWindow(gOutputFolder, contentLeft + 186, height - 91, 96, 30, true)
+  MoveWindow(gLiveSpeech, contentLeft + 298, height - 91, 156, 30, true)
+  MoveWindow(gReadLast, contentLeft + 242, height - 91, 75, 30, true)
+  MoveWindow(gSpeechInput.dictate, contentLeft + 325, height - 91, 85, 30, true)
+  MoveWindow(gSpeechInput.voiceChat, contentLeft + 418, height - 91, 96, 30, true)
   MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
@@ -2092,7 +2153,7 @@ function _showDrawerItems()
 end function
 
 function _toggleDrawer()
-  global gOpenResult, gOutputFolder
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
@@ -2103,6 +2164,11 @@ function _toggleDrawer()
   SetWindowTextW(gLayout.drawerButton, "Einstellungen")
   ShowWindow(gOpenResult, 0)
   ShowWindow(gOutputFolder, 0)
+  ShowWindow(gLiveSpeech, 0)
+  ShowWindow(gReadLast, 0)
+  ShowWindow(gSpeechInput.dictate, 0)
+  ShowWindow(gSpeechInput.voiceChat, 0)
+  if gLayout.drawerOpen then _syncSpeechInputSettings() end if
   if gLayout.drawerOpen then SetWindowTextW(gLayout.drawerButton, "Zurück zum Chat") end if
   _showDrawerItems()
   _layout()
@@ -2739,7 +2805,7 @@ function _pollHub()
   end if
   SetWindowTextW(gHub.downloadButton, button)
   if gApp.closing then
-    if gApp.worker is void then DestroyWindow(gApp.hwnd) end if
+    if gApp.worker is void and not _speechActive() then DestroyWindow(gApp.hwnd) end if
     return
   end if
   if gApp.smokeMode == "--smoke-hub" or gApp.smokeMode == "--smoke-hub-preview" then
@@ -3082,7 +3148,7 @@ function _selectedGenerator()
 end function
 
 function _syncComposer()
-  global gApp, gLayout, gWorkspace, gOpenResult, gOutputFolder
+  global gApp, gLayout, gWorkspace, gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   if gLayout.drawerOpen or gOpenResult == 0 then return end if
   generator = _selectedGenerator()
   chatVisible = 5
@@ -3098,8 +3164,25 @@ function _syncComposer()
   for each control in [gApp.imageButton, gApp.audioButton, gApp.fileButton]
     ShowWindow(control, chatVisible)
   end for
+  ShowWindow(gReadLast, chatVisible)
+  EnableWindow(gReadLast, not gApp.busy and gWorkspace.activeChatId != "")
+  recording = gSpeechInput.recorder is not void
+  SetWindowTextW(gSpeechInput.dictate, "Diktieren")
+  SetWindowTextW(gSpeechInput.voiceChat, "Sprachchat")
+  if recording then
+    if gSpeechInput.voiceTurn then SetWindowTextW(gSpeechInput.voiceChat, "Fertig")
+    else SetWindowTextW(gSpeechInput.dictate, "Fertig") end if
+  end if
+  ShowWindow(gSpeechInput.dictate, chatVisible)
+  ShowWindow(gSpeechInput.voiceChat, chatVisible)
+  EnableWindow(gSpeechInput.dictate, not gApp.busy or (recording and not gSpeechInput.voiceTurn))
+  EnableWindow(gSpeechInput.voiceChat, not gApp.busy or (recording and gSpeechInput.voiceTurn))
   ShowWindow(gOpenResult, resultsVisible)
   ShowWindow(gOutputFolder, resultsVisible)
+  if generator is not void and generator.key == "drama3" then
+    EnableWindow(gLiveSpeech, not gApp.busy)
+    ShowWindow(gLiveSpeech, 5)
+  else ShowWindow(gLiveSpeech, 0) end if
 end function
 
 function _generatedDirectory()
@@ -3111,7 +3194,7 @@ function _generatedDirectory()
 end function
 
 function _generatorJob(generator, text)
-  global gApp
+  global gApp, gWorkspace
   if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, "Bitte wähle für Anhänge ein Chatmodell.") end if
   missing = generator.missing(generation.directory())
   if missing != "" then return error(1785, "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing) end if
@@ -3119,6 +3202,7 @@ function _generatorJob(generator, text)
   if typeof(folder) == "error" then return folder end if
   name = generator.key + "-" + uuid.v4() + generator.extension
   job = generation.Request.create(generator.key, text, paths.join(folder, name))
+  if generator.key == "drama3" then job.voice = gWorkspace.speechVoice end if
   if gApp.smokeMode == "--smoke-generate" then
     job.seed = 23
     if generator.extension == ".png" then
@@ -3266,20 +3350,33 @@ function _runtimeKey(settings)
   return json.stringify(json.array([json.string(settings.modelPath), json.string(settings.projectorPath), json.string(settings.backend), json.number(settings.gpuLayers), json.bool(settings.requireGpu), json.number(settings.contextTokens), json.number(settings.batchTokens), json.number(settings.threads), json.string(settings.chatProfile), json.string(settings.reasoningMode)]))
 end function
 
-function _prepareTurn(turn)
-  global gApp, gInference, gWorkspace
-  settings = turn.settings
+function _prepareRuntime(settings)
+  global gApp, gInference
   key = _runtimeKey(settings)
   if gApp.conversation is void or gInference.modelKey != key then
-    if gApp.conversation is not void then gApp.conversation.close() end if
-    gApp.conversation = void
-    gInference.boundChatId = ""
+    _closeChatRuntime()
     opened = try(chat.Chat.open(settings))
     if typeof(opened) == "error" then return opened end if
     gApp.conversation = opened
     gInference.modelKey = key
   end if
-  conversation = gApp.conversation
+  return gApp.conversation
+end function
+
+function _closeChatRuntime()
+  global gApp, gInference
+  if gApp.conversation is not void then gApp.conversation.close() end if
+  gApp.conversation = void
+  gApp.agent = void
+  gInference.boundChatId = ""
+  gInference.modelKey = ""
+end function
+
+function _prepareTurn(turn)
+  global gApp, gInference, gWorkspace
+  settings = turn.settings
+  conversation = try(_prepareRuntime(settings))
+  if typeof(conversation) == "error" then return conversation end if
   conversation.settings = settings
   configured = try(conversation.session.configure(settings.timeoutMs, settings.stopSequences))
   if typeof(configured) == "error" then return configured end if
@@ -3299,27 +3396,133 @@ function _prepareTurn(turn)
   return gApp.agent
 end function
 
+// Keep WinMM and the queued sample buffers on the inference thread.
+struct SpeechOutput
+  player
+  events
+
+  function push(block)
+    first = this.player.queued == 0 and this.player.failure == ""
+    this.player.push(block)
+    if first and this.player.failure == "" then
+      this.events.Send(chat.AgentEvent("playback", "Live-Wiedergabe · Sprache wird erzeugt …", void, void, void))
+    end if
+  end function
+end struct
+
+// Queue narration only after the completed answer has been saved. Reading
+// does not add a user message, replace the draft or create an audio file.
+function _queueReading(id, text, voice)
+  global gInference
+  parts = narration.passages(text)
+  if len(parts) == 0 then return error(1785, "Keine vorlesbare Antwort gefunden.") end if
+  missing = generation.find("drama3").missing(generation.directory())
+  if missing != "" then return error(1785, "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
+  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false)
+  gInference.pending.add(turn)
+  gInference.outcomes.remove(id)
+  return true
+end function
+
+function _readLastAnswer()
+  global gWorkspace, gApp, gLayout
+  id = gWorkspace.activeChatId
+  if id == "" or gApp.busy or gApp.closing or gLayout.drawerOpen or _selectedGenerator() is not void then return end if
+  _autosaveChat()
+  history = chat.readHistory(gWorkspace.chatPath(id))
+  i = len(history.messages)
+  while i > 0
+    i -= 1
+    message = history.messages[i]
+    if message.role == "assistant" then
+      value = chat._visible(message.content, history.profile, "auto")
+      if strings.trim(value) != "" then
+        _queueReading(id, value, gWorkspace.speechVoice)
+        _setBusy(true)
+        _refreshSidebar()
+        _showTurnStatus(id)
+        _startNextTurn()
+        return true
+      end if
+    end if
+  end while
+  return error(1785, "Keine Antwort zum Vorlesen vorhanden.")
+end function
+
+function _readWorker(turn, events)
+  global gInference
+  audio = SpeechOutput(playback.Player.create(), events)
+  audio.player.required = true
+  result = try(narration.speak(gInference.images, turn.readParts, turn.readVoice, audio, turn.stopSignal))
+  audio.player.close(typeof(result) == "error", turn.stopSignal)
+  status = "Antwort vorgelesen"
+  if turn.stopSignal.tryWait() then status = "Vorlesen gestoppt"
+  else if typeof(result) == "error" then status = "Vorlesen fehlgeschlagen · " + result.message
+  else if audio.player.failure != "" then status = "Wiedergabe nicht verfügbar · " + audio.player.failure end if
+  events.Send(chat.AgentEvent("spoken", status, void, void, void))
+  return true
+end function
+
 function _worker(request)
   global gApp, gInference
   turn = request[0]
   events = request[1]
-  if turn.generator is not void then
+  if turn.generator is not void or turn.readParts is not void then
     // Chat turns are already saved by _poll. Free their GPU allocations first.
-    if gApp.conversation is not void then gApp.conversation.close() end if
-    gApp.conversation = void
-    gApp.agent = void
-    gInference.boundChatId = ""
-    gInference.modelKey = ""
-    result = try(turn.generator.runIn(gInference.images))
-    if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, void, void))
-    else if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+    _closeChatRuntime()
+    if turn.readParts is not void then return _readWorker(turn, events) end if
+    audio = void
+    if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
+    result = try(turn.generator.runWithOutput(gInference.images, audio, turn.stopSignal))
+    warning = ""
+    if audio is not void then
+      if typeof(result) != "error" and audio.player.failure == "" then
+        events.Send(chat.AgentEvent("playback", "WAV gespeichert · Wiedergabe läuft …", void, void, void))
+      end if
+      audio.player.close(typeof(result) == "error", turn.stopSignal)
+      if audio.player.failure != "" then warning = " · Wiedergabe nicht verfügbar (" + audio.player.failure + ")" end if
+    end if
+    if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, warning, void))
+    else if turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
     else events.Send(chat.AgentEvent("error", result.message, void, void, void)) end if
     return true
   end if
-  gInference.images.close()
+  // A warm speaker can stay resident for another turn of the same model.
+  if not turn.readDuring or gInference.images.reservedBytes < 0 or gInference.modelKey != _runtimeKey(turn.settings) then gInference.images.close() end if
   agent = try(_prepareTurn(turn))
   if typeof(agent) == "error" then events.Send(chat.AgentEvent("error", agent.message, void, void, void)) return agent end if
-  if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
+  if _chatStopped(turn) then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
+  if not turn.readDuring then return _chatLoop(turn, events, agent, void) end if
+
+  audio = SpeechOutput(playback.Player.create(), events)
+  reader = try(narration.LiveReader.start(gApp.conversation, gInference.images, turn.readVoice, turn.stopSignal, audio.player, audio))
+  if typeof(reader) == "error" then
+    events.Send(chat.AgentEvent("narrated", reader.message, void, "retry", void))
+    return _chatLoop(turn, events, agent, void)
+  end if
+  result = try(_chatLoop(turn, events, agent, reader))
+  ok = typeof(result) != "error" and result == true
+  if ok and not turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("playback", "Antwort fertig · Vorlesen …", void, void, void)) end if
+  spoken = try(reader.finish(ok))
+  if ok then
+    status = "Antwort vorgelesen"
+    action = "ok"
+    if turn.stopSignal.tryWait() then status = "Vorlesen gestoppt"
+    else if typeof(spoken) == "error" then
+      status = "Vorlesen fehlgeschlagen · " + spoken.message
+      // Only retry after unloading the LLM if no samples have been played.
+      if audio.player.queued == 0 and audio.player.failure == "" then action = "retry" end if
+    else if audio.player.queued == 0 then status = "Kein vorlesbarer Text in dieser Antwort." end if
+    events.Send(chat.AgentEvent("narrated", status, void, action, void))
+  end if
+  return result
+end function
+
+function _chatStopped(turn)
+  return threadStopRequested() or (turn.stopSignal is not void and turn.stopSignal.tryWait())
+end function
+
+function _chatLoop(turn, events, agent, reader)
   paths = []
   if turn.mediaPath != "" then paths = [turn.mediaPath] end if
   filePaths = []
@@ -3327,25 +3530,26 @@ function _worker(request)
   started = try(agent.beginMediaStreamWithAttachments(turn.text, paths, turn.displayText, filePaths))
   if typeof(started) == "error" then events.Send(chat.AgentEvent("error", started.message, void, void, void)) return started end if
   while true
-    if threadStopRequested() then
+    if _chatStopped(turn) then
       agent.cancelStream()
       events.Send(chat.AgentEvent("cancelled", "", void, void, void))
-      return true
+      return false
     end if
     event = try(agent.nextEvent())
-    if threadStopRequested() then
+    if _chatStopped(turn) then
       agent.cancelStream()
       events.Send(chat.AgentEvent("cancelled", "", void, void, void))
-      return true
+      return false
     end if
     if typeof(event) == "error" then events.Send(chat.AgentEvent("error", event.message, void, void, void)) return event end if
+    if reader is not void and event.kind == "text" then reader.push(event.text) end if
     events.Send(event)
     if event.kind == "done" then return true end if
   end while
 end function
 
-function _send()
-  global gApp, gWorkspace, gInference, gInstalledModules
+function _send(voiceTurn = false)
+  global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech
   if gApp.busy or gApp.closing then return end if
   text = strings.trim(_readText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
@@ -3398,7 +3602,10 @@ function _send()
       if typeof(saved) == "error" then record.modelId = "" _error(saved.message) return end if
     end if
   end if
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job)
+  play = generator is not void and generator.key == "drama3" and SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) == 1
+  readVoice = ""
+  if generator is void and (gWorkspace.readReplies or voiceTurn) then readVoice = gWorkspace.speechVoice end if
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readVoice != "" and gWorkspace.readDuringReply)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
@@ -3408,6 +3615,172 @@ function _send()
   _refreshSidebar()
   _showTurnStatus(id)
   _startNextTurn()
+end function
+
+function _speechActive()
+  global gSpeechInput
+  return gSpeechInput is not void and (gSpeechInput.recorder is not void or gSpeechInput.worker is not void)
+end function
+
+function _speechPaths()
+  global gWorkspace
+  model = gWorkspace.asrModelPath
+  projector = gWorkspace.asrProjectorPath
+  preset = hub.asrPreset()
+  if model == "" then
+    installed = try(hub.modelPath(preset.repo, preset.filename))
+    if typeof(installed) == "string" and fs.isFile(installed) then model = installed end if
+  end if
+  if projector == "" then
+    installed = try(hub.modelPath(preset.repo, preset.projector))
+    if typeof(installed) == "string" and fs.isFile(installed) then projector = installed end if
+  end if
+  return [model, projector]
+end function
+
+function _syncSpeechInputSettings()
+  global gSpeechInput
+  modelPaths = _speechPaths()
+  model = "ASR-Modell auswählen …"
+  projector = "Audioprojektor auswählen …"
+  if modelPaths[0] != "" then model = paths.fileName(modelPaths[0]) end if
+  if modelPaths[1] != "" then projector = paths.fileName(modelPaths[1]) end if
+  SetWindowTextW(gSpeechInput.model, model)
+  SetWindowTextW(gSpeechInput.projector, projector)
+  InvalidateRect(gSpeechInput.model, 0, true)
+  InvalidateRect(gSpeechInput.projector, 0, true)
+end function
+
+function _chooseSpeechInput(id)
+  global gWorkspace
+  title = "Qwen3-ASR-Modell auswählen"
+  if id == ID_ASR_PROJECTOR then title = "Qwen3-ASR-Audioprojektor auswählen" end if
+  path = _fileDialog(false, title)
+  if path == "" then return true end if
+  if not strings.endsWith(strings.toLowerAscii(path), ".gguf") or not fs.isFile(path) then return error(1785, "Bitte eine vorhandene GGUF-Datei auswählen.") end if
+  previousModel = gWorkspace.asrModelPath
+  previousProjector = gWorkspace.asrProjectorPath
+  if id == ID_ASR_MODEL then gWorkspace.asrModelPath = path
+  else gWorkspace.asrProjectorPath = path end if
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then
+    gWorkspace.asrModelPath = previousModel
+    gWorkspace.asrProjectorPath = previousProjector
+    return saved
+  end if
+  _syncSpeechInputSettings()
+  _settingsStatus("Spracheingabe gespeichert.")
+  return true
+end function
+
+function _setSpeechLock(active)
+  global gApp, gNav, gLayout, gProfileUi, gWorkspace
+  for each control in [gApp.inputEdit, gApp.clearButton, gNav.newProjectButton, gNav.projectList, gNav.chatList, gProfileUi.filterEdit, gLayout.drawerButton]
+    EnableWindow(control, not active)
+  end for
+  EnableWindow(gNav.memoryButton, not active and gWorkspace.activeProjectId != "")
+  EnableWindow(gProfileUi.chatCombo, not active and gWorkspace.activeChatId == "")
+  _setBusy(active)
+  EnableWindow(gApp.openButton, not active and gApp.worker is void)
+end function
+
+function _startSpeech(voiceTurn)
+  global gApp, gLayout, gSpeechInput, gInference
+  if gApp.closing or gLayout.drawerOpen or _selectedGenerator() is not void then return end if
+  if gApp.worker is not void or gInference.pending.len() > 0 then return error(1785, "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.") end if
+  if backends.availableGpu() == "" then return error(1785, "Spracheingabe benötigt einen GPU-Build.") end if
+  modelPaths = _speechPaths()
+  if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
+    return error(1785, "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen.")
+  end if
+  if voiceTurn then
+    if strings.trim(_readText(gApp.inputEdit)) != "" or gApp.mediaPath != "" or gApp.filePath != "" then
+      return error(1785, "Bitte den aktuellen Entwurf zuerst abschließen. Diktieren kann ihn ergänzen.")
+    end if
+    settings = _activeModelSettings()
+    if settings.chatProfile == "qwen3asr" or settings.modelPath == modelPaths[0] then return error(1785, "Wähle für den Sprachchat ein Textmodellprofil.") end if
+    if generation.find("drama3").missing(generation.directory()) != "" then return error(1785, "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.") end if
+  end if
+  _autosaveChat()
+  recorder = capture.Recorder.start()
+  gSpeechInput.recorder = recorder
+  gSpeechInput.voiceTurn = voiceTurn
+  _setSpeechLock(true)
+  _status("Mikrofon aktiv · bis zu 30 Sekunden · mit „Fertig“ bestätigen")
+end function
+
+function _speechWorker(request)
+  global gInference
+  samples = capture.samples(request[0])
+  if request[3].tryWait() then return "" end if
+  gInference.images.close()
+  _closeChatRuntime()
+  return transcription.transcribe(request[1], request[2], samples, "auto", request[3])
+end function
+
+function _finishSpeech(keep)
+  global gSpeechInput
+  pcm = try(gSpeechInput.recorder.finish(keep))
+  gSpeechInput.recorder = void
+  if not keep or typeof(pcm) == "error" then
+    _setSpeechLock(false)
+    if typeof(pcm) == "error" then return pcm end if
+    _status("Aufnahme verworfen.")
+    return
+  end if
+  modelPaths = _speechPaths()
+  signal = try(threads.Event.new(true, false))
+  if typeof(signal) == "error" then _setSpeechLock(false) return signal end if
+  worker = Thread(_speechWorker, "MiniLLMGui-transcription")
+  if not worker.Start([pcm, modelPaths[0], modelPaths[1], signal]) then
+    signal.close()
+    worker.Close()
+    _setSpeechLock(false)
+    return error(1785, "Spracherkennung konnte nicht starten.")
+  end if
+  gSpeechInput.worker = worker
+  gSpeechInput.stopSignal = signal
+  _syncComposer()
+  _status("Aufnahme beendet · Spracherkennung läuft …")
+end function
+
+function _cancelSpeech()
+  global gSpeechInput
+  if gSpeechInput.recorder is not void then return _finishSpeech(false) end if
+  gSpeechInput.stopSignal.set()
+  _status("Spracherkennung wird abgebrochen …")
+end function
+
+function _pollSpeech()
+  global gSpeechInput, gApp, gHub
+  if gSpeechInput.recorder is not void and gSpeechInput.recorder.full() then
+    result = try(_finishSpeech(true))
+    if typeof(result) == "error" then _status(result.message) end if
+  end if
+  worker = gSpeechInput.worker
+  if worker is void or worker.IsAlive() then return end if
+  worker.Join()
+  result = try(worker.Result())
+  worker.Close()
+  cancelled = gSpeechInput.stopSignal.tryWait()
+  gSpeechInput.stopSignal.close()
+  gSpeechInput.worker = void
+  gSpeechInput.stopSignal = void
+  _setSpeechLock(false)
+  if gApp.closing then
+    if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
+    return
+  end if
+  if cancelled then _status("Spracherkennung abgebrochen.") return end if
+  if typeof(result) == "error" then _status(result.message) return end if
+  if typeof(result) != "string" or result == "" then _status("Keine Sprache erkannt.") return end if
+  draft = _readText(gApp.inputEdit)
+  if strings.trim(draft) != "" then result = draft + " " + result end if
+  SetWindowTextW(gApp.inputEdit, result)
+  _selectTextEnd(gApp.inputEdit)
+  SetFocus(gApp.inputEdit)
+  if gSpeechInput.voiceTurn then _send(true)
+  else _status("Diktat eingefügt.") end if
 end function
 
 function _defaultModelId()
@@ -3591,6 +3964,7 @@ function _activeModelSettings()
 end function
 
 function _paintTurn(turn)
+  if turn.readParts is not void then return end if
   _append("DU\r\n" + turn.displayText + "\r\n")
   if turn.mediaPath != "" then
     kind = "audio"
@@ -3628,7 +4002,11 @@ end function
 
 function _showTurnStatus(id)
   global gInference
-  if gInference.running is not void and gInference.running.chatId == id then _status("Generierung läuft ...") return end if
+  if gInference.running is not void and gInference.running.chatId == id then
+    if gInference.running.audioStatus != "" then _status(gInference.running.audioStatus)
+    else _status("Generierung läuft ...") end if
+    return
+  end if
   index = 0
   for each turn in gInference.pending.toArray()
     index += 1
@@ -3640,9 +4018,19 @@ end function
 
 function _startNextTurn()
   global gApp, gInference, gWorkspace
-  if gApp.worker is not void or gApp.closing then return end if
+  if gApp.worker is not void or gApp.closing or _speechActive() then return end if
   while gInference.pending.len() > 0
     turn = gInference.pending.removeAt(0)
+    if turn.generator is not void or turn.readParts is not void or turn.readDuring then
+      signal = try(threads.Event.new(true, false))
+      if typeof(signal) == "error" then
+        _restoreTurnDraft(turn)
+        gInference.outcomes.set(turn.chatId, signal.message)
+        if gWorkspace.activeChatId == turn.chatId then _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
+        continue
+      end if
+      turn.stopSignal = signal
+    end if
     events = try(channels.Channel.new(256))
     if typeof(events) != "error" then
       worker = Thread(_worker, "MiniLLMGui-inference")
@@ -3657,6 +4045,7 @@ function _startNextTurn()
       events.Dispose()
       gInference.running = void
     end if
+    if turn.stopSignal is not void then turn.stopSignal.close() end if
     _restoreTurnDraft(turn)
     gInference.outcomes.set(turn.chatId, "Inferenz-Thread konnte nicht starten.")
     if gWorkspace.activeChatId == turn.chatId then _showHistory() _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
@@ -3665,14 +4054,24 @@ end function
 
 function _restoreTurnDraft(turn)
   global gInference
+  if turn.readParts is not void then return end if
   gInference.drafts.set(turn.chatId, [turn.displayText, turn.mediaPath, turn.filePath])
+end function
+
+// A worker Stop can leave at a statement boundary, skipping driver cleanup.
+// Let generators unwind normally and release their OpenCL and WinMM buffers.
+function _cancelRunning()
+  global gApp, gInference
+  if gInference.running is not void and gInference.running.stopSignal is not void then
+    gInference.running.stopSignal.set()
+  else gApp.worker.Stop() end if
 end function
 
 function _stopSelectedTurn()
   global gApp, gWorkspace, gInference
   id = gWorkspace.activeChatId
   if gInference.running is not void and gInference.running.chatId == id then
-    gApp.worker.Stop()
+    _cancelRunning()
     _status("Abbruch angefordert ...")
     return
   end if
@@ -3683,7 +4082,7 @@ function _stopSelectedTurn()
       turn = gInference.pending.removeAt(i)
       _restoreTurnDraft(turn)
       _showHistory()
-      _restoreDraft()
+      if turn.readParts is void then _restoreDraft() end if
       _setBusy(false)
       _refreshSidebar()
       _status("Aus Warteschlange entfernt.")
@@ -3694,12 +4093,26 @@ end function
 
 function _receiveTurnEvent(turn, event)
   global gWorkspace, gInference, gLayout
+  if event.kind == "narrated" then
+    if event.result == "retry" then turn.readDuring = false
+    else gInference.outcomes.set(turn.chatId, event.text) end if
+    return
+  end if
+  if event.kind == "playback" then
+    turn.audioStatus = event.text
+    if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _status(event.text) end if
+    return
+  end if
+  if turn.readParts is not void then
+    gInference.outcomes.set(turn.chatId, event.text)
+    return
+  end if
   turn.journal.add(event)
   if event.kind == "done" then
     record = gWorkspace.findChat(turn.chatId)
     if record is not void then record.lastTokensPerSecond = chat.tokensPerSecond(event.response.stats) end if
     gInference.outcomes.set(turn.chatId, _doneStatus(event.response.stats))
-  else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, "Gespeichert · " + turn.generator.model.name)
+  else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, "Gespeichert · " + turn.generator.model.name + event.result)
   else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
   else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, "Generierung abgebrochen")
   end if
@@ -3711,7 +4124,10 @@ end function
 
 function _poll()
   global gApp, gHub, gInference, gWorkspace
-  if gApp.worker is void then gInference.images.releaseIdle() return end if
+  if gApp.worker is void then
+    if not _speechActive() then gInference.images.releaseIdle() end if
+    return
+  end if
   turn = gInference.running
   for i = 0 to 99
     received = gApp.events.TryReceive()
@@ -3722,6 +4138,7 @@ function _poll()
   gApp.worker.Join()
   workerStatus = gApp.worker.Status()
   gApp.worker.Close()
+  if turn.stopSignal is not void then turn.stopSignal.close() end if
   while true
     received = gApp.events.TryReceive()
     if not received.received then break end if
@@ -3732,7 +4149,7 @@ function _poll()
     if workerStatus == "Stopped" then _receiveTurnEvent(turn, chat.AgentEvent("cancelled", "", void, void, void))
     else _receiveTurnEvent(turn, chat.AgentEvent("error", "Inferenz ohne Antwort beendet.", void, void, void)) end if
   end if
-  retryable = gInference.boundChatId != turn.chatId
+  retryable = turn.readParts is void and gInference.boundChatId != turn.chatId
   tail = turn.journal.get(turn.journal.len() - 1)
   if tail is not void and tail.kind == "error" then retryable = true end if
   if tail is not void and tail.kind == "generated" then
@@ -3743,7 +4160,11 @@ function _poll()
   if retryable then _restoreTurnDraft(turn) end if
   if gInference.boundChatId == turn.chatId then
     persisted = try(gApp.conversation.save(gWorkspace.chatPath(turn.chatId)))
-    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Chat konnte nicht gespeichert werden: " + persisted.message) end if
+    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Chat konnte nicht gespeichert werden: " + persisted.message)
+    else if not gApp.closing and tail is not void and tail.kind == "done" and turn.readVoice != "" and not turn.readDuring then
+      queued = try(_queueReading(turn.chatId, tail.response.text, turn.readVoice))
+      if typeof(queued) == "error" then gInference.outcomes.set(turn.chatId, queued.message) end if
+    end if
   end if
   saved = try(gWorkspace.save())
   gApp.events.Dispose()
@@ -3762,6 +4183,40 @@ function _poll()
     if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
     return
   end if
+  if gApp.smokeMode == "--smoke-live-read" then
+    status = gInference.outcomes.get(turn.chatId)
+    history = try(chat.readHistory(gWorkspace.chatPath(turn.chatId)))
+    if turn.readDuring and status == "Antwort vorgelesen" and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
+      fs.writeAllText(gApp.smokeOutput, "live read ok")
+    else fs.writeAllText(gApp.smokeOutput, "live read failed · " + str(status)) end if
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if gApp.smokeMode == "--smoke-read" and gInference.pending.len() > 0 then
+    _startNextTurn()
+    return
+  end if
+  if gApp.smokeMode == "--smoke-read" or gApp.smokeMode == "--smoke-replay" then
+    status = gInference.outcomes.get(turn.chatId)
+    if turn.readVoice == "2" and turn.audioStatus != "Vorlesen wird vorbereitet …" and status == "Antwort vorgelesen" then
+      if gApp.smokeMode == "--smoke-read" then
+        gApp.smokeMode = "--smoke-replay"
+        SetWindowTextW(gApp.inputEdit, "Ungesendeter Entwurf")
+        _command(ID_READ_LAST)
+        if gApp.worker is not void then return end if
+      else if _readText(gApp.inputEdit) == "Ungesendeter Entwurf" then
+        history = try(chat.readHistory(gWorkspace.chatPath(turn.chatId)))
+        if typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
+          fs.writeAllText(gApp.smokeOutput, "read aloud ok")
+          DestroyWindow(gApp.hwnd)
+          return
+        end if
+      end if
+    end if
+    fs.writeAllText(gApp.smokeOutput, "Read aloud failed · " + str(status))
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
   if gApp.smokeMode == "--smoke-queue" then
     if gInference.pending.len() > 0 then _startNextTurn() return end if
     result = try(_checkQueueSmoke())
@@ -3774,6 +4229,7 @@ function _poll()
     if gApp.smokeMode == "--smoke-generate" and tail is not void and tail.kind == "generated" then
       _showHistory()
       if not strings.contains(gApp.transcript, tail.text) then gApp.transcript = "Generator history failed" end if
+      if turn.playSpeech and (turn.audioStatus == "" or tail.result != "") then gApp.transcript = "Playback failed" + tail.result end if
     end if
     if gApp.smokeMode == "--smoke-cancel" then
       gApp.smokeMode = "--smoke"
@@ -3986,9 +4442,73 @@ function _openChat(path)
   return true
 end function
 
+function _syncSpeechSettings()
+  global gWorkspace, gVoice, gReadReplies, gReadDuring
+  index = 3
+  if gWorkspace.speechVoice != "random" then index = toNumber(gWorkspace.speechVoice) - 1 end if
+  SendMessageW(gVoice, CB_SETCURSEL, index, 0)
+  checked = 0
+  if gWorkspace.readReplies then checked = 1 end if
+  SendMessageW(gReadReplies, BM_SETCHECK, checked, 0)
+  checked = 0
+  if gWorkspace.readDuringReply then checked = 1 end if
+  SendMessageW(gReadDuring, BM_SETCHECK, checked, 0)
+  EnableWindow(gReadDuring, gWorkspace.readReplies)
+end function
+
+function _saveSpeechSettings()
+  global gWorkspace, gVoice, gReadReplies, gReadDuring
+  index = SendMessageW(gVoice, CB_GETCURSEL, 0, 0)
+  if index < 0 or index > 3 then return end if
+  previous = gWorkspace.speechVoice
+  enabled = gWorkspace.readReplies
+  during = gWorkspace.readDuringReply
+  gWorkspace.speechVoice = str(index + 1)
+  if index == 3 then gWorkspace.speechVoice = "random" end if
+  gWorkspace.readReplies = SendMessageW(gReadReplies, BM_GETCHECK, 0, 0) == 1
+  gWorkspace.readDuringReply = SendMessageW(gReadDuring, BM_GETCHECK, 0, 0) == 1
+  EnableWindow(gReadDuring, gWorkspace.readReplies)
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then
+    gWorkspace.speechVoice = previous
+    gWorkspace.readReplies = enabled
+    gWorkspace.readDuringReply = during
+    _syncSpeechSettings()
+    _error(saved.message)
+  else _settingsStatus("Sprachausgabe gespeichert. Gilt ab der nächsten Anfrage.") end if
+end function
+
 function _command(id)
   global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
+  global gSpeechInput
   if id == 0 then return end if
+  if id == ID_DICTATE or id == ID_VOICE_CHAT then
+    result = void
+    if not _speechActive() then result = try(_startSpeech(id == ID_VOICE_CHAT))
+    else if gSpeechInput.recorder is not void and gSpeechInput.voiceTurn == (id == ID_VOICE_CHAT) then
+      result = try(_finishSpeech(true))
+    end if
+    if typeof(result) == "error" then _status(result.message) end if
+    return
+  end if
+  if _speechActive() then
+    if id == ID_STOP then
+      result = try(_cancelSpeech())
+      if typeof(result) == "error" then _status(result.message) end if
+    end if
+    return
+  end if
+  if id == ID_ASR_MODEL or id == ID_ASR_PROJECTOR then
+    result = try(_chooseSpeechInput(id))
+    if typeof(result) == "error" then _settingsStatus(result.message) end if
+    return
+  end if
+  if id == ID_VOICE or id == ID_READ_REPLIES or id == ID_READ_DURING then _saveSpeechSettings() return end if
+  if id == ID_READ_LAST then
+    read = try(_readLastAnswer())
+    if typeof(read) == "error" then _status(read.message) end if
+    return
+  end if
   if id == ID_STOP then _stopSelectedTurn() return end if
   if id == ID_PROJECT_LIST then
     selected = try(_selectProject())
@@ -4236,7 +4756,7 @@ function _command(id)
 end function
 
 function _wndproc(hwnd, message, wParam, lParam)
-  global gApp, gHub, gGdiToken, gNav, gInference
+  global gApp, gHub, gGdiToken, gNav, gInference, gSpeechInput
   if message == WM_CREATE then _buildControls(hwnd) return 0 end if
   if message == WM_SIZE then _layout() return 0 end if
   if message == WM_PAINT then _paint() return 0 end if
@@ -4251,7 +4771,7 @@ function _wndproc(hwnd, message, wParam, lParam)
   end if
   if message == WM_MEASUREITEM then _measureCombo(lParam) return 1 end if
   if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
-  if message == WM_CONTEXTMENU and wParam == gNav.chatList then
+  if message == WM_CONTEXTMENU and wParam == gNav.chatList and not _speechActive() then
     result = try(_showChatContextMenu(lParam))
     if typeof(result) == "error" then _error(result.message) _refreshSidebar() end if
     return 0
@@ -4263,21 +4783,31 @@ function _wndproc(hwnd, message, wParam, lParam)
       if notification == EN_CHANGE then _invalidateHubPreview() end if
     else if id == ID_CHAT_FILTER then
       if notification == EN_CHANGE then _refreshSidebar() end if
-    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
+    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
       if notification == 1 then _command(id) end if
     else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
       if notification == 1 then _command(id) end if
     else _command(id) end if
     return 0
   end if
-  if message == WM_TIMER then _pollHub() _poll() return 0 end if
+  if message == WM_TIMER then
+    _pollHub()
+    if not gApp.closing or gApp.worker is not void then _poll() end if
+    if _speechActive() then _pollSpeech() end if
+    return 0
+  end if
   if message == WM_CLOSE then
     gInference.pending.clear()
+    if gSpeechInput.recorder is not void then result = try(_cancelSpeech()) end if
     if gApp.worker is not void then
       gApp.closing = true
-      gApp.worker.Stop()
+      _cancelRunning()
       if gHub.downloading then gHub.worker.Stop() end if
       _status("Beenden nach Abbruch ...")
+    else if _speechActive() then
+      gApp.closing = true
+      _cancelSpeech()
+      if gHub.downloading then gHub.worker.Stop() end if
     else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
     else
       archived = try(_autosaveChat())
@@ -4316,7 +4846,8 @@ function _profileForLaunch(settings)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi
+  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring
+  global gSpeechInput
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -4337,7 +4868,7 @@ function main(args)
       smokeMode = args[0]
       smokeOutput = args[1]
     else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" then
-      if len(args) != 3 then return 2 end if
+      if len(args) != 3 and not (len(args) == 4 and args[0] == "--smoke-generate" and args[1] == "drama3" and args[3] == "--play") then return 2 end if
       smokeMode = args[0]
       smokeMediaPath = args[1]
       smokeOutput = args[2]
@@ -4365,12 +4896,12 @@ function main(args)
       smokeMode = "--smoke-layout"
       smokeOutput = args[1]
       if len(args) == 3 then smokeMediaPath = args[2] end if
-    else if args[0] == "--smoke" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-queue" or args[0] == "--smoke-remote" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
+    else if args[0] == "--smoke" or args[0] == "--smoke-read" or args[0] == "--smoke-live-read" or args[0] == "--smoke-tool" or args[0] == "--smoke-cancel" or args[0] == "--smoke-save-load" or args[0] == "--smoke-queue" or args[0] == "--smoke-remote" or args[0] == "--smoke-image" or args[0] == "--smoke-audio" or args[0] == "--smoke-settings" then
       smokeMode = args[0]
       if (smokeMode == "--smoke-image" or smokeMode == "--smoke-audio") and len(args) != 5 then return 2 end if
       if smokeMode == "--smoke-save-load" and len(args) != 4 then return 2 end if
       if (smokeMode == "--smoke-settings" or smokeMode == "--smoke-remote") and len(args) != 3 then return 2 end if
-      if (smokeMode == "--smoke" or smokeMode == "--smoke-tool" or smokeMode == "--smoke-cancel" or smokeMode == "--smoke-queue") and len(args) != 3 then return 2 end if
+      if (smokeMode == "--smoke" or smokeMode == "--smoke-read" or smokeMode == "--smoke-live-read" or smokeMode == "--smoke-tool" or smokeMode == "--smoke-cancel" or smokeMode == "--smoke-queue") and len(args) != 3 then return 2 end if
       settings.modelPath = args[1]
       smokeOutput = args[2]
       if smokeMode == "--smoke-save-load" then smokeChatPath = args[3] end if
@@ -4439,6 +4970,7 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
+  gSpeechInput = SpeechInput(0, 0, 0, 0, void, void, void, false)
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
@@ -4623,7 +5155,13 @@ function main(args)
       SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
       _command(ID_CHAT_MODEL)
       if _selectedGenerator() is void or not IsWindowVisible(gOutputFolder) or IsWindowVisible(gApp.imageButton) then DestroyWindow(hwnd) return 1 end if
-      SetWindowTextW(gApp.inputEdit, "A little red fox in the snow.")
+      if IsWindowVisible(gLiveSpeech) != (smokeMediaPath == "drama3") then DestroyWindow(hwnd) return 1 end if
+      if smokeMediaPath == "drama3" then
+        if SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) != 1 then DestroyWindow(hwnd) return 1 end if
+        if len(args) == 3 then SendMessageW(gLiveSpeech, BM_SETCHECK, 0, 0) end if
+      end if
+      if smokeMediaPath == "drama3" and len(args) == 4 then SetWindowTextW(gApp.inputEdit, "Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.")
+      else SetWindowTextW(gApp.inputEdit, "A little red fox in the snow.") end if
       _send()
       if gApp.worker is void then DestroyWindow(hwnd) return 1 end if
     else if smokeMode == "--smoke-remote" then
@@ -4648,6 +5186,28 @@ function main(args)
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
       prompt = "Say only the word sunrise."
+      if smokeMode == "--smoke-read" or smokeMode == "--smoke-live-read" then
+        _toggleDrawer()
+        _selectDrawerPage(5)
+        SendMessageW(gVoice, CB_SETCURSEL, 1, 0)
+        _command(ID_VOICE)
+        SendMessageW(gReadReplies, BM_SETCHECK, 1, 0)
+        _command(ID_READ_REPLIES)
+        early = smokeMode == "--smoke-live-read"
+        if early then
+          SendMessageW(gReadDuring, BM_SETCHECK, 1, 0)
+          _command(ID_READ_DURING)
+        end if
+        restored = try(projects.Workspace.load())
+        if not IsWindowVisible(gVoice) or not IsWindowVisible(gReadReplies) or typeof(restored) == "error" or not restored.readReplies or restored.speechVoice != "2" or restored.readDuringReply != early or not IsWindowVisible(gReadDuring) then
+          fs.writeAllText(smokeOutput, "speech settings failed")
+          DestroyWindow(hwnd)
+          return 1
+        end if
+        _toggleDrawer()
+        prompt = "Antworte nur mit dem Satz: Der Leuchtturm steht am Meer."
+        if early then prompt = "Repeat exactly these two sentences: Hello world. Here comes the sun." end if
+      end if
       if smokeMode == "--smoke-file-chat" then
         attached = try(_attachFile(smokeMediaPath))
         if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if

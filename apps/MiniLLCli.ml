@@ -3,8 +3,12 @@
 import std.llm_chat as chat
 import std.llm_settings as cfg
 import std.llm_generation as generation
+import std.llm_playback as playback
+import std.llm_narration as narration
+import std.llm_transcription as transcription
 import std.string as strings
 import std.time as clock
+import std.threading as threads
 
 #if TARGET_OS == "windows"
 extern function _writeStdout(fd as i32, text as cstr, count as u32) from "ucrtbase.dll" symbol "_write" returns i32
@@ -24,7 +28,9 @@ function _usage()
   print "       MiniLLCli --check-generators"
   print "       MiniLLCli --generate sd35|sd35-int8|flux3|flux3-int8|drama3 --prompt TEXT --output FILE.png|FILE.wav"
   print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
-  print "       Images: [--width N] [--height N] [--steps N] [--count N]  Speech: [--cpu-expert-layers N]"
+  print "       Images: [--width N] [--height N] [--steps N] [--count N]  Speech: [--cpu-expert-layers N] [--prompt MORE_TEXT]..."
+  print "       Add --play for live speech playback. Voices: --voice 1|2|3|random"
+  print "       MiniLLCli --transcribe FILE --model ASR.gguf --projector AUDIO.gguf [--backend auto|vulkan|cuda|opencl]"
   print "       MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
   print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
@@ -33,22 +39,54 @@ function _usage()
   print "       [--reasoning auto|off|on|low|medium|high] (off/on: Qwen3, Qwen3.5 and Qwen3.8)"
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
   print "       [--projector FILE.gguf] [--chat-profile auto|qwen3|qwen35|qwen25|chatml|llama3|qwen3asr|harmony|mistral]"
-  print "       [--context-overflow drop_oldest|summarize|error]"
+  print "       [--context-overflow drop_oldest|summarize|error] [--read-aloud|--read-aloud-live] [--voice 1|2|3|random]"
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
   print "         /system TEXT, /reasoning MODE"
 end function
 
-function _generate(args)
+function _transcribe(args)
   if len(args) < 2 or len(args) % 2 != 0 then _usage() return 2 end if
+  model = ""
+  projector = ""
+  backend = "auto"
+  if len(args) > 2 then
+    for i = 1 to (len(args) div 2) - 1
+      option = args[i * 2]
+      value = args[i * 2 + 1]
+      if option == "--model" then model = value
+      else if option == "--projector" then projector = value
+      else if option == "--backend" then backend = value
+      else print "Unknown transcription option: " + option return 2 end if
+    end for
+  end if
+  if model == "" or projector == "" then _usage() return 2 end if
+  result = try(transcription.transcribe(model, projector, args[1], backend))
+  if typeof(result) == "error" then print result.message return 1 end if
+  print result
+  return 0
+end function
+
+function _generate(args)
+  if len(args) < 2 then _usage() return 2 end if
   job = try(generation.Request.create(args[1], "", ""))
   if typeof(job) == "error" then print job.message return 2 end if
   image = job.model.extension == ".png"
   count = 1
+  speech = []
+  play = false
   i = 2
   while i < len(args)
     option = args[i]
+    if option == "--play" and not image then
+      play = true
+      i += 1
+      continue
+    end if
+    if i + 1 >= len(args) then _usage() return 2 end if
     value = args[i + 1]
-    if option == "--prompt" then job.prompt = value
+    if option == "--prompt" then
+      job.prompt = value
+      if not image then speech = speech + [value] end if
     else if option == "--output" then job.output = value
     else if option == "--seed" then job.seed = toNumber(value)
     else if option == "--backend" then job.backend = value
@@ -57,6 +95,7 @@ function _generate(args)
     else if image and option == "--height" then job.height = toNumber(value)
     else if image and option == "--steps" then job.steps = toNumber(value)
     else if image and option == "--count" then count = toNumber(value)
+    else if not image and option == "--voice" then job.voice = value
     else if not image and option == "--cpu-expert-layers" then job.cpuExpertLayers = toNumber(value)
     else print "Invalid option for " + job.model.name + ": " + option return 2 end if
     i += 2
@@ -64,30 +103,41 @@ function _generate(args)
   checked = try(job.validate())
   if typeof(checked) == "error" then print checked.message return 2 end if
   if typeof(count) != "int" or count < 1 then print "Expected a positive image count" return 2 end if
+  if not image then count = len(speech) end if
   print "Generating with " + job.model.name
-  if count > 1 then
-    session = generation.ImageSession.create()
-    initial = job.seed
-    stem = strings.substr(job.output, 0, len(job.output) - 4)
-    for index = 0 to count - 1
-      if index > 0 then job.output = stem + "-" + str(index + 1) + ".png" end if
-      if initial >= 0 then job.seed = (initial + index) & 0x7FFFFFFF end if
-      start = clock.ticks()
-      output = try(job.runIn(session))
-      if typeof(output) == "error" then session.close() print output.message return 1 end if
-      print "Saved " + output + " (" + str(clock.ticks() - start) + " ms)"
-    end for
-    session.close()
-    return 0
-  end if
-  output = try(job.run())
-  if typeof(output) == "error" then print output.message return 1 end if
-  print "Saved " + output
+  session = void
+  if count > 1 then session = generation.ImageSession.create() end if
+  initial = job.seed
+  stem = strings.substr(job.output, 0, len(job.output) - 4)
+  for index = 0 to count - 1
+    if index > 0 then job.output = stem + "-" + str(index + 1) + job.model.extension end if
+    if not image then job.prompt = speech[index] end if
+    if image and initial >= 0 then job.seed = (initial + index) & 0x7FFFFFFF end if
+    player = void
+    if play then player = playback.Player.create() end if
+    start = clock.ticks()
+    output = try(job.runWithOutput(session, player, void))
+    if typeof(output) == "error" then
+      if player is not void then player.close(true, void) end if
+      if session is not void then session.close() end if
+      print output.message
+      return 1
+    end if
+    timing = ""
+    if count > 1 or play then timing = " (" + str(clock.ticks() - start) + " ms)" end if
+    print "Saved " + output + timing
+    if player is not void then
+      player.close(false, void)
+      if player.failure != "" then print "Playback unavailable: " + player.failure
+      else print "First PCM queued after " + str(player.first - start) + " ms, buffer underruns: " + str(player.gaps) end if
+    end if
+  end for
+  if session is not void then session.close() end if
   return 0
 end function
 
 function _setOption(settings, option, value)
-  if option == "--model" then settings.modelPath = value return true end if
+  if option == "--cpu" then settings.backend = "cpu" settings.requireGpu = false settings.gpuLayers = 0 return true end if
   if option == "--projector" then settings.projectorPath = value return true end if
   if option == "--chat-profile" then settings.chatProfile = value return true end if
   if option == "--context-overflow" then settings.contextOverflow = value return true end if
@@ -111,6 +161,44 @@ function _setOption(settings, option, value)
   return false
 end function
 
+function _chatSettings(path, modelPath, options)
+  settings = cfg.Settings.defaults()
+  if path != "" then
+    settings = try(cfg.Settings.load(path))
+    if typeof(settings) == "error" then return settings end if
+  end if
+  if modelPath is not void then settings.modelPath = modelPath end if
+  for each option in options
+    if not _setOption(settings, option[0], option[1]) then return error(1, "Unknown option: " + option[0]) end if
+  end for
+  checked = try(settings.validate())
+  if typeof(checked) == "error" then return checked end if
+  return settings
+end function
+
+// The audio model needs most of the GPU. Keep chat history and tools in
+// memory while its weights are unloaded, then resume on the next prompt.
+function _readReply(conversation, answer, voice)
+  parts = narration.passages(answer)
+  if len(parts) == 0 then return conversation end if
+  unload = conversation.profile != "remote" and conversation.settings.backend != "cpu"
+  if unload then conversation.close() end if
+  session = generation.ImageSession.create()
+  player = playback.Player.create()
+  player.required = true
+  result = try(narration.speak(session, parts, voice, player, void))
+  player.close(typeof(result) == "error", void)
+  session.close()
+  if typeof(result) == "error" then print "Speech failed: " + result.message
+  else if player.failure != "" then print "Playback unavailable: " + player.failure end if
+  if not unload then return conversation end if
+  reopened = chat.Chat.open(conversation.settings)
+  reopened.messages = conversation.messages
+  reopened.summary = conversation.summary
+  reopened.tools = conversation.tools
+  return reopened
+end function
+
 function main(args)
   if len(args) == 1 and args[0] == "--check-generators" then
     result = try(generation.checkDevice())
@@ -131,33 +219,43 @@ function main(args)
     return 0
   end if
   if len(args) > 0 and args[0] == "--generate" then return _generate(args) end if
+  if len(args) > 0 and args[0] == "--transcribe" then return _transcribe(args) end if
   settingsPath = ""
-  for i = 0 to len(args) - 1
-    if args[i] == "--settings" then
-      if i + 1 >= len(args) then _usage() return 2 end if
-      settingsPath = args[i + 1]
-    end if
-  end for
-  settings = cfg.Settings.defaults()
-  if len(settingsPath) > 0 then
-    settings = try(cfg.Settings.load(settingsPath))
-    if typeof(settings) == "error" then print settings.message return 2 end if
-  end if
   demoTools = false
+  readAloud = false
+  readDuring = false
+  voice = ""
+  modelPath = void
+  options = []
   i = 0
   while i < len(args)
     option = args[i]
     if option == "--help" then _usage() return 0 end if
     if option == "--demo-tools" then demoTools = true i = i + 1
-    else if option == "--cpu" then settings.backend = "cpu" settings.requireGpu = false settings.gpuLayers = 0 i = i + 1
-    else if option == "--settings" then i = i + 2
+    else if option == "--read-aloud" then readAloud = true i = i + 1
+    else if option == "--read-aloud-live" then readAloud = true readDuring = true i = i + 1
+    else if option == "--cpu" then options = options + [[option, void]] i = i + 1
     else
-      if i + 1 >= len(args) or not _setOption(settings, option, args[i + 1]) then _usage() return 2 end if
+      if i + 1 >= len(args) then _usage() return 2 end if
+      value = args[i + 1]
+      if option == "--settings" then settingsPath = value
+      else if option == "--voice" then voice = value
+      else if option == "--model" then modelPath = value
+      else options = options + [[option, value]]
+      end if
       i = i + 2
     end if
   end while
-  checked = try(settings.validate())
-  if typeof(checked) == "error" then print checked.message return 2 end if
+  if readAloud then
+    if voice == "" then voice = "1" end if
+    if voice != "1" and voice != "2" and voice != "3" and voice != "random" then print "Choose voice 1, 2, 3 or random." return 2 end if
+    if not generation.available() or generation.find("drama3").missing(generation.directory()) != "" then
+      print "Reading replies requires a GPU build and the Drama 3 model."
+      return 2
+    end if
+  else if voice != "" then print "Use --voice with --read-aloud, --read-aloud-live or --generate drama3." return 2 end if
+  settings = try(_chatSettings(settingsPath, modelPath, options))
+  if typeof(settings) == "error" then print settings.message return 2 end if
   conversation = try(chat.Chat.open(settings))
   if typeof(conversation) == "error" then print conversation.message return 1 end if
   tool = void
@@ -168,6 +266,7 @@ function main(args)
     if typeof(added) == "error" then print added.message conversation.close() return 1 end if
   end if
   agent = chat.Agent.create(conversation)
+  speechSession = generation.ImageSession.create()
   print "MiniLang chat on " + conversation.model.device + " (" + conversation.profile + "). /reset clears history; /exit quits."
   print "Execution backend " + conversation.session.executionBackend()
   if demoTools then print "Demo tool: add_numbers(a, b)" end if
@@ -196,6 +295,7 @@ function main(args)
       continue
     end if
     if strings.startsWith(line, "/load ") then
+      speechSession.close()
       loaded = try(chat.Chat.load(settings, strings.trim(strings.substr(line, 6, len(line) - 6))))
       if typeof(loaded) == "error" then print "error: " + loaded.message
       else
@@ -232,7 +332,16 @@ function main(args)
       end if
       if mediaPath == "" then print "error: missing media path" continue end if
     end if
-    if demoTools or conversation.profile == "qwen3" then
+    reply = ""
+    reader = void
+    if demoTools or conversation.profile == "qwen3" or (readDuring and conversation.profile != "qwen3asr") then
+      if readDuring and conversation.profile != "qwen3asr" then
+        signal = threads.Event.new(true, false)
+        player = playback.Player.create()
+        launched = try(narration.LiveReader.start(conversation, speechSession, voice, signal, player, player))
+        if typeof(launched) == "error" then signal.close() print launched.message
+        else reader = launched end if
+      end if
       started = void
       if mediaPath == "" then started = try(agent.beginStream(question))
       else started = try(agent.beginMediaStream(question, mediaPath)) end if
@@ -243,8 +352,11 @@ function main(args)
         while true
           event = try(agent.nextEvent())
           if typeof(event) == "error" then print "error: " + event.message break end if
-          if event.kind == "done" then lastStats = event.response.stats print "" break end if
-          if event.kind == "text" then _writeStdout(1, event.text, len(event.text)) end if
+          if event.kind == "done" then lastStats = event.response.stats reply = event.response.text print "" break end if
+          if event.kind == "text" then
+            _writeStdout(1, event.text, len(event.text))
+            if reader is not void then reader.push(event.text) end if
+          end if
           if event.kind == "tool_call" then print "\n[tool call: " + event.call.name + "]" end if
           if event.kind == "tool_result" then print "[tool result: " + event.result + "]" end if
         end while
@@ -276,10 +388,29 @@ function main(args)
         if awaitingAsrText and len(asrPrefix) > 0 then _writeStdout(1, asrPrefix, len(asrPrefix)) end if
         print ""
         completed = try(conversation.streamResponse())
-        if typeof(completed) != "error" then print "Last answer: " + chat.formatTokenRate(chat.tokensPerSecond(completed.stats)) + " tok/s" end if
+        if typeof(completed) != "error" then
+          reply = completed.text
+          print "Last answer: " + chat.formatTokenRate(chat.tokensPerSecond(completed.stats)) + " tok/s"
+        end if
       end if
     end if
+    if reader is not void then
+      spoken = try(reader.finish(reply != ""))
+      reader.signal.close()
+      if typeof(spoken) == "error" and reply != "" then
+        print "Live speech: " + spoken.message
+        if reader.player.queued != 0 or reader.player.failure != "" then reply = "" end if
+      else reply = "" end if
+    end if
+    if readAloud and reply != "" then
+      speechSession.close()
+      resumed = try(_readReply(conversation, reply, voice))
+      if typeof(resumed) == "error" then print resumed.message conversation.close() return 1 end if
+      conversation = resumed
+      agent = chat.Agent.create(conversation)
+    end if
   end while
+  speechSession.close()
   conversation.close()
   return 0
 end function

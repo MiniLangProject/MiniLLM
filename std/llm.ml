@@ -204,6 +204,13 @@ struct Session
     return this.handle.addMedia(path)
   end function
 
+  /// Attach up to 30 seconds of normalized mono samples at 16 kHz.
+  function addAudioSamples(samples)
+    if this.closed then return _error("session is closed") end if
+    if typeof(samples) != "array" or len(samples) < 1 or len(samples) > 480000 then return _error("expected 1..480000 audio samples") end if
+    return this.handle.addAudioSamples(samples)
+  end function
+
   function close()
     if this.closed then return true end if
     handle = this.handle

@@ -141,6 +141,23 @@ function _wave(g, src, n)
   return g.read(dst, n * 2)
 end function
 
+// The transformer and convolutions are causal. Keep the attention prefix,
+// but only upsample enough history to cover the two seven-tap filters and
+// the same 16-frame overlap as the full decoder. Emit only new PCM.
+function decodeChunk(g, frames, first)
+  n = len(frames)
+  count = n - first
+  history = math.min(first, 16)
+  start = math.max(0, first - history - 5)
+  mark = g.top
+  x = _post(g, _codes(g, frames), n)
+  x = _upsample(g, x + start * 1024, n - start, QUANT + "upsample.0.")
+  x = _upsample(g, x, (n - start) * 2, QUANT + "upsample.1.")
+  part = _wave(g, x + (first - history - start) * 4096, (count + history) * 4)
+  g.top = mark
+  return slice(part, history * 4096, count * 4096)
+end function
+
 function decode(g, frames)
   n = len(frames)
   x = _post(g, _codes(g, frames), n)

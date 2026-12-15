@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
   [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3', 'all')]
-  [string]$Model = 'all'
+  [string]$Model = 'all',
+  [switch]$Play
 )
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -14,7 +15,9 @@ try {
   foreach ($key in $models) {
     $env:APPDATA = [IO.Directory]::CreateDirectory((Join-Path $root $key)).FullName
     $log = Join-Path $env:APPDATA 'result.txt'
-    $process = Start-Process -FilePath $gui -WindowStyle Hidden -Wait -PassThru -ArgumentList @('--smoke-generate', $key, ('"' + $log + '"'))
+    $options = @('--smoke-generate', $key, ('"' + $log + '"'))
+    if ($Play -and $key -eq 'drama3') { $options += '--play' }
+    $process = Start-Process -FilePath $gui -WindowStyle Hidden -Wait -PassThru -ArgumentList $options
     if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $log)) {
       throw "$key failed to start. Check the build and run setup-generators.ps1 -Model $key."
     }
