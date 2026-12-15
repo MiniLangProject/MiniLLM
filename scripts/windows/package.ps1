@@ -18,6 +18,9 @@ try {
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLCli.exe') -Destination $target
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLMGui.exe') -Destination $target
   Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $target 'MINILLM_LICENSE')
+  New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repo 'scripts/generators.csv') -Destination (Join-Path $target 'scripts')
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-generators.ps1') -Destination (Join-Path $target 'scripts/windows')
   @'
 Place a GGUF model outside this package, then run the desktop chat:
   .\MiniLLMGui.exe C:\path\to\model.gguf
@@ -30,6 +33,10 @@ For terminal chat, run:
   .\MiniLLCli.exe --model C:\path\to\model.gguf
 For image or audio input in the GUI, select a matching projector before loading the model.
 In the CLI, also pass --projector C:\path\to\mmproj.gguf.
+This GPU build also requires the system OpenCL loader.
+Local image and speech generation uses the GPU OpenCL driver and optional model files.
+Run .\scripts\windows\setup-generators.ps1 -Model flux3 (or sd35, drama3, all).
+Choose a generator in a new chat or run .\MiniLLCli.exe --help for CLI options.
 Model weights are distributed separately under their own licenses.
 See MINILLM_LICENSE.
 '@ | Set-Content -LiteralPath (Join-Path $target 'README.txt') -Encoding ascii

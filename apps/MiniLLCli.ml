@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Interactive local GGUF chat. Inference and tool handlers run in this process.
+// In-process GGUF chat and optional local image and speech generators.
 import std.llm_chat as chat
 import std.llm_settings as cfg
+import std.llm_generation as generation
 import std.string as strings
 
 #if TARGET_OS == "windows"
@@ -18,7 +19,11 @@ function _addNumbers(call)
 end function
 
 function _usage()
-  print "usage: MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
+  print "usage: MiniLLCli --list-generators"
+  print "       MiniLLCli --generate sd35|flux3|drama3 --prompt TEXT --output FILE.png|FILE.wav"
+  print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
+  print "       Images: [--width N] [--height N] [--steps N]  Speech: [--cpu-expert-layers N]"
+  print "       MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
   print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
   print "       --max-tokens 0 disables the fixed output limit (default)"
@@ -29,6 +34,36 @@ function _usage()
   print "       [--context-overflow drop_oldest|summarize|error]"
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
   print "         /system TEXT, /reasoning MODE"
+end function
+
+function _generate(args)
+  if len(args) < 2 or len(args) % 2 != 0 then _usage() return 2 end if
+  job = try(generation.Request.create(args[1], "", ""))
+  if typeof(job) == "error" then print job.message return 2 end if
+  image = job.model.extension == ".png"
+  i = 2
+  while i < len(args)
+    option = args[i]
+    value = args[i + 1]
+    if option == "--prompt" then job.prompt = value
+    else if option == "--output" then job.output = value
+    else if option == "--seed" then job.seed = toNumber(value)
+    else if option == "--backend" then job.backend = value
+    else if option == "--timeout-ms" then job.timeoutMs = toNumber(value)
+    else if image and option == "--width" then job.width = toNumber(value)
+    else if image and option == "--height" then job.height = toNumber(value)
+    else if image and option == "--steps" then job.steps = toNumber(value)
+    else if not image and option == "--cpu-expert-layers" then job.cpuExpertLayers = toNumber(value)
+    else print "Invalid option for " + job.model.name + ": " + option return 2 end if
+    i += 2
+  end while
+  checked = try(job.validate())
+  if typeof(checked) == "error" then print checked.message return 2 end if
+  print "Generating with " + job.model.name
+  output = try(job.run())
+  if typeof(output) == "error" then print output.message return 1 end if
+  print "Saved " + output
+  return 0
 end function
 
 function _setOption(settings, option, value)
@@ -57,6 +92,19 @@ function _setOption(settings, option, value)
 end function
 
 function main(args)
+  if len(args) == 1 and args[0] == "--list-generators" then
+    root = generation.directory()
+    print "Local generators in " + root
+    for each model in generation.catalog()
+      missing = model.missing(root)
+      status = "installed"
+      if missing != "" then status = "missing " + missing end if
+      if not generation.available() then status = status + " (requires GPU build)" end if
+      print model.key + "  " + model.name + "  " + model.extension + "  " + status
+    end for
+    return 0
+  end if
+  if len(args) > 0 and args[0] == "--generate" then return _generate(args) end if
   settingsPath = ""
   for i = 0 to len(args) - 1
     if args[i] == "--settings" then

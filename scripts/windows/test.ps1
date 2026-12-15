@@ -20,6 +20,16 @@ if ($Backend -ne 'Vulkan') {
   & (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin
 }
 $runtimeOptions = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$generationTest = Join-Path $repo "$outputFolder/llm_generation_smoke.exe"
+& $compiler (Join-Path $repo 'tests/llm_generation_smoke.ml') $generationTest -I $imports --target windows-x64 @runtimeOptions
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation smoke compilation failed.' }
+& $generationTest
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation smoke test failed.' }
+$generationCompute = Join-Path $repo "$outputFolder/llm_generation_compute.exe"
+& $compiler (Join-Path $repo 'tests/llm_generation_compute.ml') $generationCompute -I $imports --target windows-x64 @runtimeOptions
+if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation compute test compilation failed.' }
+& $generationCompute
+if ($LASTEXITCODE -ne 0) { throw 'Generation compute test failed. Check the OpenCL GPU driver.' }
 $cpuBatchTest = Join-Path $repo "$outputFolder/llm_cpu_batch_smoke.exe"
 & $compiler (Join-Path $repo 'tests/llm_cpu_batch_smoke.ml') $cpuBatchTest -I $imports --target windows-x64 @runtimeOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang CPU batch smoke compilation failed.' }

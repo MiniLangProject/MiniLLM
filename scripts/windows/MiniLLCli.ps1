@@ -10,6 +10,11 @@ param(
   [string]$Backend = 'Vulkan',
   [string]$NvrtcBin = '',
   [switch]$CpuOnly,
+  [ValidateSet('flux3', 'sd35', 'drama3')]
+  [string]$Generate,
+  [string]$Prompt,
+  [string]$OutputPath,
+  [switch]$ListGenerators,
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$ChatOptions
 )
@@ -19,7 +24,17 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $exampleJson = [IO.Path]::GetFullPath((Join-Path $repo 'examples/chat.json'))
 $exampleXml = [IO.Path]::GetFullPath((Join-Path $repo 'examples/chat.xml'))
 $usingExampleSettings = $SettingsPath -ne '' -and ([IO.Path]::GetFullPath($SettingsPath) -eq $exampleJson -or [IO.Path]::GetFullPath($SettingsPath) -eq $exampleXml)
-if ($ModelPath -eq '' -and $SettingsPath -eq '') {
+if ($ListGenerators) {
+  $ChatOptions = @('--list-generators')
+} elseif ($Generate) {
+  if (!$Prompt -or !$OutputPath) { throw 'Use -Generate with -Prompt and -OutputPath.' }
+  $ChatOptions = @('--generate', $Generate, '--prompt', $Prompt, '--output', [IO.Path]::GetFullPath($OutputPath)) + $ChatOptions
+}
+$mediaMode = $ChatOptions -and $ChatOptions[0] -in @('--generate', '--list-generators')
+if ($mediaMode -and ($ModelPath -or $ProjectorPath -or $SettingsPath -or $DemoTools)) {
+  throw 'Generator mode cannot be combined with a chat model, projector, chat settings or demo tools.'
+}
+if (!$mediaMode -and $ModelPath -eq '' -and $SettingsPath -eq '') {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
 } elseif ($ModelPath -eq '' -and $usingExampleSettings) {
@@ -35,12 +50,12 @@ if ($SettingsPath -ne '') { $arguments += @('--settings', [IO.Path]::GetFullPath
 if ($ModelPath -ne '') { $arguments += @('--model', [IO.Path]::GetFullPath($ModelPath)) }
 if ($ProjectorPath -ne '') { $arguments += @('--projector', [IO.Path]::GetFullPath($ProjectorPath)) }
 if ($DemoTools) { $arguments += '--demo-tools' }
-if ($CpuOnly) { $arguments += '--cpu' }
+if ($CpuOnly -and !$mediaMode) { $arguments += '--cpu' }
 if ($ChatOptions) { $arguments += $ChatOptions }
 Push-Location $repo
 try {
   & $executable @arguments
-  if ($LASTEXITCODE -ne 0) { throw "MiniLang chat exited with code $LASTEXITCODE." }
+  if ($LASTEXITCODE -ne 0) { throw "MiniLLCli exited with code $LASTEXITCODE." }
 } finally {
   Pop-Location
 }

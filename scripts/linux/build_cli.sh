@@ -23,6 +23,11 @@ esac
 mkdir -p "$imports" "$output"
 cp -R "$compiler_root/std/." "$imports/"
 cp "$repo/std/"*.ml "$imports/"
+awk '
+  BEGIN { printf "package std.llm_generation_source\nfunction source() return \"" }
+  { gsub(/\\/, "\\\\\\\\"); gsub(/"/, "\\\""); printf "%s\\n", $0 }
+  END { print "\" end function" }
+' "$repo/kernels/generation.cl" > "$imports/llm_generation_source.ml"
 
 if [[ "$backend" == opencl ]]; then
   awk '

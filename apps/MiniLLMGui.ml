@@ -22,7 +22,9 @@ import std.llm_access as access
 import std.llm_modules as modules
 import std.llm_json as json
 import std.llm_markdown_rtf as markdown
+import std.llm_generation as generation
 
+extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
 extern function RegisterClassW(definition as bytes) from "user32.dll" returns u16
@@ -181,6 +183,8 @@ const ID_SAVE_MEMORY = 127
 const ID_THEME = 128
 const ID_GENERAL_TAB = 129
 const ID_FILE = 131
+const ID_OPEN_RESULT = 270
+const ID_OUTPUT_FOLDER = 271
 const ID_RIGHTS_TAB = 132
 const ID_MODULES_TAB = 133
 const ID_RIGHTS_SAVE = 134
@@ -490,6 +494,7 @@ struct QueuedTurn
   journal
   modules
   streamResponses
+  generator
 end struct
 
 struct InferenceQueue
@@ -531,6 +536,8 @@ end struct
 gProfiles = void
 gProfileUi = void
 gInference = void
+gOpenResult = 0
+gOutputFolder = 0
 
 function _putPointer(buffer, offset, value)
   rawbytes.writeU32LE(buffer, offset, value & 0xFFFFFFFF)
@@ -691,8 +698,12 @@ function _paint()
     SelectObject(hdc, gSkin.panelBrush)
     RoundRect(hdc, 16, height - 98, 229, height - 28, 18, 18)
     profile = _chatModel(gWorkspace.activeChatId)
+    generator = _selectedGenerator()
     device = "In Einstellungen hinzufügen"
-    if profile is not void then
+    if generator is not void then
+      device = "Bild erzeugen · PNG"
+      if generator.extension == ".wav" then device = "Text vorlesen · WAV" end if
+    else if profile is not void then
       device = "Lokal · " + profile.settings.backend
       if profile.settings.remoteEndpoint != "" then device = profile.settings.remoteModel + " · Remote" end if
     end if
@@ -709,9 +720,15 @@ function _paint()
     if gApp.transcript == "" then
       centerX = 247 + ((mainRight - 247) >> 1)
       centerY = 130 + ((height - 330) >> 1)
-      _drawText(hdc, "Was möchtest du wissen?", 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+      heading = "Was möchtest du wissen?"
       hint = "Wähle links ein Modell und sende eine Nachricht."
-      if profile is void then hint = "Lege in den Einstellungen ein lokales oder ein Remote-Modell an." end if
+      if profile is void then hint = "Wähle links einen Generator oder richte ein Chatmodell in den Einstellungen ein." end if
+      if generator is not void then
+        heading = generator.name
+        hint = "Beschreibe dein Bild. Jede Nachricht erzeugt ein neues PNG."
+        if generator.extension == ".wav" then hint = "Gib den Sprechtext ein. Mit [laughs] oder [whispers] steuerst du den Vortrag." end if
+      end if
+      _drawText(hdc, heading, 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
       _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
     end if
     chatWidth = mainRight - 247 - 56
@@ -1704,6 +1721,7 @@ function _showSettings()
 end function
 
 function _buildControls(hwnd)
+  global gOpenResult, gOutputFolder
   global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
@@ -1728,6 +1746,8 @@ function _buildControls(hwnd)
   gApp.imageButton = _control("BUTTON", "+ Bild", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 84, 30, ID_IMAGE)
   gApp.audioButton = _control("BUTTON", "+ Audio", WS_TABSTOP | BS_OWNERDRAW, 390, 710, 84, 30, ID_AUDIO)
   gApp.fileButton = _control("BUTTON", "+ Datei", WS_TABSTOP | BS_OWNERDRAW, 480, 710, 84, 30, ID_FILE)
+  gOpenResult = _control("BUTTON", "Letzte Datei öffnen", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 162, 30, ID_OPEN_RESULT)
+  gOutputFolder = _control("BUTTON", "Ordner", WS_TABSTOP | BS_OWNERDRAW, 470, 710, 96, 30, ID_OUTPUT_FOLDER)
   gPendingLabel = _control("STATIC", "", 0, 300, 600, 650, 22, 0)
   gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
   gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
@@ -1935,6 +1955,7 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
+  global gOpenResult, gOutputFolder
   global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
@@ -1965,6 +1986,8 @@ function _layout()
   MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 84, 30, true)
   MoveWindow(gApp.audioButton, contentLeft + 108, height - 91, 84, 30, true)
   MoveWindow(gApp.fileButton, contentLeft + 200, height - 91, 84, 30, true)
+  MoveWindow(gOpenResult, contentLeft + 16, height - 91, 162, 30, true)
+  MoveWindow(gOutputFolder, contentLeft + 186, height - 91, 96, 30, true)
   MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
   MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
@@ -2068,6 +2091,7 @@ function _showDrawerItems()
 end function
 
 function _toggleDrawer()
+  global gOpenResult, gOutputFolder
   global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
@@ -2076,6 +2100,8 @@ function _toggleDrawer()
     ShowWindow(control, showChat)
   end for
   SetWindowTextW(gLayout.drawerButton, "Einstellungen")
+  ShowWindow(gOpenResult, 0)
+  ShowWindow(gOutputFolder, 0)
   if gLayout.drawerOpen then SetWindowTextW(gLayout.drawerButton, "Zurück zum Chat") end if
   _showDrawerItems()
   _layout()
@@ -3035,8 +3061,120 @@ function _setBusy(busy)
   EnableWindow(gApp.audioButton, not busy)
   EnableWindow(gApp.fileButton, not busy)
   if gLayout.drawerOpen then return end if
+  _syncComposer()
   if busy then ShowWindow(gApp.sendButton, 0) ShowWindow(gApp.stopButton, 5)
   else ShowWindow(gApp.stopButton, 0) ShowWindow(gApp.sendButton, 5) end if
+end function
+
+// Generator selections are built in. Imported histories can select a known
+// model ID. The app supplies the local weights and output directory.
+function _generatorById(id)
+  if not strings.startsWith(id, "generator:") then return end if
+  return generation.find(strings.substr(id, 10, len(id) - 10))
+end function
+
+function _selectedGenerator()
+  global gWorkspace, gProfileUi
+  record = gWorkspace.findChat(gWorkspace.activeChatId)
+  if record is not void then return _generatorById(record.modelId) end if
+  return _generatorById(gProfileUi.chosenId)
+end function
+
+function _syncComposer()
+  global gApp, gLayout, gWorkspace, gOpenResult, gOutputFolder
+  if gLayout.drawerOpen or gOpenResult == 0 then return end if
+  generator = _selectedGenerator()
+  chatVisible = 5
+  resultsVisible = 0
+  caption = "Senden  >"
+  if generator is not void then
+    chatVisible = 0
+    resultsVisible = 5
+    caption = "Erzeugen"
+    EnableWindow(gOpenResult, gWorkspace.activeChatId != "" and not gApp.busy)
+  end if
+  SetWindowTextW(gApp.sendButton, caption)
+  for each control in [gApp.imageButton, gApp.audioButton, gApp.fileButton]
+    ShowWindow(control, chatVisible)
+  end for
+  ShowWindow(gOpenResult, resultsVisible)
+  ShowWindow(gOutputFolder, resultsVisible)
+end function
+
+function _generatedDirectory()
+  global gWorkspace
+  folder = paths.join(gWorkspace.root, "Generated")
+  created = try(files.createDirectory(folder))
+  if typeof(created) == "error" then return created end if
+  return folder
+end function
+
+function _generatorJob(generator, text)
+  global gApp
+  if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, "Bitte wähle für Anhänge ein Chatmodell.") end if
+  missing = generator.missing(generation.directory())
+  if missing != "" then return error(1785, "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing) end if
+  folder = try(_generatedDirectory())
+  if typeof(folder) == "error" then return folder end if
+  name = generator.key + "-" + uuid.v4() + generator.extension
+  job = generation.Request.create(generator.key, text, paths.join(folder, name))
+  if gApp.smokeMode == "--smoke-generate" then
+    job.seed = 23
+    if generator.extension == ".png" then
+      job.width = 512
+      job.height = 512
+      job.steps = 8
+    end if
+  end if
+  valid = try(job.validate())
+  if typeof(valid) == "error" then return valid end if
+  return job
+end function
+
+function _openGenerated(lastFile)
+  global gApp, gWorkspace
+  generator = _selectedGenerator()
+  if generator is void then return end if
+  folder = try(_generatedDirectory())
+  if typeof(folder) == "error" then _error(folder.message) return end if
+  target = folder
+  if lastFile then
+    history = try(chat.readHistory(gWorkspace.chatPath(gWorkspace.activeChatId)))
+    if typeof(history) == "error" or len(history.messages) == 0 then _status("Noch keine Ausgabe vorhanden.") return end if
+    last = history.messages[len(history.messages) - 1]
+    if last.role != "assistant" or len(last.filePaths) != 1 then _status("Keine Ausgabedatei gefunden.") return end if
+    target = last.filePaths[0]
+    prefix = paths.join(folder, generator.key + "-")
+    if not strings.startsWith(target, prefix) or len(target) != len(prefix) + 36 + len(generator.extension) or not strings.endsWith(target, generator.extension) or not uuid.isValid(strings.substr(target, len(prefix), 36)) or not fs.isFile(target) then
+      _error("Die Datei fehlt im Ausgabeordner.")
+      return
+    end if
+  end if
+  if ShellExecuteW(gApp.hwnd, "open", target, 0, 0, 1) <= 32 then _error("Öffnen fehlgeschlagen: " + target) end if
+end function
+
+function _saveGenerated(turn)
+  global gWorkspace
+  path = gWorkspace.chatPath(turn.chatId)
+  job = turn.generator
+  modelId = "generator:" + job.model.key
+  history = chat.SavedHistory(modelId, "generation", "", [])
+  if fs.isFile(path) then
+    history = try(chat.readHistory(path))
+    if typeof(history) == "error" then return history end if
+    if history.profile != "generation" or history.modelPath != modelId then return error(1785, "Unpassender Generator im Verlauf.") end if
+  end if
+  user = chat.Message("user", job.prompt, [], job.prompt, [])
+  reply = chat.Message("assistant", job.model.name, [], job.model.name, [job.output])
+  history.messages = history.messages + [user, reply]
+  return history.save(path)
+end function
+
+function _appendGenerated(path)
+  kind = "audio"
+  if _isImageFile(path) then kind = "image" end if
+  _appendAttachment(path, kind)
+  _append(path + "\r\n\r\n")
 end function
 
 function _loadModel()
@@ -3160,8 +3298,22 @@ function _prepareTurn(turn)
 end function
 
 function _worker(request)
+  global gApp, gInference
   turn = request[0]
   events = request[1]
+  if turn.generator is not void then
+    // Chat turns are already saved by _poll. Free their GPU allocations first.
+    if gApp.conversation is not void then gApp.conversation.close() end if
+    gApp.conversation = void
+    gApp.agent = void
+    gInference.boundChatId = ""
+    gInference.modelKey = ""
+    result = try(turn.generator.run())
+    if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, void, void))
+    else if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
+    else events.Send(chat.AgentEvent("error", result.message, void, void, void)) end if
+    return true
+  end if
   agent = try(_prepareTurn(turn))
   if typeof(agent) == "error" then events.Send(chat.AgentEvent("error", agent.message, void, void, void)) return agent end if
   if threadStopRequested() then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
@@ -3192,10 +3344,18 @@ end function
 function _send()
   global gApp, gWorkspace, gInference, gInstalledModules
   if gApp.busy or gApp.closing then return end if
-  settings = try(_activeModelSettings())
-  if typeof(settings) == "error" then _error(settings.message) return end if
   text = strings.trim(_readText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
+  generator = _selectedGenerator()
+  settings = void
+  job = void
+  if generator is not void then
+    job = try(_generatorJob(generator, text))
+    if typeof(job) == "error" then _error(job.message) return end if
+  else
+    settings = try(_activeModelSettings())
+    if typeof(settings) == "error" then _error(settings.message) return end if
+  end if
   if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error("Anhang nicht gefunden: " + gApp.mediaPath) return end if
   if gApp.filePath != "" and not fs.isFile(gApp.filePath) then _error("Datei nicht gefunden: " + gApp.filePath) return end if
   if text == "" then
@@ -3216,7 +3376,7 @@ function _send()
   if not chat._safeContent(modelText) then _error("Die Nachricht oder Datei enthält reservierte Modell-Steuerzeichen.") return end if
   oldDraft = _draftKey()
   if gWorkspace.activeChatId == "" then
-    if gApp.smokeOutput == "" then
+    if gApp.smokeOutput == "" and job is void then
       savedProfiles = try(_saveProfilesForChat())
       if typeof(savedProfiles) == "error" then _error(savedProfiles.message) return end if
     end if
@@ -3235,7 +3395,7 @@ function _send()
       if typeof(saved) == "error" then record.modelId = "" _error(saved.message) return end if
     end if
   end if
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses)
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
@@ -3249,6 +3409,7 @@ end function
 
 function _defaultModelId()
   global gProfiles, gProfileUi
+  if _generatorById(gProfileUi.chosenId) is not void then return gProfileUi.chosenId end if
   if gProfiles.find(gProfileUi.chosenId) is not void then return gProfileUi.chosenId end if
   return gProfiles.defaultId
 end function
@@ -3282,8 +3443,17 @@ function _syncChatModel()
       if gProfiles.entries[i].id == selected.id then index = i break end if
     end for
   end if
+  generator = _selectedGenerator()
+  if generator is not void then
+    index = len(gProfiles.entries)
+    for each model in generation.catalog()
+      if model.key == generator.key then break end if
+      index += 1
+    end for
+  end if
   SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
-  EnableWindow(gProfileUi.chatCombo, record is void and len(gProfiles.entries) > 0)
+  EnableWindow(gProfileUi.chatCombo, record is void)
+  _syncComposer()
 end function
 
 function _refreshProfiles()
@@ -3301,6 +3471,12 @@ function _refreshProfiles()
     SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, profile.name)
     if profile.id == gProfileUi.editingId then selected = index end if
     index += 1
+  end for
+  for each model in generation.catalog()
+    if not generation.available() then break end if
+    label = model.name
+    if model.key == "sd35" then label = "Stable Diffusion 3.5" end if
+    SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, label)
   end for
   SendMessageW(gProfileUi.listBox, LB_SETCURSEL, selected, 0)
   _syncChatModel()
@@ -3429,7 +3605,7 @@ end function
 function _paintCompleteTurn(turn)
   terminal = turn.journal.get(turn.journal.len() - 1)
   if terminal is void then return end if
-  completed = terminal.kind == "done"
+  completed = terminal.kind == "done" or terminal.kind == "generated"
   if not completed and terminal.kind != "error" and terminal.kind != "cancelled" then return end if
 
   text = sb.StringBuilder.withCapacity(1024)
@@ -3519,6 +3695,7 @@ function _receiveTurnEvent(turn, event)
     record = gWorkspace.findChat(turn.chatId)
     if record is not void then record.lastTokensPerSecond = chat.tokensPerSecond(event.response.stats) end if
     gInference.outcomes.set(turn.chatId, _doneStatus(event.response.stats))
+  else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, "Gespeichert · " + turn.generator.model.name)
   else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
   else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, "Generierung abgebrochen")
   end if
@@ -3554,6 +3731,11 @@ function _poll()
   retryable = gInference.boundChatId != turn.chatId
   tail = turn.journal.get(turn.journal.len() - 1)
   if tail is not void and tail.kind == "error" then retryable = true end if
+  if tail is not void and tail.kind == "generated" then
+    retryable = false
+    persisted = try(_saveGenerated(turn))
+    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Datei erzeugt, Verlauf nicht gespeichert: " + persisted.message) end if
+  end if
   if retryable then _restoreTurnDraft(turn) end if
   if gInference.boundChatId == turn.chatId then
     persisted = try(gApp.conversation.save(gWorkspace.chatPath(turn.chatId)))
@@ -3585,6 +3767,10 @@ function _poll()
     return
   end if
   if gApp.smokeOutput != "" then
+    if gApp.smokeMode == "--smoke-generate" and tail is not void and tail.kind == "generated" then
+      _showHistory()
+      if not strings.contains(gApp.transcript, tail.text) then gApp.transcript = "Generator history failed" end if
+    end if
     if gApp.smokeMode == "--smoke-cancel" then
       gApp.smokeMode = "--smoke"
       SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
@@ -3694,6 +3880,7 @@ function _handleEvent(event)
   global gApp, gWorkspace
   if event.kind == "text" then _appendMarkdown(event.text) return end if
   _finishMarkdown()
+  if event.kind == "generated" then _appendGenerated(event.text) return end if
   if event.kind == "tool_call" then _append("\r\n[Tool: " + event.call.name + "]\r\n") return end if
   if event.kind == "tool_result" then _append("[Ergebnis: " + event.result + "]\r\n") return end if
   if event.kind == "error" then _append("\r\nFehler: " + event.text + "\r\n") _status(event.text) return end if
@@ -3739,7 +3926,12 @@ function _showHistory()
         end if
         _append("\r\n")
       end if
-      if message.role == "assistant" and content != "" then
+      if message.role == "assistant" and history.profile == "generation" then
+        _append("MINILLM\r\n")
+        for each path in message.filePaths
+          _appendGenerated(path)
+        end for
+      else if message.role == "assistant" and content != "" then
         _append("MINILLM\r\n")
         _appendMarkdown(content)
         _finishMarkdown()
@@ -3768,6 +3960,10 @@ function _openChat(path)
   for each profile in gProfiles.entries
     if profile.settings.modelPath == history.modelPath then profileId = profile.id break end if
   end for
+  if history.profile == "generation" then
+    if _generatorById(history.modelPath) is void then return error(1785, "Unbekannter Generator.") end if
+    profileId = history.modelPath
+  end if
   _rememberDraft()
   record = try(gWorkspace.newChat(paths.fileName(path), profileId))
   if typeof(record) == "error" then return record end if
@@ -3932,9 +4128,33 @@ function _command(id)
   end if
   if id == ID_CHAT_MODEL then
     index = SendMessageW(gProfileUi.chatCombo, CB_GETCURSEL, 0, 0)
-    if index >= 0 and index < len(gProfiles.entries) then gProfileUi.chosenId = gProfiles.entries[index].id end if
+    if index < 0 or gWorkspace.activeChatId != "" then return end if
+    if index < len(gProfiles.entries) then
+      gProfileUi.chosenId = gProfiles.entries[index].id
+      _status("Chat bereit")
+    else
+      models = generation.catalog()
+      index -= len(gProfiles.entries)
+      if index >= len(models) then return end if
+      if gApp.mediaPath != "" or gApp.filePath != "" then
+        if MessageBoxW(gApp.hwnd, "Dieser Generator nutzt nur Text. Anhang aus dem Entwurf entfernen?", "Generator auswählen", 0x124) != 6 then
+          _syncChatModel()
+          return
+        end if
+        gApp.mediaPath = ""
+        gApp.filePath = ""
+        _updatePendingLabel()
+      end if
+      generator = models[index]
+      gProfileUi.chosenId = "generator:" + generator.key
+      if generator.missing(generation.directory()) == "" then _status(generator.name + " · Lokal bereit")
+      else _status("Einrichten mit scripts/windows/setup-generators.ps1 -Model " + generator.key) end if
+    end if
+    _syncComposer()
+    InvalidateRect(gApp.hwnd, 0, false)
     return
   end if
+  if id == ID_OPEN_RESULT or id == ID_OUTPUT_FOLDER then _openGenerated(id == ID_OPEN_RESULT) return end if
   if id == ID_LOAD_MODEL then
     standard = SendMessageW(gProfileUi.defaultCheck, BM_GETCHECK, 0, 0) == 1 and gProfileUi.editingId != gProfiles.defaultId
     saved = try(_saveProfile(standard))
@@ -4111,7 +4331,7 @@ function main(args)
       if len(args) != 2 then return 2 end if
       smokeMode = args[0]
       smokeOutput = args[1]
-    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" then
+    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" then
       if len(args) != 3 then return 2 end if
       smokeMode = args[0]
       smokeMediaPath = args[1]
@@ -4388,7 +4608,20 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
-    if smokeMode == "--smoke-remote" then
+    if smokeMode == "--smoke-generate" then
+      index = len(gProfiles.entries)
+      for each model in generation.catalog()
+        if model.key == smokeMediaPath then break end if
+        index += 1
+      end for
+      _newChat()
+      SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
+      _command(ID_CHAT_MODEL)
+      if _selectedGenerator() is void or not IsWindowVisible(gOutputFolder) or IsWindowVisible(gApp.imageButton) then DestroyWindow(hwnd) return 1 end if
+      SetWindowTextW(gApp.inputEdit, "A little red fox in the snow.")
+      _send()
+      if gApp.worker is void then DestroyWindow(hwnd) return 1 end if
+    else if smokeMode == "--smoke-remote" then
       saved = try(_setupRemoteSmoke(settings))
       if typeof(saved) == "error" then
         fs.writeAllText(smokeOutput, saved.message)

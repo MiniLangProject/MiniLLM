@@ -186,11 +186,16 @@ struct Tokenizer
   end function
 
   function _encodePiece(data, offset, length, output)
+    return this.encodeSegment(data, offset, length, output, "")
+  end function
+
+  function encodeSegment(data, offset, length, output, suffix)
     if length > MAX_PIECE_BYTES then return error(TOKENIZER_ERROR, "BPE segment exceeds 4096 bytes") end if
     symbols = array(length)
     for i = 0 to length - 1
       symbols[i] = this.alphabet[data[offset + i]]
     end for
+    if suffix != "" then symbols[length - 1] = symbols[length - 1] + suffix end if
     count = length
     while count > 1
       best = -1

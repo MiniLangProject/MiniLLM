@@ -583,6 +583,41 @@ struct SavedHistory
   profile
   summary
   messages
+
+  function save(path)
+    if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
+    output = "{\"version\":1,\"modelPath\":" + json.quote(this.modelPath) + ",\"profile\":" + json.quote(this.profile) + ",\"summary\":" + json.quote(this.summary) + ",\"messages\":["
+    if len(this.messages) > 0 then
+      for i = 0 to len(this.messages) - 1
+        if i > 0 then output = output + "," end if
+        message = this.messages[i]
+        output = output + "{\"role\":" + json.quote(message.role) + ",\"content\":" + json.quote(message.content) + ",\"mediaPaths\":["
+        if len(message.mediaPaths) > 0 then
+          for j = 0 to len(message.mediaPaths) - 1
+            if j > 0 then output = output + "," end if
+            output = output + json.quote(message.mediaPaths[j])
+          end for
+        end if
+        output = output + "]"
+        if message.role == "user" and message.displayContent != message.content then output = output + ",\"displayContent\":" + json.quote(message.displayContent) end if
+        if len(message.filePaths) > 0 then
+          output = output + ",\"filePaths\":["
+          for j = 0 to len(message.filePaths) - 1
+            if j > 0 then output = output + "," end if
+            output = output + json.quote(message.filePaths[j])
+          end for
+          output = output + "]"
+        end if
+        output = output + "}"
+      end for
+    end if
+    output = output + "]}"
+    if len(output) > 10000000 then return _bad("chat exceeds 10 MB") end if
+    tempPath = path + ".tmp"
+    written = try(fs.writeAllText(tempPath, output))
+    if typeof(written) == "error" then return written end if
+    return fs.moveFile(tempPath, path, true)
+  end function
 end struct
 
 function readHistory(path)
@@ -1044,38 +1079,8 @@ struct Chat
 
   function save(path)
     if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("save requires a completed conversation") end if
-    if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
-    output = "{\"version\":1,\"modelPath\":" + json.quote(this.settings.modelPath) + ",\"profile\":" + json.quote(this.profile) + ",\"summary\":" + json.quote(this.summary) + ",\"messages\":["
-    if this.messages.len() > 0 then
-      for i = 0 to this.messages.len() - 1
-        if i > 0 then output = output + "," end if
-        message = this.messages.get(i)
-        output = output + "{\"role\":" + json.quote(message.role) + ",\"content\":" + json.quote(message.content) + ",\"mediaPaths\":["
-        if len(message.mediaPaths) > 0 then
-          for j = 0 to len(message.mediaPaths) - 1
-            if j > 0 then output = output + "," end if
-            output = output + json.quote(message.mediaPaths[j])
-          end for
-        end if
-        output = output + "]"
-        if message.role == "user" and message.displayContent != message.content then output = output + ",\"displayContent\":" + json.quote(message.displayContent) end if
-        if len(message.filePaths) > 0 then
-          output = output + ",\"filePaths\":["
-          for j = 0 to len(message.filePaths) - 1
-            if j > 0 then output = output + "," end if
-            output = output + json.quote(message.filePaths[j])
-          end for
-          output = output + "]"
-        end if
-        output = output + "}"
-      end for
-    end if
-    output = output + "]}"
-    if len(output) > 10000000 then return _bad("chat exceeds 10 MB") end if
-    tempPath = path + ".tmp"
-    written = try(fs.writeAllText(tempPath, output))
-    if typeof(written) == "error" then return written end if
-    return fs.moveFile(tempPath, path, true)
+    history = SavedHistory(this.settings.modelPath, this.profile, this.summary, this.messages.toArray())
+    return history.save(path)
   end function
 
   // Restore a saved chat into the currently loaded model, avoiding a second

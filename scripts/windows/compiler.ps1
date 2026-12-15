@@ -19,5 +19,8 @@ function Prepare-MiniLLMImports {
   New-Item -ItemType Directory -Force -Path $standard | Out-Null
   Copy-Item -Path (Join-Path $CompilerRoot 'std/*') -Destination $standard -Recurse -Force
   Copy-Item -Path (Join-Path $RepositoryRoot 'std/*.ml') -Destination $standard -Force
+  $source = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'kernels/generation.cl'))
+  $literal = ConvertTo-Json -InputObject $source -Compress
+  [IO.File]::WriteAllText((Join-Path $standard 'llm_generation_source.ml'), "package std.llm_generation_source`nfunction source() return $literal end function`n")
   return $importRoot
 }

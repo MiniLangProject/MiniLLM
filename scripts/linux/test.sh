@@ -29,6 +29,10 @@ run_test() {
 }
 
 run_test llm_cpu_batch_smoke
+run_test llm_generation_smoke
+if [[ "$backend" == opencl ]]; then
+  run_test llm_generation_compute
+fi
 if [[ "$backend" == vulkan ]]; then
   run_test llm_vulkan_smoke
 fi

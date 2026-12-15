@@ -3,7 +3,9 @@ package std.llm_opencl
 
 import std.bytes as raw
 import std.llm_device_compute as nativeGpu
-import std.llm_device_source as kernels
+#if defined(MLLM_MINILANG_OPENCL)
+import std.llm_device_source as chatKernels
+#endif
 import std.math as math
 import std.process as process
 
@@ -139,7 +141,7 @@ function _property(device, key, size)
   return nativeGpu.readPointer(data)
 end function
 
-function _select()
+function _select(minimumGroup)
   count = bytes(4)
   checked = nativeGpu.status(_platforms(0, 0, nativeBytesPtr(count)), "clGetPlatformIDs")
   platforms = raw.readU32LE(count, 0)
@@ -167,7 +169,7 @@ function _select()
       compiler = _property(device, 0x1028, 4)
       littleEndian = _property(device, 0x1026, 4)
       group = _property(device, 0x1004, 8)
-      if available == 0 or compiler == 0 or littleEndian == 0 or group < 128 then continue end if
+      if available == 0 or compiler == 0 or littleEndian == 0 or group < minimumGroup then continue end if
       if requested == index then return device end if
       index = index + 1
       unified = _property(device, 0x1035, 4)
@@ -180,7 +182,7 @@ function _select()
   return selected
 end function
 
-function _initialize(driver, device)
+function _initialize(driver, device, programText)
   slot = bytes(8)
   code = bytes(4)
   nativeGpu.writePointer(slot, 0, device)
@@ -189,7 +191,7 @@ function _initialize(driver, device)
   driver.queue = _queue(driver.context, device, 0, code)
   checked = nativeGpu.status(raw.readU32LE(code, 0), "clCreateCommandQueue")
 
-  source = bytes(kernels.source())
+  source = bytes(programText)
   pointer = bytes(8)
   size = bytes(8)
   nativeGpu.writePointer(pointer, 0, nativeBytesPtr(source))
@@ -204,13 +206,20 @@ function _initialize(driver, device)
   return error(nativeGpu.DEVICE_ERROR, "OpenCL kernel build failed (" + str(built) + "): " + raw.decodeUtf8Z(log))
 end function
 
-function open()
-  device = _select()
+function compileProgram(programText, minimumGroup = 128)
+  device = _select(minimumGroup)
   name = bytes(256)
   checked = nativeGpu.status(_deviceInfo(device, 0x102B, len(name), name, 0), "clGetDeviceInfo device name")
   limit = _property(device, 0x1010, 8)
   driver = Driver(0, 0, 0, bytes(16), bytes(24), bytes(24))
-  initialized = try(_initialize(driver, device))
+  initialized = try(_initialize(driver, device, programText))
   if typeof(initialized) == "error" then driver.close() return initialized end if
-  return nativeGpu.open(driver, raw.decodeUtf8Z(name), math.min(limit, 1073741824))
+  return [driver, raw.decodeUtf8Z(name), limit]
 end function
+
+#if defined(MLLM_MINILANG_OPENCL)
+function open()
+  compiled = compileProgram(chatKernels.source())
+  return nativeGpu.open(compiled[0], compiled[1], math.min(compiled[2], 1073741824))
+end function
+#endif

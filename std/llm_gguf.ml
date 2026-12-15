@@ -18,6 +18,7 @@ const TYPE_Q4_1 = 3
 const TYPE_Q5_0 = 6
 const TYPE_Q5_1 = 7
 const TYPE_Q8_0 = 8
+const TYPE_Q2_K = 10
 const TYPE_Q3_K = 11
 const TYPE_Q4_K = 12
 const TYPE_Q5_K = 13
@@ -177,6 +178,7 @@ function tensorLayout(kind)
   if kind == TYPE_Q5_0 then return [32, 22] end if
   if kind == TYPE_Q5_1 then return [32, 24] end if
   if kind == TYPE_Q8_0 then return [32, 34] end if
+  if kind == TYPE_Q2_K then return [256, 84] end if
   if kind == TYPE_MXFP4 then return [32, 17] end if
   if kind == TYPE_Q3_K then return [256, 110] end if
   if kind == TYPE_Q4_K then return [256, 144] end if
@@ -234,6 +236,7 @@ struct ModelFile
   function values(key)
     entry = this.metadata.get(key)
     if entry is void or not entry.isArray then return _bad("GGUF array expected for " + key) end if
+    if entry.count > 2000000 then return _bad("Use a byte slice for large embedded GGUF data") end if
     cursor = Cursor(this.index, entry.offset)
     values = array(entry.count)
     if entry.count == 0 then return values end if
@@ -304,7 +307,8 @@ function inspectIndex(index, size, file = void)
       kind = cursor.unsigned(4)
       count = cursor.unsigned(8)
     end if
-    if key == "" or metadata.has(key) or count > 2000000 then return _bad("invalid GGUF metadata entry") end if
+    // Audio checkpoints embed tokenizer files as a byte blob. Skip in place.
+    if key == "" or metadata.has(key) or (count > 2000000 and (kind != 0 or count > MAX_INDEX_BYTES)) then return _bad("invalid GGUF metadata entry") end if
     offset = cursor.position
     cursor.skipValues(kind, count)
     metadata.set(key, Metadata(kind, count, offset, isArray))

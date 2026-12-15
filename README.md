@@ -1,7 +1,8 @@
 # MiniLLM
 
-MiniLLM is a native LLM library and chat application for MiniLang. Building it
-requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
+MiniLLM is a native LLM library and chat application for MiniLang. It also
+supports [local image and speech generation](#local-image-and-speech-generation).
+Building MiniLLM requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
 checkout. On Windows, point to that checkout with `MINILANG_HOME` or
 `-CompilerRoot`. The build script assembles the MiniLang standard library and
 the MiniLLM modules under `build/imports/`, a Git-ignored directory.
@@ -19,17 +20,18 @@ the MiniLLM modules under `build/imports/`, a Git-ignored directory.
 tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
 kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
 kernels that MiniLang loads and executes through the drivers. Windows and
-Linux use system libraries to read images and audio. The build and runtime
+Linux use system libraries to read images and audio. The chat build and runtime
 are independent of `llama.cpp`, GGML, and `libmtmd`.
 
 `std.llm_chat` provides chat, agents, and tool calls. Tool handlers and
-optional approval callbacks are MiniLang functions. Inference runs directly in the local application process.
+optional approval callbacks are MiniLang functions. Chat inference runs directly in the local application process.
 
 ## Backends
 
 Windows x64 builds the CLI and the GUI. Linux x64 builds the CLI. Every build
 includes CPU inference. Each GPU build also links to the driver for the
-selected backend. The CPU build runs on machines without a GPU driver.
+selected backend and the system OpenCL loader for media generation. The CPU
+build runs on machines without a GPU driver and supports chat only.
 
 | Backend | Windows output | Linux output | GPU requirements |
 | --- | --- | --- | --- |
@@ -213,6 +215,106 @@ default. Use `-CpuOnly` for CPU text inference.
 Run `scripts/windows/test.ps1 -WithMedia` for optional GPU and media checks.
 Use `-WithHubDownload` to exercise the live downloader with a small public
 GGUF file.
+
+## Local image and speech generation
+
+Choose **+ Neuer Chat** and use the **Modell** selector at the lower left. For an
+image, describe a scene. For speech, type the words you want to hear. Select
+**Erzeugen** or press Enter. Each message is an independent request. The
+generator only receives that message. Chat history, tools and attachments
+stay out of the request. You can use **Stop** to cancel it.
+
+| CLI ID | Desktop model | Installed weights | Output |
+| --- | --- | --- | --- |
+| `sd35` | [Stable Diffusion 3.5](https://stability.ai/news-updates/introducing-stable-diffusion-3-5) Medium | [Checkpoint with both CLIPs and T5](https://huggingface.co/Comfy-Org/stable-diffusion-3.5-fp8), 11.6 GB | PNG, 28 steps |
+| `flux3` | [FLUX 3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein) | [Distilled Q4_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), Qwen3-VL 4B and FLUX.2 VAE, 6.3 GB total | PNG, 16 steps |
+| `drama3` | [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) | [Q8 backbone and Q2_K experts with codec](https://huggingface.co/Jmica/Drama-3-GGUF), 17.1 GB | WAV, 44.1 kHz |
+
+### Setup
+
+MiniLLM runs the models in the application process. MiniLang handles text
+encoding, sampling, model execution, decoding and file output. A GPU build
+uses the existing MiniLang OpenCL driver and [arithmetic kernels](kernels/generation.cl)
+for generation, including when chat uses Vulkan or CUDA. Install a 64-bit
+OpenCL loader and the GPU vendor's OpenCL driver. The setup scripts download
+only [weights and tokenizer data](scripts/generators.csv) and check SHA-256. Review
+each model's license before use. Allow about 36 GB of disk space for all
+three. Replace `all` with a single ID to install just that model.
+
+```powershell
+.\scripts\windows\setup-generators.ps1 -Model all
+.\build\windows-x64\MiniLLCli.exe --list-generators
+```
+
+```bash
+# Ubuntu x86_64 with curl, ocl-icd-libopencl1 and a GPU OpenCL driver
+MLLM_BACKEND=opencl bash scripts/linux/build.sh
+bash scripts/linux/setup-generators.sh all
+build/linux-x64-opencl/MiniLLCli --list-generators
+```
+
+By default, the scripts install into `build/generators/` in a checkout or
+`generators/` beside the packaged executables. To use another directory,
+set `MINILLM_GENERATORS` before setup and when starting MiniLLM. Generation
+works offline after setup. The desktop queue releases the current chat model
+first to free VRAM. Each job owns its GPU buffers and releases them on exit.
+
+Desktop results live in `%APPDATA%\MiniLLM\Generated`. Images appear inline.
+**Letzte Datei öffnen** opens the latest result in your default viewer or
+player. **Ordner** shows all results. Chats and exports store paths to these
+files. Keep the originals when moving or backing up chats.
+
+### Command line and MiniLang
+
+```powershell
+.\build\windows-x64\MiniLLCli.exe --generate flux3 --prompt "A timber lighthouse on a rocky Baltic island at sunset, gouache poster, deep blue sea" --output coast.png --seed 23
+.\build\windows-x64\MiniLLCli.exe --generate sd35 --prompt "A fox asleep in a snowy forest" --width 1152 --height 768 --output fox.png
+.\build\windows-x64\MiniLLCli.exe --generate drama3 --prompt "Guten Morgen! [laughs] Die Sonne scheint." --output guten-morgen.wav
+```
+
+Use the same arguments with the Linux binary. Supply a new path in an
+existing directory. MiniLLM checks the output header before moving the
+temporary file into place. A fixed `--seed` requests repeatable sampling.
+`--timeout-ms 0` disables the job deadline. The default `--backend auto`
+selects an OpenCL GPU. You can also pass `--backend opencl` and set
+`MINILLM_GPU_DEVICE` to a zero-based OpenCL GPU index. Stop and timeout are
+checked between operations. Already submitted GPU work can take time to drain.
+
+Images default to 1024 × 1024. Use multiples of 16 from 256 to 2048 for
+each side. Use `--steps` for 1–100 SD steps or 4–16 FLUX steps. A first
+test at `--width 512 --height 512 --steps 8` reduces runtime and VRAM use.
+Above 1,048,576 pixels the VAE decodes overlapping tiles. Large images may
+show seams or exceed device memory. FLUX accepts up to 1024 text tokens
+including the chat template. SD uses up to 75 CLIP and 255 T5 prompt tokens.
+
+For Drama 3, `--cpu-expert-layers` streams the eight selected experts from
+host memory for the first 0–40 layers. The default of 20 was tested on a
+16 GB RTX 5080. Increasing it trades bandwidth and time for lower VRAM use.
+All expert arithmetic runs on the GPU. Use short passages. Speech stops at
+the end token, 960 audio frames (about 44.6 seconds), or 1024 combined
+prompt and audio positions, whichever comes first.
+If the first 48 frames (about 2.2 seconds) contain only silence, Drama 3
+retries with the next seed, up to twice. An explicit seed makes this sequence
+repeatable. Avoid starting prompts with a long deliberate pause.
+
+The following example uses the imports prepared by the build scripts.
+Compile it with the matching GPU define, such as `-DMLLM_MINILANG_VULKAN=1`.
+
+```minilang
+import std.llm_generation as generation
+
+function main(args)
+  job = generation.Request.create("flux3", "A fox resting in soft snow", "fox.png")
+  job.seed = 23
+  print job.run()
+end function
+```
+
+The regular smoke tests cover input validation, PNG and WAV encoding,
+and output protection without model weights. After a Windows Vulkan build
+and model setup, run `scripts/windows/test-generators.ps1` to exercise the
+desktop queue, file creation and history reload with real models. Use
+`-Model flux3`, `-Model sd35` or `-Model drama3` to test one model.
 
 ## Terminal chat
 
@@ -491,7 +593,8 @@ MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan build
 Archives under `build/packages/` contain the programs and the MiniLLM license.
 Model weights and projectors are obtained separately.
 
-Current media features cover image input and audio transcription from files.
+The chat projector handles image input and audio transcription from files.
+The MiniLang generators create images and speech from text.
 KV-cache prefix reuse applies to text-only turns. For models outside the
 automatically detected templates, select a compatible chat profile and use
 a model architecture supported by the engine.
