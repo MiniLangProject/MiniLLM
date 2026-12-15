@@ -67,6 +67,51 @@ function checkLegacyQuantization(gpu)
   return true
 end function
 
+function checkMxfp4(gpu)
+  // The repeated blocks exercise both nibbles, sign and scale independently.
+  weights = bytes(34)
+  weights[0] = 128
+  weights[17] = 129
+  for i = 1 to 16
+    pattern = (i * 37 + 41) & 255
+    weights[i] = pattern
+    weights[17 + i] = pattern
+  end for
+  input = tensor.packFloat32(array(32, 1.0))
+  actual = tensor.unpackFloat32(gpu.matrixVector(weights, input, 32, 2, gguf.TYPE_MXFP4))
+  expected = tensor.Matrix(32, 2, gguf.TYPE_MXFP4, 17, weights, void).multiply(array(32, 1.0))
+  if expected != actual or actual[1] != 2 * actual[0] then
+    return error(1795, "CPU/Vulkan MXFP4 quantization mismatch")
+  end if
+  return true
+end function
+
+function checkLowBit(gpu)
+  input = array(256)
+  for i = 0 to 255
+    input[i] = (i % 23 - 11) * 0.125
+  end for
+  packed = tensor.packFloat32(input)
+  for each kind in [gguf.TYPE_Q3_K, gguf.TYPE_IQ3_XXS, gguf.TYPE_IQ4_XS]
+    stride = gguf.tensorLayout(kind)[1]
+    weights = bytes(stride * 2)
+    for row = 0 to 1
+      first = row * stride
+      for i = 0 to stride - 1
+        weights[first + i] = (i * 13 + row * 71) & 255
+      end for
+      scale = first
+      if kind == gguf.TYPE_Q3_K then scale += 108 end if
+      raw.writeU16LE(weights, scale, 0x3c00)
+    end for
+    matrix = tensor.Matrix(256, 2, kind, stride, weights, void)
+    expected = matrix.multiply(input)
+    actual = tensor.unpackFloat32(gpu.matrixVector(weights, packed, 256, 2, kind))
+    if expected != actual then return error(1795, "CPU/Vulkan quantization mismatch for " + gguf.tensorTypeName(kind)) end if
+  end for
+  return true
+end function
+
 function main(args)
   gpu = try(vk.open())
   if typeof(gpu) == "error" then
@@ -101,9 +146,13 @@ function main(args)
   state.close()
   attention = try(checkAttention(gpu))
   quantization = try(checkLegacyQuantization(gpu))
+  mxfp4 = try(checkMxfp4(gpu))
+  lowBit = try(checkLowBit(gpu))
   gpu.close()
   if typeof(attention) == "error" then return attention end if
   if typeof(quantization) == "error" then return quantization end if
+  if typeof(mxfp4) == "error" then return mxfp4 end if
+  if typeof(lowBit) == "error" then return lowBit end if
   if first[0] != 3.0 or first[1] != 5.0 or second[0] != 2.5 or second[1] != 4.5 then
     print "incorrect Vulkan recurrent state update"
     return 1

@@ -12,6 +12,7 @@ extern function _deviceCount(count as bytes) from "nvcuda.dll" symbol "cuDeviceG
 extern function _deviceGet(result as bytes, ordinal as i32) from "nvcuda.dll" symbol "cuDeviceGet" returns i32
 extern function _deviceName(result as bytes, length as i32, device as i32) from "nvcuda.dll" symbol "cuDeviceGetName" returns i32
 extern function _deviceMemory(result as bytes, device as i32) from "nvcuda.dll" symbol "cuDeviceTotalMem_v2" returns i32
+extern function _attribute(result as bytes, attribute as i32, device as i32) from "nvcuda.dll" symbol "cuDeviceGetAttribute" returns i32
 extern function _createContext(result as bytes, flags as u32, device as i32) from "nvcuda.dll" symbol "cuCtxCreate_v2" returns i32
 extern function _setContext(context as ptr) from "nvcuda.dll" symbol "cuCtxSetCurrent" returns i32
 extern function _destroyContext(context as ptr) from "nvcuda.dll" symbol "cuCtxDestroy_v2" returns i32
@@ -40,6 +41,7 @@ extern function _deviceCount(count as bytes) from "libcuda.so.1" symbol "cuDevic
 extern function _deviceGet(result as bytes, ordinal as i32) from "libcuda.so.1" symbol "cuDeviceGet" returns i32
 extern function _deviceName(result as bytes, length as i32, device as i32) from "libcuda.so.1" symbol "cuDeviceGetName" returns i32
 extern function _deviceMemory(result as bytes, device as i32) from "libcuda.so.1" symbol "cuDeviceTotalMem_v2" returns i32
+extern function _attribute(result as bytes, attribute as i32, device as i32) from "libcuda.so.1" symbol "cuDeviceGetAttribute" returns i32
 extern function _createContext(result as bytes, flags as u32, device as i32) from "libcuda.so.1" symbol "cuCtxCreate_v2" returns i32
 extern function _setContext(context as ptr) from "libcuda.so.1" symbol "cuCtxSetCurrent" returns i32
 extern function _destroyContext(context as ptr) from "libcuda.so.1" symbol "cuCtxDestroy_v2" returns i32
@@ -172,6 +174,14 @@ function _select()
   return selected
 end function
 
+function _packedCapability(device)
+  value = bytes(4)
+  if _attribute(value, 75, device) != 0 then return false end if // Compute capability major.
+  major = raw.readU32LE(value, 0)
+  if _attribute(value, 76, device) != 0 then return false end if // Compute capability minor.
+  return major * 10 + raw.readU32LE(value, 0) >= ptx.packedCapability()
+end function
+
 function open()
   checked = nativeGpu.status(_init(0), "cuInit")
   device = _select()
@@ -180,7 +190,10 @@ function open()
   slot = bytes(8)
   checked = nativeGpu.status(_createContext(slot, 0, device), "cuCtxCreate")
   context = nativeGpu.readPointer(slot)
-  loaded = try(nativeGpu.status(_load(slot, ptx.source()), "cuModuleLoadData"))
+  packed = _packedCapability(device)
+  if packed then packed = _load(slot, ptx.packedSource()) == 0 end if
+  loaded = true
+  if not packed then loaded = try(nativeGpu.status(_load(slot, ptx.source()), "cuModuleLoadData")) end if
   if typeof(loaded) == "error" then _destroyContext(context) return loaded end if
   values = bytes(16)
   parameters = bytes(24)
@@ -190,5 +203,5 @@ function open()
   created = try(nativeGpu.status(_streamCreate(slot, 0), "cuStreamCreate"))
   if typeof(created) == "error" then _unload(module) _destroyContext(context) return created end if
   driver = Driver(context, module, nativeGpu.readPointer(slot), values, parameters)
-  return nativeGpu.open(driver, raw.decodeUtf8Z(name), 1073741824)
+  return nativeGpu.open(driver, raw.decodeUtf8Z(name), 1073741824, packed)
 end function

@@ -18,10 +18,14 @@ const TYPE_Q4_1 = 3
 const TYPE_Q5_0 = 6
 const TYPE_Q5_1 = 7
 const TYPE_Q8_0 = 8
+const TYPE_Q3_K = 11
 const TYPE_Q4_K = 12
 const TYPE_Q5_K = 13
 const TYPE_Q6_K = 14
+const TYPE_IQ3_XXS = 18
+const TYPE_IQ4_XS = 23
 const TYPE_BF16 = 30
+const TYPE_MXFP4 = 39
 
 function _bad(message)
   return error(GGUF_ERROR, message)
@@ -173,9 +177,13 @@ function tensorLayout(kind)
   if kind == TYPE_Q5_0 then return [32, 22] end if
   if kind == TYPE_Q5_1 then return [32, 24] end if
   if kind == TYPE_Q8_0 then return [32, 34] end if
+  if kind == TYPE_MXFP4 then return [32, 17] end if
+  if kind == TYPE_Q3_K then return [256, 110] end if
   if kind == TYPE_Q4_K then return [256, 144] end if
   if kind == TYPE_Q5_K then return [256, 176] end if
   if kind == TYPE_Q6_K then return [256, 210] end if
+  if kind == TYPE_IQ3_XXS then return [256, 98] end if
+  if kind == TYPE_IQ4_XS then return [256, 136] end if
   return
 end function
 
@@ -188,11 +196,14 @@ function tensorTypeName(kind)
   if kind == TYPE_Q5_0 then return "Q5_0" end if
   if kind == TYPE_Q5_1 then return "Q5_1" end if
   if kind == TYPE_Q8_0 then return "Q8_0" end if
+  if kind == TYPE_MXFP4 then return "MXFP4" end if
   if kind == 10 then return "Q2_K" end if
-  if kind == 11 then return "Q3_K" end if
+  if kind == TYPE_Q3_K then return "Q3_K" end if
   if kind == TYPE_Q4_K then return "Q4_K" end if
   if kind == TYPE_Q5_K then return "Q5_K" end if
   if kind == TYPE_Q6_K then return "Q6_K" end if
+  if kind == TYPE_IQ3_XXS then return "IQ3_XXS" end if
+  if kind == TYPE_IQ4_XS then return "IQ4_XS" end if
   return "GGML #" + str(kind)
 end function
 

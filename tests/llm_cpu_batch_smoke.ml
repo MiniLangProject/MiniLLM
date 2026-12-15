@@ -159,6 +159,10 @@ function main(args)
   second = array(128, -0.75)
   batch = weights.multiplyBatch([first, second], pool)
   if batch[0] != weights.multiply(first) or batch[1] != weights.multiply(second) then return error(1, "threaded projections differ") end if
+  selected = weights.multiplyRows(first, pool, 193, 128)
+  for i = 0 to len(selected) - 1
+    if selected[i] != batch[0][193 + i] then return error(1, "threaded projection slice selects the wrong rows") end if
+  end for
 
   norm = array(4, 1.0)
   rope = [1.0]

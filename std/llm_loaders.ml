@@ -6,6 +6,7 @@ import std.llm_gguf as gguf
 import std.ds.hashmap as map
 import std.llm_llama_cpu as llama
 import std.llm_qwen35_cpu as qwen
+import std.llm_gpt_oss as oss
 import std.llm_tokenizer as tokenizer
 import std.math as math
 import std.string as strings
@@ -38,6 +39,10 @@ function _readQwen3(file)
   return qwen.readDenseModel(file, "qwen3", false)
 end function
 
+function _readMistral(file)
+  return llama.readModel(file, "mistral3")
+end function
+
 function _readAsr(file)
   return qwen.readDenseModel(file, "qwen3vl", true)
 end function
@@ -67,7 +72,9 @@ function registered()
 #endif
   return [
     Loader("llama", "Llama 3", void, llama.readModel, graph, false, "", "", "", "", "", void),
+    Loader("mistral3", "Mistral 3", void, _readMistral, graph, false, "", "", "", "", "", void),
     Loader("qwen3", "Qwen3", void, _readQwen3, graph, false, "", "", "", "", "", void),
+    Loader("gpt-oss", "OpenAI gpt-oss", void, oss.readModel, graph, false, "", "", "", "", "", void),
     Loader("qwen35", "Qwen3.5", void, qwen.readModel, graph, true, "image", "clip.projector_type", "clip.has_vision_encoder", "qwen3vl_merger", "clip.vision.projection_dim", image),
     Loader("qwen3vl", "Qwen3 ASR", _isAsr, _readAsr, graph, false, "audio", "clip.audio.projector_type", "clip.has_audio_encoder", "qwen3a", "clip.audio.projection_dim", audio)
   ]

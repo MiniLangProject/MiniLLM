@@ -4,6 +4,10 @@ package std.llm_spirv
 import std.bytes as raw
 import std.ds.list as lists
 import std.llm_gguf as gguf
+import std.llm_iq as iq
+
+const IQ_PTR = 470
+const IQ_TABLE = 471
 
 // SPIR-V 1.0 instructions used by the matrix/vector reference kernel.
 const OP_ENTRY_POINT = 15
@@ -114,6 +118,24 @@ struct Kernel
     return this.value(OP_COMPOSITE_EXTRACT, 6, [pair, 0])
   end function
 
+  function unalignedWord(offset)
+    index = this.uintOp(194, offset, _uint(2))
+    lane = this.uintOp(199, offset, _uint(3))
+    bits = this.uintOp(196, lane, _uint(3))
+    first = this.uintOp(194, this.word(index), bits)
+    aligned = this.value(170, 19, [lane, _uint(0)])
+    next = this.uintOp(OP_IADD, index, _uint(1))
+    second = this.word(this.value(169, 5, [aligned, index, next]))
+    high = this.uintOp(196, second, this.uintOp(199, this.uintOp(OP_ISUB, _uint(32), bits), _uint(31)))
+    return this.value(169, 5, [aligned, first, this.uintOp(197, first, high)])
+  end function
+
+  function codebook(index, table = void)
+    if table is not void then return this.value(124, 5, [this.input(this.uintOp(OP_IADD, table, index))]) end if
+    pointer = this.value(OP_ACCESS_CHAIN, IQ_PTR, [IQ_TABLE, index])
+    return this.value(OP_LOAD, 5, [pointer])
+  end function
+
   function signedFloat(bits)
     signed = this.value(124, 62, [bits]) // Bitcast
     return this.value(111, 6, [signed]) // ConvertSToF
@@ -124,7 +146,8 @@ struct Kernel
     return this.signedFloat(this.uintOp(OP_ISUB, flipped, _uint(128)))
   end function
 
-  function decoded(kind, index)
+  function decoded(kind, index, table = void)
+    if kind == gguf.TYPE_MXFP4 then return this.mx(index) end if
     if kind == gguf.TYPE_F32 then return this.value(124, 6, [this.word(index)]) end if
     if kind == gguf.TYPE_F16 or kind == gguf.TYPE_BF16 then
       offset = this.uintOp(196, index, _uint(1))
@@ -135,8 +158,93 @@ struct Kernel
     if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1 or kind == gguf.TYPE_Q8_0 then return this.legacy(kind, index) end if
     block = this.uintOp(194, index, _uint(8))
     column = this.uintOp(199, index, _uint(255))
+    if kind == gguf.TYPE_Q3_K then return this.q3(block, column) end if
+    if kind == gguf.TYPE_IQ3_XXS then return this.iq3(block, column, table) end if
+    if kind == gguf.TYPE_IQ4_XS then return this.iq4(block, column, table) end if
     if kind == gguf.TYPE_Q6_K then return this.q6(block, column) end if
     return this.q4q5(block, column, kind == gguf.TYPE_Q5_K)
+  end function
+
+  function iq3(block, column, table)
+    offset = this.uintOp(OP_IMUL, block, _uint(98))
+    group = this.uintOp(194, column, _uint(5))
+    lane = this.uintOp(199, column, _uint(31))
+    metadata = this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(66), this.uintOp(196, group, _uint(2))))
+    meta = this.unalignedWord(metadata)
+    gridIndex = this.byte(this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(2), this.uintOp(194, column, _uint(2)))))
+    code = this.codebook(gridIndex, table)
+    shift = this.uintOp(196, this.uintOp(199, lane, _uint(3)), _uint(3))
+    magnitude = this.uintOp(199, this.uintOp(194, code, shift), _uint(255))
+    signShift = this.uintOp(OP_IMUL, this.uintOp(194, lane, _uint(3)), _uint(7))
+    signs = this.uintOp(199, this.uintOp(194, meta, signShift), _uint(127))
+    parity = this.uintOp(199, this.value(205, 5, [signs]), _uint(1))
+    pattern = this.uintOp(197, signs, this.uintOp(196, parity, _uint(7)))
+    sign = this.uintOp(199, this.uintOp(194, pattern, this.uintOp(199, lane, _uint(7))), _uint(1))
+    signed = this.signedFloat(this.uintOp(OP_ISUB, this.uintOp(198, magnitude, this.uintOp(OP_ISUB, _uint(0), sign)), this.uintOp(OP_ISUB, _uint(0), sign)))
+    scaleIndex = this.uintOp(194, meta, _uint(28))
+    numerator = this.uintOp(OP_IADD, this.uintOp(196, scaleIndex, _uint(1)), _uint(1))
+    factor = this.value(OP_FMUL, 6, [this.value(112, 6, [numerator]), 478])
+    return this.value(OP_FMUL, 6, [this.value(OP_FMUL, 6, [this.half(offset), factor]), signed])
+  end function
+
+  function iq4(block, column, table)
+    offset = this.uintOp(OP_IMUL, block, _uint(136))
+    group = this.uintOp(194, column, _uint(5))
+    lane = this.uintOp(199, column, _uint(31))
+    lowCode = this.byte(this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(4), this.uintOp(194, group, _uint(1)))))
+    low = this.uintOp(199, this.uintOp(194, lowCode, this.uintOp(196, this.uintOp(199, group, _uint(1)), _uint(2))), _uint(15))
+    hiWord = this.halfBits(this.uintOp(OP_IADD, offset, _uint(2)))
+    high = this.uintOp(199, this.uintOp(194, hiWord, this.uintOp(196, group, _uint(1))), _uint(3))
+    scale = this.uintOp(197, low, this.uintOp(196, high, _uint(4)))
+    address = this.uintOp(OP_IADD, this.uintOp(OP_IADD, offset, _uint(8)), this.uintOp(OP_IADD, this.uintOp(196, group, _uint(4)), this.uintOp(199, lane, _uint(15))))
+    nibble = this.uintOp(199, this.uintOp(194, this.byte(address), this.uintOp(196, this.uintOp(194, lane, _uint(4)), _uint(2))), _uint(15))
+    quant = this.signedFloat(this.uintOp(OP_ISUB, this.codebook(nibble, table), _uint(128)))
+    gain = this.signedFloat(this.uintOp(OP_ISUB, scale, _uint(32)))
+    return this.value(OP_FMUL, 6, [this.value(OP_FMUL, 6, [this.half(offset), gain]), quant])
+  end function
+
+  function q3Scale(offset, group)
+    lowCode = this.byte(this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(96), this.uintOp(199, group, _uint(7)))))
+    lowScale = this.uintOp(199, this.uintOp(194, lowCode, this.uintOp(196, this.uintOp(194, group, _uint(3)), _uint(2))), _uint(15))
+    highCode = this.byte(this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(104), this.uintOp(199, group, _uint(3)))))
+    highScale = this.uintOp(199, this.uintOp(194, highCode, this.uintOp(196, this.uintOp(194, group, _uint(2)), _uint(1))), _uint(3))
+    scale = this.uintOp(OP_IADD, lowScale, this.uintOp(196, highScale, _uint(4)))
+    return this.signedFloat(this.uintOp(OP_ISUB, scale, _uint(32)))
+  end function
+
+  function q3(block, column)
+    offset = this.uintOp(OP_IMUL, block, _uint(110))
+    group = this.uintOp(194, column, _uint(4))
+    region = this.uintOp(194, column, _uint(5))
+    lane = this.uintOp(199, column, _uint(31))
+    half = this.uintOp(199, this.uintOp(194, column, _uint(2)), _uint(32))
+    lowAddress = this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(32), this.uintOp(OP_IADD, half, lane)))
+    shift = this.uintOp(196, this.uintOp(199, region, _uint(3)), _uint(1))
+    quant = this.uintOp(199, this.uintOp(194, this.byte(lowAddress), shift), _uint(3))
+    top = this.uintOp(199, this.uintOp(194, this.byte(this.uintOp(OP_IADD, offset, lane)), region), _uint(1))
+    quant = this.signedFloat(this.uintOp(OP_ISUB, this.uintOp(OP_IADD, quant, this.uintOp(196, top, _uint(2))), _uint(4)))
+    d = this.half(this.uintOp(OP_IADD, offset, _uint(108)))
+    return this.value(OP_FMUL, 6, [this.value(OP_FMUL, 6, [d, this.q3Scale(offset, group)]), quant])
+  end function
+
+  function mx(index)
+    block = this.uintOp(194, index, _uint(5))
+    lane = this.uintOp(199, index, _uint(31))
+    offset = this.uintOp(OP_IMUL, block, _uint(17))
+    exponent = this.byte(offset)
+    column = this.uintOp(199, lane, _uint(15))
+    packed = this.byte(this.uintOp(OP_IADD, offset, this.uintOp(OP_IADD, _uint(1), column)))
+    shift = this.uintOp(194, lane, _uint(4))
+    nibble = this.uintOp(199, this.uintOp(194, packed, this.uintOp(196, shift, _uint(2))), _uint(15))
+    bit = this.uintOp(196, this.uintOp(199, nibble, _uint(7)), _uint(2))
+    magnitude = this.uintOp(199, this.uintOp(194, 489, bit), _uint(15))
+    value = this.value(112, 6, [magnitude])
+    opposite = this.value(127, 6, [value])
+    negative = this.value(176, 19, [_uint(7), nibble])
+    signed = this.value(169, 6, [negative, opposite, value])
+    unbiased = this.signedFloat(this.uintOp(OP_ISUB, exponent, _uint(128)))
+    scale = this.value(12, 6, [56, 29, unbiased])
+    return this.value(OP_FMUL, 6, [signed, scale])
   end function
 
   function legacy(kind, index)
@@ -246,6 +354,29 @@ struct Kernel
   end function
 end struct
 
+function iqDefinitions(kernel, kind)
+  values = void
+  if kind == gguf.TYPE_IQ3_XXS then values = iq.grid3()
+  else if kind == gguf.TYPE_IQ4_XS then values = iq.levels4()
+  else return end if
+  words = kernel.words
+  _emit(words, 28, [472, 5, _uint(len(values))])
+  _emit(words, 32, [473, 6, 472])
+  _emit(words, 32, [IQ_PTR, 6, 5])
+  _emit(words, 43, [6, 478, 0x3e800000])
+  members = lists.List.new()
+  members.add(472)
+  members.add(474)
+  for each value in values
+    id = kernel.nextId
+    kernel.nextId = id + 1
+    _emit(words, 43, [5, id, value])
+    members.add(id)
+  end for
+  _emit(words, 44, members.toArray())
+  _emit(words, 59, [473, IQ_TABLE, 6, 474])
+end function
+
 function _serialize(kernel)
   words = kernel.words
   words.set(3, kernel.nextId)
@@ -309,9 +440,11 @@ function matrixVector(kind)
   for i = 0 to 31
     _emit(words, OP_CONSTANT, [5, i + 64, i])
   end for
-  for each value in [32, 34, 48, 128, 144, 176, 192, 208, 210, 255]
+  _emit(words, 43, [5, 489, 0xC8643210])
+  for each value in [32, 34, 48, 66, 96, 98, 104, 108, 110, 127, 128, 136, 144, 176, 192, 208, 210, 255, 256]
     _emit(words, OP_CONSTANT, [5, _uint(value), value])
   end for
+  iqDefinitions(kernel, kind)
   _emit(words, OP_VARIABLE, [8, 2, 1])
   _emit(words, OP_VARIABLE, [59, 13, 2])
   _emit(words, OP_VARIABLE, [11, 14, 2])

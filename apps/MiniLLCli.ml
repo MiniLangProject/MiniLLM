@@ -23,12 +23,12 @@ function _usage()
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
   print "       --max-tokens 0 disables the fixed output limit (default)"
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
-  print "       [--reasoning auto|off|on] (off/on: Qwen3.5)"
+  print "       [--reasoning auto|off|on|low|medium|high] (off/on: Qwen3, Qwen3.5 and Qwen3.8)"
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
-  print "       [--projector FILE.gguf] [--chat-profile auto|qwen35|qwen25|chatml|llama3|qwen3asr]"
+  print "       [--projector FILE.gguf] [--chat-profile auto|qwen3|qwen35|qwen25|chatml|llama3|qwen3asr|harmony|mistral]"
   print "       [--context-overflow drop_oldest|summarize|error]"
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
-  print "         /system TEXT, /reasoning auto|off|on"
+  print "         /system TEXT, /reasoning MODE"
 end function
 
 function _setOption(settings, option, value)
@@ -111,8 +111,7 @@ function main(args)
     end if
     if strings.startsWith(line, "/reasoning ") then
       mode = strings.trim(strings.substr(line, 11, len(line) - 11))
-      if mode != "auto" and mode != "off" and mode != "on" then print "error: choose auto, off or on" continue end if
-      if conversation.profile != "qwen35" and mode != "auto" then print "error: this model does not support a reasoning switch" continue end if
+      if not chat.supportsReasoning(conversation.profile, mode) then print "error: reasoning mode is incompatible with " + conversation.profile continue end if
       settings.reasoningMode = mode
       print "Reasoning: " + mode
       continue
@@ -159,7 +158,7 @@ function main(args)
       end if
       if mediaPath == "" then print "error: missing media path" continue end if
     end if
-    if demoTools then
+    if demoTools or conversation.profile == "qwen3" then
       started = void
       if mediaPath == "" then started = try(agent.beginStream(question))
       else started = try(agent.beginMediaStream(question, mediaPath)) end if

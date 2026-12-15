@@ -3,6 +3,7 @@ package std.llm_tensor
 
 import std.bytes as raw
 import std.llm_gguf as gguf
+import std.llm_iq as iq
 import std.math as math
 
 const TENSOR_ERROR = 1791
@@ -69,6 +70,18 @@ struct Matrix
   function multiplyWithPool(input, pool)
     if pool is void or this.accelerator is not void then return this.multiply(input) end if
     output = this.multiplyBatch([input], pool)
+    return output[0]
+  end function
+
+  function multiplyRows(input, pool, first, count)
+    if this.accelerator is not void or typeof(input) != "array" or len(input) != this.width or first < 0 or count < 1 or first + count > this.rows then
+      return error(TENSOR_ERROR, "invalid CPU projection slice")
+    end if
+    parts = 1
+    if pool is not void then parts = math.min(pool.workerCount(), (count + 63) div 64) end if
+    output = void
+    if parts == 1 then output = _singleTile(this, [input], first, count)
+    else output = _parallelRows(this, [input], pool, parts, first, count) end if
     return output[0]
   end function
 
@@ -146,20 +159,22 @@ function _writeRows(output, payloads, offset)
   end for
 end function
 
-function _singleTile(matrix, inputs)
+function _singleTile(matrix, inputs, first = 0, rows = void)
+  if rows is void then rows = matrix.rows end if
   output = array(len(inputs))
   for i = 0 to len(inputs) - 1
-    output[i] = array(matrix.rows)
+    output[i] = array(rows)
   end for
-  payloads = _multiplyRows(RowWork(matrix, inputs, 0, matrix.rows))
+  payloads = _multiplyRows(RowWork(matrix, inputs, first, first + rows))
   _writeRows(output, payloads, 0)
   return output
 end function
 
-function _parallelRows(matrix, inputs, pool, parts)
+function _parallelRows(matrix, inputs, pool, parts, first = 0, rows = void)
+  if rows is void then rows = matrix.rows end if
   output = array(len(inputs))
   for i = 0 to len(inputs) - 1
-    output[i] = array(matrix.rows)
+    output[i] = array(rows)
   end for
   // Keep the live row jobs bounded. The caller collects between tiles when
   // idle workers no longer own transient activation and dequantization data.
@@ -167,9 +182,9 @@ function _parallelRows(matrix, inputs, pool, parts)
   position = 0
   ceiling = heap_bytes_reserved() - CPU_GC_HEADROOM
   collectAt = math.min(ceiling, heap_bytes_used() + CPU_GC_HEADROOM)
-  while position < matrix.rows
-    count = math.min(tileRows, matrix.rows - position)
-    completed = _runRowTile(matrix, inputs, pool, output, position, count, math.min(parts, count))
+  while position < rows
+    count = math.min(tileRows, rows - position)
+    completed = _runRowTile(matrix, inputs, pool, output, first, position, count, math.min(parts, count))
     position = position + count
     if heap_bytes_used() >= collectAt then
       gc_collect()
@@ -179,7 +194,8 @@ function _parallelRows(matrix, inputs, pool, parts)
   return output
 end function
 
-function _runRowTile(matrix, inputs, pool, output, first, count, parts)
+function _runRowTile(matrix, inputs, pool, output, baseRow, position, count, parts)
+  first = baseRow + position
   jobs = array(parts)
   work = array(parts)
   for i = 0 to parts - 1
@@ -201,23 +217,36 @@ function _runRowTile(matrix, inputs, pool, output, first, count, parts)
     end if
     if typeof(rows) == "error" then failure = rows
     else if rows is void then failure = error(TENSOR_ERROR, "CPU projection worker returned no rows")
-    else _writeRows(output, rows, work[i].start) end if
+    else _writeRows(output, rows, work[i].start - baseRow) end if
   end for
   if failure is not void then return failure end if
   return true
 end function
 
-function load(model, name, width, rows)
+function _matrix(model, name, width, rows, groups)
   tensor = model.tensor(name)
   dimensions = tensor.dimensions
-  if len(dimensions) > 2 or dimensions[0] != width then
+  if dimensions[0] != width then
     return error(TENSOR_ERROR, "unexpected tensor shape: " + name)
   end if
-  tensorRows = 1
-  if len(dimensions) == 2 then tensorRows = dimensions[1] end if
-  if tensorRows != rows then return error(TENSOR_ERROR, "unexpected tensor shape: " + name) end if
+  if groups > 0 then
+    if len(dimensions) != 3 or dimensions[1] != rows or dimensions[2] != groups then return error(TENSOR_ERROR, "unexpected expert tensor shape: " + name) end if
+    rows = rows * groups
+  else
+    tensorRows = 1
+    if len(dimensions) == 2 then tensorRows = dimensions[1] end if
+    if len(dimensions) > 2 or tensorRows != rows then return error(TENSOR_ERROR, "unexpected tensor shape: " + name) end if
+  end if
   data = model.readTensor(tensor)
   return Matrix(width, rows, tensor.kind, len(data) div rows, data, void)
+end function
+
+function load(model, name, width, rows)
+  return _matrix(model, name, width, rows, 0)
+end function
+
+function experts(model, name, width, rows, groups)
+  return _matrix(model, name, width, rows, groups)
 end function
 
 function vector(model, name, width)
@@ -397,6 +426,62 @@ function _decodeLegacy(data, kind, offset, output, start)
   return true
 end function
 
+function _decodeQ3K(data, offset, output, start)
+  scale = gguf.float16(raw.readU16LE(data, offset + 108))
+  for group = 0 to 15
+    low = (data[offset + 96 + group % 8] >> ((group div 8) * 4)) & 15
+    high = (data[offset + 104 + group % 4] >> ((group div 4) * 2)) & 3
+    gain = scale * ((low | (high << 4)) - 32)
+    window = group div 2
+    half = window div 4
+    shift = (window % 4) * 2
+    for i = 0 to 15
+      lane = (group % 2) * 16 + i
+      quant = (data[offset + 32 + half * 32 + lane] >> shift) & 3
+      top = (data[offset + lane] >> window) & 1
+      output[start + group * 16 + i] = gain * (quant - 4 + 4 * top)
+    end for
+  end for
+end function
+
+function _decodeIQ3(data, offset, output, start, grid)
+  scale = gguf.float16(raw.readU16LE(data, offset))
+  for group = 0 to 7
+    meta = raw.readU32LE(data, offset + 66 + group * 4)
+    gain = scale * (0.25 + 0.5 * (meta >> 28))
+    for pair = 0 to 3
+      signs = (meta >> (pair * 7)) & 127
+      parity = signs ^ (signs >> 4)
+      parity = parity ^ (parity >> 2)
+      signs = signs | (((parity ^ (parity >> 1)) & 1) << 7)
+      for half = 0 to 1
+        code = grid[data[offset + 2 + group * 8 + pair * 2 + half]]
+        for i = 0 to 3
+          lane = half * 4 + i
+          value = gain * ((code >> (i * 8)) & 255)
+          if ((signs >> lane) & 1) != 0 then value = -value end if
+          output[start + group * 32 + pair * 8 + lane] = value
+        end for
+      end for
+    end for
+  end for
+end function
+
+function _decodeIQ4(data, offset, output, start, levels)
+  scale = gguf.float16(raw.readU16LE(data, offset))
+  high = raw.readU16LE(data, offset + 2)
+  for group = 0 to 7
+    l = (data[offset + 4 + group div 2] >> ((group % 2) * 4)) & 15
+    h = (high >> (group * 2)) & 3
+    gain = scale * ((l | (h << 4)) - 32)
+    for i = 0 to 15
+      packed = data[offset + 8 + group * 16 + i]
+      output[start + group * 32 + i] = gain * (levels[packed & 15] - 128)
+      output[start + group * 32 + i + 16] = gain * (levels[packed >> 4] - 128)
+    end for
+  end for
+end function
+
 function _decodeRow(data, kind, offset, width, output)
   if kind == gguf.TYPE_F32 then
     for i = 0 to width - 1
@@ -411,6 +496,19 @@ function _decodeRow(data, kind, offset, width, output)
         output[i] = gguf.float32(bits << 16)
       end if
     end for
+  else if kind == gguf.TYPE_MXFP4 then
+    for block = 0 to (width div 32) - 1
+      scale = math.pow(2.0, data[offset] - 128)
+      start = block * 32
+      for i = 0 to 15
+        packed = data[offset + 1 + i]
+        low = packed & 15
+        high = packed >> 4
+        output[start + i] = scale * _mxValue(low)
+        output[start + i + 16] = scale * _mxValue(high)
+      end for
+      offset += 17
+    end for
   else if kind == gguf.TYPE_Q4_0 or kind == gguf.TYPE_Q4_1 or kind == gguf.TYPE_Q5_0 or kind == gguf.TYPE_Q5_1 or kind == gguf.TYPE_Q8_0 then
     layout = gguf.tensorLayout(kind)
     for block = 0 to (width div 32) - 1
@@ -418,9 +516,21 @@ function _decodeRow(data, kind, offset, width, output)
       offset = offset + layout[1]
     end for
   else
+    grid = void
+    if kind == gguf.TYPE_IQ3_XXS then grid = iq.grid3()
+    else if kind == gguf.TYPE_IQ4_XS then grid = iq.levels4() end if
     for block = 0 to (width div 256) - 1
       start = block * 256
-      if kind == gguf.TYPE_Q4_K then
+      if kind == gguf.TYPE_Q3_K then
+        _decodeQ3K(data, offset, output, start)
+        offset += 110
+      else if kind == gguf.TYPE_IQ3_XXS then
+        _decodeIQ3(data, offset, output, start, grid)
+        offset += 98
+      else if kind == gguf.TYPE_IQ4_XS then
+        _decodeIQ4(data, offset, output, start, grid)
+        offset += 136
+      else if kind == gguf.TYPE_Q4_K then
         _unsignedK(data, offset, output, start, false)
         offset = offset + 144
       else if kind == gguf.TYPE_Q5_K then
@@ -435,6 +545,12 @@ function _decodeRow(data, kind, offset, width, output)
     end for
   end if
   return true
+end function
+
+function _mxValue(code)
+  value = (0xC8643210 >> ((code & 7) * 4)) & 15
+  if code < 8 then return value end if
+  return -value
 end function
 
 function rmsNorm(input, weight, epsilon)

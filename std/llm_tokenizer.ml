@@ -8,6 +8,8 @@ import std.string as strings
 
 const TOKENIZER_ERROR = 1792
 const MAX_PIECE_BYTES = 4096
+const UPPER = 6
+const LOWER = 7
 
 // GPT-2 BPE represents each byte by a reversible Unicode character. Printable
 // byte values retain their Latin-1 code point. The others are mapped from U+0100.
@@ -39,7 +41,7 @@ function _codePoint(data, at)
   return [((first & 7) << 18) | ((data[at + 1] & 63) << 12) | ((data[at + 2] & 63) << 6) | (data[at + 3] & 63), 4]
 end function
 
-function _classes(data, starts, ends, kinds, includeMarks)
+function _classes(data, starts, ends, kinds, includeMarks, harmony)
   count = 0
   at = 0
   while at < len(data)
@@ -52,10 +54,48 @@ function _classes(data, starts, ends, kinds, includeMarks)
       kind = unicode.OTHER
       if includeMarks then kind = unicode.LETTER end if
     end if
+    if harmony and kind == unicode.LETTER then
+      casing = unicode.letterCase(unit[0])
+      if casing != 0 then kind = casing end if
+    end if
     kinds[count] = kind
     count = count + 1
   end while
   return count
+end function
+
+// o200k and Tekken split cased runs before uppercase words.
+function _casedEnd(data, starts, kinds, begin, count, numberLimit, contractions)
+  first = begin
+  kind = kinds[first]
+  if kind != unicode.LETTER and kind != UPPER and kind != LOWER and kind != unicode.NEWLINE and kind != unicode.NUMBER then first += 1 end if
+  lastMixed = -1
+  next = first
+  while next < count and (kinds[next] == UPPER or kinds[next] == unicode.LETTER)
+    if kinds[next] == unicode.LETTER then lastMixed = next end if
+    next += 1
+  end while
+  tail = next
+  while tail < count and (kinds[tail] == LOWER or kinds[tail] == unicode.LETTER)
+    tail += 1
+  end while
+  if tail > next then next = tail
+  else if lastMixed >= first then next = lastMixed + 1 end if
+  if next > first then
+    if contractions and next < count then next += _contraction(data, starts[next]) end if
+    return next
+  end if
+  if kind == unicode.OTHER or (data[starts[begin]] == 32 and begin + 1 < count and kinds[begin + 1] == unicode.OTHER) then
+    next = begin + 1
+    while next < count and kinds[next] == unicode.OTHER
+      next += 1
+    end while
+    while next < count and (kinds[next] == unicode.NEWLINE or data[starts[next]] == 47)
+      next += 1
+    end while
+    return next
+  end if
+  return _endOfPiece(data, starts, kinds, begin, count, numberLimit)
 end function
 
 function _contraction(data, at)
@@ -118,6 +158,8 @@ struct Tokenizer
   addBos
   qwen
   combiningMarks
+  harmony
+  tekken
 
   function isEnding(id)
     return this.ending.has(id)
@@ -183,12 +225,15 @@ struct Tokenizer
     starts = array(len(data))
     ends = array(len(data))
     kinds = array(len(data))
-    count = _classes(data, starts, ends, kinds, this.combiningMarks)
+    count = _classes(data, starts, ends, kinds, this.combiningMarks, this.harmony or this.tekken)
     numberLimit = 3
     if this.qwen then numberLimit = 1 end if
     at = 0
     while at < count
-      next = _endOfPiece(data, starts, kinds, at, count, numberLimit)
+      next = 0
+      if this.harmony then next = _casedEnd(data, starts, kinds, at, count, 3, true)
+      else if this.tekken then next = _casedEnd(data, starts, kinds, at, count, 1, false)
+      else next = _endOfPiece(data, starts, kinds, at, count, numberLimit) end if
       if next <= at or next > count then return error(TOKENIZER_ERROR, "invalid UTF-8 token boundary") end if
       encoded = this._encodePiece(data, starts[at], ends[next - 1] - starts[at], output)
       at = next
@@ -207,7 +252,7 @@ struct Tokenizer
     at = 0
     start = 0
     while at < len(text)
-      if text[at] == "<" then
+      if text[at] == "<" or (this.tekken and text[at] == "[") then
         best = ""
         for each token in this.special
           if len(token) > len(best) and at + len(token) <= len(text) and strings.substr(text, at, len(token)) == token then best = token end if
@@ -230,7 +275,7 @@ struct Tokenizer
 end struct
 
 function _supports(kind, pre)
-  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2")
+  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken")
 end function
 
 function supports(model)
@@ -250,10 +295,13 @@ function load(model)
   ids = map.HashMap.new()
   ranks = map.HashMap.new()
   special = lists.List.new()
+  tekken = pre == "tekken"
   for i = 0 to len(tokens) - 1
     token = tokens[i]
     ids.set(token, i)
-    if (types[i] == 3 or types[i] == 4) and strings.startsWith(token, "<") then special.add(token) end if
+    if (types[i] == 3 or types[i] == 4) and (strings.startsWith(token, "<") or (tekken and strings.startsWith(token, "["))) then
+      special.add(token)
+    end if
   end for
   rank = 0
   for each rule in rules
@@ -273,12 +321,14 @@ function load(model)
     if id >= 0 and id < len(tokens) then ending.set(id, true) end if
   end for
   specials = ["<|end_of_text|>", "<|eot_id|>", "<|eom_id|>", "<|endoftext|>", "<|im_end|>"]
+  harmony = pre == "gpt-4o"
+  if harmony then specials = specials + ["<|return|>", "<|call|>"] end if
   for i = 0 to len(specials) - 1
     id = ids.get(specials[i])
     if id is not void then ending.set(id, true) end if
   end for
   bos = model.scalar("tokenizer.ggml.bos_token_id", -1)
   qwen = pre == "qwen35" or pre == "qwen2"
-  addBos = model.scalar("tokenizer.ggml.add_bos_token", not qwen)
-  return Tokenizer(tokens, ids, ranks, alphabet, decoded, special.toArray(), ending, bos, addBos, qwen, pre == "qwen35")
+  addBos = model.scalar("tokenizer.ggml.add_bos_token", not qwen and not harmony)
+  return Tokenizer(tokens, ids, ranks, alphabet, decoded, special.toArray(), ending, bos, addBos, qwen, pre == "qwen35" or harmony or tekken, harmony, tekken)
 end function

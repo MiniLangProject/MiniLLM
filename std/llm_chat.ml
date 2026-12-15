@@ -13,21 +13,239 @@ import std.string_builder as sb
 import std.ds.list as list
 import std.fs as fs
 import std.math as math
+import std.time as clock
 
 const CHAT_ERROR = 1785
 const QWEN_NONTHINK_PREFIX = "<think>\n\n</think>\n\n"
 const QWEN_THINK_PREFIX = "<think>\n"
 const TOOL_CALL_OPEN = "<tool_call>"
+const MISTRAL_CALL = "[TOOL_CALLS]"
+const MISTRAL_ARGS = "[ARGS]"
+const HARMONY_START = "<|start|>"
+const HARMONY_END = "<|end|>"
+const HARMONY_MESSAGE = "<|message|>"
+const HARMONY_FINAL = "<|channel|>final<|message|>"
+const HARMONY_CALL = "<|call|>"
 
-function _streamTextEnd(text, flush)
-  marker = str.indexOf(text, TOOL_CALL_OPEN, 0)
+function _harmonyVisible(raw, flush = false)
+  marker = str.indexOf(raw, HARMONY_FINAL, 0)
+  if marker < 0 then return [len(raw), len(raw)] end if
+  begin = marker + len(HARMONY_FINAL)
+  finish = str.indexOf(raw, "<|", begin)
+  if finish < 0 then
+    finish = len(raw)
+    if not flush and finish > begin and raw[finish - 1] == "<" then finish -= 1 end if
+  end if
+  return [begin, finish]
+end function
+
+function _harmonyCall(raw)
+  if not str.endsWith(raw, HARMONY_CALL) then return end if
+  start = str.lastIndexOf(raw, HARMONY_START)
+  if start < 0 then start = 0 else start += len(HARMONY_START) end if
+  delimiter = str.indexOf(raw, HARMONY_MESSAGE, start)
+  if delimiter < 0 then return _bad("invalid Harmony tool call header") end if
+  header = str.substr(raw, start, delimiter - start)
+  address = " to=functions."
+  recipient = str.indexOf(header, address, 0)
+  if recipient < 0 or not str.contains(header, "<|channel|>commentary") then return _bad("invalid Harmony tool recipient") end if
+  begin = recipient + len(address)
+  endName = begin
+  while endName < len(header) and str.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", header[endName])
+    endName += 1
+  end while
+  name = str.substr(header, begin, endName - begin)
+  if not _identifier(name) then return _bad("invalid Harmony tool name") end if
+  begin = delimiter + len(HARMONY_MESSAGE)
+  arguments = str.substr(raw, begin, len(raw) - len(HARMONY_CALL) - begin)
+  if str.contains(arguments, "<|") then return _bad("invalid Harmony tool arguments") end if
+  node = try(json.parse(arguments))
+  if typeof(node) == "error" or node.kind != "object" then return _bad("Harmony tool arguments must be a JSON object") end if
+  return [name, node, start]
+end function
+
+function _jsonCall(name, arguments)
+  args = list.List.new()
+  i = 0
+  for each key in arguments.objectKeys
+    if not _identifier(key) then return _bad("invalid JSON tool parameter name") end if
+    item = arguments.objectValues[i]
+    value = item.stringValue
+    if item.kind != "string" then value = json.stringify(item) end if
+    args.add(Argument(key, value))
+    i += 1
+  end for
+  return ToolCall(name, args.toArray())
+end function
+
+function _calls(raw, profile)
+  if profile == "mistral" then return _mistralCalls(raw) end if
+  if profile != "harmony" then return parseToolCalls(raw) end if
+  call = _harmonyCall(raw)
+  if call is void then return [] end if
+  parsed = _jsonCall(call[0], call[1])
+  return [parsed]
+end function
+
+function _mistralSafe(content)
+  for each marker in ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]", MISTRAL_CALL, MISTRAL_ARGS, "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[IMG]"]
+    if str.contains(content, marker) then return false end if
+  end for
+  return true
+end function
+
+function _mistralCalls(raw)
+  calls = list.List.new()
+  at = str.indexOf(raw, MISTRAL_CALL, 0)
+  while at >= 0
+    start = at + len(MISTRAL_CALL)
+    next = str.indexOf(raw, MISTRAL_CALL, start)
+    endAt = next
+    if endAt < 0 then endAt = len(raw) end if
+    args = str.indexOf(raw, MISTRAL_ARGS, start)
+    if args < 0 or args >= endAt then return _bad("Mistral tool call has no arguments") end if
+    name = str.trim(str.substr(raw, start, args - start))
+    if not _identifier(name) then return _bad("invalid Mistral tool name") end if
+    body = str.trim(str.substr(raw, args + len(MISTRAL_ARGS), endAt - args - len(MISTRAL_ARGS)))
+    if not _mistralSafe(body) then return _bad("invalid Mistral tool arguments") end if
+    value = try(json.parse(body))
+    if typeof(value) == "error" or value.kind != "object" then return _bad("Mistral tool arguments must be a JSON object") end if
+    call = _jsonCall(name, value)
+    calls.add(call)
+    at = next
+  end while
+  return calls.toArray()
+end function
+
+function _mistralPrompt(chat)
+  system = chat.settings.systemPrompt
+  if len(chat.summary) > 0 then system = system + "\n\nConversation summary:\n" + chat.summary end if
+  if not _mistralSafe(system) then return _bad("system prompt contains a Mistral delimiter") end if
+  output = sb.StringBuilder.new()
+  if system != "" then output.appendString("[SYSTEM_PROMPT]" + system + "[/SYSTEM_PROMPT]") end if
+  definitions = list.List.new()
+  for each tool in chat.tools.toArray()
+    schema = _toolSchema(tool)
+    if not _mistralSafe(schema) then return _bad("tool schema contains a Mistral delimiter") end if
+    definitions.add(schema)
+  end for
+  if definitions.len() > 0 then
+    output.appendString("[AVAILABLE_TOOLS][" + str.join(definitions.toArray(), ",") + "][/AVAILABLE_TOOLS]")
+  end if
+  for each message in chat.messages.toArray()
+    content = message.content
+    if message.role == "assistant" then
+      calls = _mistralCalls(content)
+      visible = _visible(content, "mistral")
+      if not _mistralSafe(visible) then return _bad("invalid Mistral reply in history") end if
+      output.appendString(content + "</s>")
+    else
+      if not _mistralSafe(content) then return _bad("message contains a Mistral delimiter") end if
+      if message.role == "tool" then output.appendString("[TOOL_RESULTS]" + content + "[/TOOL_RESULTS]")
+      else output.appendString("[INST]" + content + "[/INST]") end if
+    end if
+  end for
+  return output.toString()
+end function
+
+function _harmonyType(parameter)
+  kind = _parameterType(parameter)
+  if kind == "integer" then return "number" end if
+  if kind == "array" then return "any[]" end if
+  return kind
+end function
+
+function _harmonyPrompt(chat)
+  tools = chat.tools.toArray()
+  settings = chat.settings
+  level = settings.reasoningMode
+  if level == "auto" then level = "medium" end if
+  system = "You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: " +
+    str.substr(clock.datetimeToString(clock.datetime.nowLocal()), 0, 10) + "\n\nReasoning: " + level +
+    "\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message."
+  if len(tools) > 0 then system = system + "\nCalls to these tools must go to the commentary channel: 'functions'." end if
+  developer = settings.systemPrompt
+  if len(chat.summary) > 0 then developer = developer + "\n\nConversation summary:\n" + chat.summary end if
+  if str.contains(developer, "<|") then return _bad("instructions contain a Harmony delimiter") end if
+  output = sb.StringBuilder.new()
+  output.appendString(HARMONY_START + "system" + HARMONY_MESSAGE + system + HARMONY_END)
+  if len(developer) > 0 or len(tools) > 0 then
+    output.appendString(HARMONY_START + "developer" + HARMONY_MESSAGE)
+    if len(developer) > 0 then output.appendString("# Instructions\n\n" + developer + "\n\n") end if
+    if len(tools) > 0 then
+      output.appendString("# Tools\n\n## functions\n\nnamespace functions {\n")
+      for each tool in tools
+        description = str.replaceAll(str.replaceAll(tool.description, "\r", ""), "\n", "\n// ")
+        if str.contains(description, "<|") then return _bad("tool description contains a Harmony delimiter") end if
+        output.appendString("\n// " + description + "\ntype " + tool.name + " = (")
+        if len(tool.parameters) > 0 then
+          output.appendString("_: {\n")
+          for each parameter in tool.parameters
+            description = str.replaceAll(str.replaceAll(parameter.description, "\r", ""), "\n", "\n// ")
+            if str.contains(description, "<|") then return _bad("tool parameter contains a Harmony delimiter") end if
+            optional = "?"
+            if parameter.required then optional = "" end if
+            output.appendString("// " + description + "\n" + parameter.name + optional + ": " + _harmonyType(parameter) + ",\n")
+          end for
+          output.appendString("}")
+        end if
+        output.appendString(") => any;\n")
+      end for
+      output.appendString("\n} // namespace functions")
+    end if
+    output.appendString(HARMONY_END)
+  end if
+  lastTool = ""
+  lastUser = -1
+  for i = 0 to chat.messages.len() - 1
+    if chat.messages.get(i).role == "user" then lastUser = i end if
+  end for
+  for i = 0 to chat.messages.len() - 1
+    message = chat.messages.get(i)
+    content = message.content
+    if message.role == "assistant" then
+      call = _harmonyCall(content)
+      if call is void then
+        if str.contains(content, "<|") then return _bad("invalid saved Harmony response") end if
+        output.appendString(HARMONY_START + "assistant" + HARMONY_FINAL + content + HARMONY_END)
+        lastTool = ""
+      else
+        if i > lastUser and call[2] > len(HARMONY_START) then
+          prefix = str.substr(content, 0, call[2] - len(HARMONY_START))
+          if str.startsWith(prefix, "<|channel|>analysis" + HARMONY_MESSAGE) and str.endsWith(prefix, HARMONY_END) then
+            output.appendString(HARMONY_START + "assistant" + prefix)
+          end if
+        end if
+        lastTool = call[0]
+        output.appendString(HARMONY_START + "assistant to=functions." + lastTool + "<|channel|>commentary json" +
+          HARMONY_MESSAGE + json.stringify(call[1]) + HARMONY_CALL)
+      end if
+    else
+      if str.contains(content, "<|") then return _bad("message contains a Harmony delimiter") end if
+      role = message.role
+      if role == "tool" then
+        if lastTool == "" then return _bad("Harmony tool result has no preceding call") end if
+        role = "functions." + lastTool + " to=assistant<|channel|>commentary"
+      end if
+      output.appendString(HARMONY_START + role + HARMONY_MESSAGE + content + HARMONY_END)
+    end if
+  end for
+  output.appendString(HARMONY_START + "assistant")
+  return output.toString()
+end function
+
+function _streamTextEnd(text, flush, profile)
+  opening = TOOL_CALL_OPEN
+  if profile == "mistral" then opening = MISTRAL_CALL end if
+  marker = str.indexOf(text, opening, 0)
   if marker >= 0 then return marker end if
   size = len(text)
   if not flush then
     // Hold only a potential tool marker. Its ASCII boundary also keeps each
     // emitted piece on a UTF-8 character boundary.
-    candidate = str.lastIndexOf(text, "<")
-    if candidate >= 0 and size - candidate < len(TOOL_CALL_OPEN) and str.startsWith(TOOL_CALL_OPEN, str.substr(text, candidate, size - candidate)) then
+    candidate = str.lastIndexOf(text, opening[0])
+    if candidate >= 0 and size - candidate < len(opening) and str.startsWith(opening, str.substr(text, candidate, size - candidate)) then
       return candidate
     end if
   end if
@@ -50,6 +268,20 @@ end function
 
 function _bad(message)
   return error(CHAT_ERROR, message)
+end function
+
+function supportsReasoning(profile, mode)
+  if mode == "auto" then return true end if
+  if profile == "harmony" then return mode == "low" or mode == "medium" or mode == "high" end if
+  return (profile == "qwen3" or profile == "qwen35") and (mode == "off" or mode == "on")
+end function
+
+function _qwenThinking(profile, mode)
+  return (profile == "qwen3" and mode != "off") or (profile == "qwen35" and mode == "on")
+end function
+
+function _matchingHistoryProfile(current, saved)
+  return current == saved or (current == "qwen3" and saved == "qwen25")
 end function
 
 struct Message
@@ -235,7 +467,7 @@ function _toolSystem(tools, systemPrompt, profile)
   for i = 0 to len(tools) - 1
     prompt = prompt + "\n" + _toolSchema(tools[i])
   end for
-  if profile == "qwen25" then
+  if profile == "qwen25" or profile == "qwen3" then
     prompt = prompt + "\n</tools>\n\nFor each function call, reply with a JSON object inside <tool_call></tool_call> tags: <tool_call>{\"name\":\"function_name\",\"arguments\":{\"parameter_name\":\"actual value\"}}</tool_call>. Required parameters MUST be specified. If no function is appropriate, answer normally."
   else
     prompt = prompt + "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n\nFunction calls MUST use the specified format. Required parameters MUST be specified. If no function is appropriate, answer normally."
@@ -273,13 +505,18 @@ end function
 
 function _visible(raw, profile, reasoningMode = "auto")
   if profile == "remote" then return str.trim(raw) end if
+  if profile == "harmony" then
+    bounds = _harmonyVisible(raw, true)
+    return str.trim(str.substr(raw, bounds[0], bounds[1] - bounds[0]))
+  end if
+  if profile == "mistral" then return str.trim(str.substr(raw, 0, _streamTextEnd(raw, true, profile))) end if
   if profile == "qwen3asr" then
     speech = str.indexOf(raw, "<asr_text>", 0)
     if speech >= 0 then raw = str.substr(raw, speech + 10, len(raw) - speech - 10) end if
   end if
   endThink = str.indexOf(raw, "</think>", 0)
   if endThink >= 0 then raw = str.substr(raw, endThink + 8, len(raw) - endThink - 8) end if
-  if endThink < 0 and profile == "qwen35" and (reasoningMode == "on" or str.startsWith(raw, QWEN_THINK_PREFIX)) then return "" end if
+  if endThink < 0 and (_qwenThinking(profile, reasoningMode) or (profile == "qwen35" and str.startsWith(raw, QWEN_THINK_PREFIX))) then return "" end if
   callAt = str.indexOf(raw, "<tool_call>", 0)
   if callAt >= 0 then raw = str.substr(raw, 0, callAt) end if
   return str.trim(raw)
@@ -307,19 +544,8 @@ function parseToolCalls(raw)
       argumentsValue = json.get(parsed, "arguments")
       if nameValue is void or nameValue.kind != "string" or not _identifier(nameValue.stringValue) then return _bad("invalid JSON tool name") end if
       if argumentsValue is void or argumentsValue.kind != "object" then return _bad("JSON tool arguments must be an object") end if
-      args = list.List.new()
-      if len(argumentsValue.objectKeys) > 0 then
-        for i = 0 to len(argumentsValue.objectKeys) - 1
-          key = argumentsValue.objectKeys[i]
-          if not _identifier(key) then return _bad("invalid JSON tool parameter name") end if
-          item = argumentsValue.objectValues[i]
-          value = item.stringValue
-          if item.kind != "string" then value = try(json.stringify(item)) end if
-          if typeof(value) == "error" then return value end if
-          args.add(Argument(key, value))
-        end for
-      end if
-      calls.add(ToolCall(nameValue.stringValue, args.toArray()))
+      call = _jsonCall(nameValue.stringValue, argumentsValue)
+      calls.add(call)
       cursor = finish + 12
       continue
     end if
@@ -423,6 +649,7 @@ struct Chat
   pendingCalls
   pendingIndex
   streaming
+  streamVisible
   streamAnswer
   summary
   closed
@@ -437,7 +664,7 @@ struct Chat
       if typeof(target) == "error" then return target end if
       session = remote.RemoteSession.create()
       configured = session.configure(settings.timeoutMs, settings.stopSequences)
-      return Chat(remote.RemoteModel("Remote"), session, settings, "remote", list.List.new(), list.List.new(), [], 0, false, void, "", false)
+      return Chat(remote.RemoteModel("Remote"), session, settings, "remote", list.List.new(), list.List.new(), [], 0, false, 0, void, "", false)
 #else
       return _bad("remote inference is available on Windows")
 #endif
@@ -448,7 +675,10 @@ struct Chat
     if profile == "auto" then
       template = try(model.chatTemplate())
       if typeof(template) == "error" then model.close() return template end if
-      if str.contains(template, "<asr_text>") then profile = "qwen3asr"
+      if model.handle.loader.architecture == "gpt-oss" then profile = "harmony"
+      else if model.handle.loader.architecture == "mistral3" then profile = "mistral"
+      else if model.handle.loader.architecture == "qwen3" and str.contains(template, "enable_thinking") then profile = "qwen3"
+      else if str.contains(template, "<asr_text>") then profile = "qwen3asr"
       else if str.contains(template, "<|start_header_id|>") then profile = "llama3"
       else if str.contains(template, "<function=") then profile = "qwen35"
       else if str.contains(template, "<tool_call>") then profile = "qwen25"
@@ -456,7 +686,7 @@ struct Chat
       else model.close() return _bad("unknown chat template; set chatProfile explicitly")
       end if
     end if
-    if profile != "qwen35" and settings.reasoningMode != "auto" then model.close() return _bad("reasoningMode off/on is only supported by the qwen35 profile") end if
+    if not supportsReasoning(profile, settings.reasoningMode) then model.close() return _bad("reasoning mode is incompatible with " + profile) end if
     if len(settings.projectorPath) > 0 then
       attached = try(model.attachProjector(settings.projectorPath))
       if typeof(attached) == "error" then model.close() return attached end if
@@ -468,7 +698,7 @@ struct Chat
     end if
     configured = try(session.configure(settings.timeoutMs, settings.stopSequences))
     if typeof(configured) == "error" then session.close() model.close() return configured end if
-    return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, void, "", false)
+    return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, "", false)
   end function
 
   function addTool(tool)
@@ -542,9 +772,9 @@ struct Chat
       if typeof(raw) != "error" then break end if
       if this.settings.contextOverflow == "error" or not str.contains(raw.message, "exceed the session context") or not this.trimOldestTurn() then return raw end if
     end while
-    calls = try(parseToolCalls(raw))
+    calls = try(_calls(raw, this.profile))
     if typeof(calls) == "error" then return calls end if
-    this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
+    this.rememberAssistant(raw, calls)
     this.pendingCalls = calls
     this.pendingIndex = 0
     return Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, this.session.stats())
@@ -618,6 +848,7 @@ struct Chat
     if this.closed or this.streaming then return _bad("chat is closed or already streaming") end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls first") end if
     this.streamAnswer = void
+    this.streamVisible = 0
     if this.profile == "remote" then
       started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary))
       if typeof(started) == "error" then return started end if
@@ -639,13 +870,26 @@ struct Chat
 
   function nextPiece()
     if not this.streaming then return _bad("no active stream") end if
-    piece = try(this.session.nextPiece())
-    if typeof(piece) == "error" then
-      this.streaming = false
-      this.messages.pop()
-      return piece
-    end if
-    if piece is not void then return piece end if
+    while true
+      piece = try(this.session.nextPiece())
+      if typeof(piece) == "error" then
+        this.streaming = false
+        this.messages.pop()
+        return piece
+      end if
+      if this.profile == "harmony" then
+        raw = this.session.resultText()
+        bounds = _harmonyVisible(raw, piece is void)
+        if bounds[1] > bounds[0] then
+          start = math.max(this.streamVisible, bounds[0])
+          if bounds[1] > start then
+            this.streamVisible = bounds[1]
+            return str.substr(raw, start, bounds[1] - start)
+          end if
+        end if
+      else if piece is not void then return piece end if
+      if piece is void then break end if
+    end while
     this.streaming = false
     stats = this.session.stats()
     if stats.finishReason == "timeout" or stats.finishReason == "cancel" then
@@ -656,10 +900,10 @@ struct Chat
     raw = this.session.resultText()
     calls = []
     if this.profile != "remote" then
-      calls = try(parseToolCalls(raw))
+      calls = try(_calls(raw, this.profile))
       if typeof(calls) == "error" then this.messages.pop() return calls end if
     end if
-    this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
+    this.rememberAssistant(raw, calls)
     this.pendingCalls = calls
     this.pendingIndex = 0
     this.streamAnswer = Response(_visible(raw, this.profile, this.settings.reasoningMode), calls, raw, stats)
@@ -711,15 +955,30 @@ struct Chat
   end function
 
   function assistantHistory(raw)
-    if this.profile == "qwen35" then
-      if this.settings.reasoningMode == "on" then return QWEN_THINK_PREFIX + raw end if
+    if this.profile == "qwen35" or this.profile == "qwen3" then
+      if _qwenThinking(this.profile, this.settings.reasoningMode) then return QWEN_THINK_PREFIX + raw end if
       return QWEN_NONTHINK_PREFIX + raw
     end if
     return raw
   end function
 
+  function rememberAssistant(raw, calls)
+    if this.profile == "harmony" then
+      visible = _visible(raw, this.profile)
+      content = visible
+      if len(calls) > 0 then content = raw end if
+      this.messages.add(Message("assistant", content, [], visible, []))
+    else if this.profile == "mistral" or this.profile == "qwen3" then
+      this.messages.add(Message("assistant", this.assistantHistory(raw), [], _visible(raw, this.profile, this.settings.reasoningMode), []))
+    else
+      this.messages.add(Message("assistant", this.assistantHistory(raw), [], raw, []))
+    end if
+  end function
+
   function formatPrompt()
     if this.closed then return _bad("chat is closed") end if
+    if this.profile == "harmony" then return _harmonyPrompt(this) end if
+    if this.profile == "mistral" then return _mistralPrompt(this) end if
     allTools = this.tools.toArray()
     system = _toolSystem(allTools, this.settings.systemPrompt, this.profile)
     if len(this.summary) > 0 then system = system + "\n\nConversation summary:\n" + this.summary end if
@@ -737,7 +996,7 @@ struct Chat
     for i = 0 to this.messages.len() - 1
       message = this.messages.get(i)
       if message.role == "tool" then
-        if this.profile == "qwen35" or this.profile == "qwen25" then
+        if this.profile == "qwen35" or this.profile == "qwen25" or this.profile == "qwen3" then
           if not toolOpen then output.appendString("<|im_start|>user") toolOpen = true end if
           output.appendString("\n<tool_response>\n")
           output.appendString(message.content)
@@ -767,8 +1026,8 @@ struct Chat
       output.appendString("<|im_end|>\n")
     end if
     if this.profile == "llama3" then output.appendString("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    else if this.profile == "qwen35" then
-      if this.settings.reasoningMode == "on" then output.appendString("<|im_start|>assistant\n" + QWEN_THINK_PREFIX)
+    else if this.profile == "qwen35" or this.profile == "qwen3" then
+      if _qwenThinking(this.profile, this.settings.reasoningMode) then output.appendString("<|im_start|>assistant\n" + QWEN_THINK_PREFIX)
       else output.appendString("<|im_start|>assistant\n" + QWEN_NONTHINK_PREFIX) end if
     else output.appendString("<|im_start|>assistant\n") end if
     return output.toString()
@@ -825,7 +1084,7 @@ struct Chat
     if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("restore requires an idle conversation") end if
     history = try(readHistory(path))
     if typeof(history) == "error" then return history end if
-    if history.modelPath != this.settings.modelPath or history.profile != this.profile or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    if history.modelPath != this.settings.modelPath or not _matchingHistoryProfile(this.profile, history.profile) or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
     cleared = this.reset()
     this.summary = history.summary
     for each message in history.messages
@@ -849,7 +1108,7 @@ struct Chat
     if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or modelPath.stringValue != settings.modelPath or profile is void or profile.kind != "string" or summary is void or summary.kind != "string" or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
     conversation = try(Chat.open(settings))
     if typeof(conversation) == "error" then return conversation end if
-    if conversation.profile != profile.stringValue or len(summary.stringValue) > settings.maxSummaryChars then conversation.close() return _bad("chat profile or summary is incompatible") end if
+    if not _matchingHistoryProfile(conversation.profile, profile.stringValue) or len(summary.stringValue) > settings.maxSummaryChars then conversation.close() return _bad("chat profile or summary is incompatible") end if
     conversation.summary = summary.stringValue
     if len(entries.arrayItems) > 0 then
       for i = 0 to len(entries.arrayItems) - 1
@@ -1016,13 +1275,13 @@ struct Agent
         if typeof(piece) == "error" then return this.streamError(piece) end if
         if piece is not void then
           this.streamRaw = this.streamRaw + piece
-          if this.chat.profile == "qwen35" and this.chat.settings.reasoningMode == "on" then
+          if _qwenThinking(this.chat.profile, this.chat.settings.reasoningMode) then
             thoughtEnd = str.indexOf(this.streamRaw, "</think>", 0)
             if thoughtEnd < 0 then continue end if
             if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
           end if
           safeEnd = len(this.streamRaw)
-          if this.chat.profile != "remote" then safeEnd = _streamTextEnd(this.streamRaw, false) end if
+          if this.chat.profile != "remote" and this.chat.profile != "harmony" then safeEnd = _streamTextEnd(this.streamRaw, false, this.chat.profile) end if
           if safeEnd > this.streamEmitted then
             visible = str.substr(this.streamRaw, this.streamEmitted, safeEnd - this.streamEmitted)
             this.streamEmitted = safeEnd
@@ -1033,13 +1292,13 @@ struct Agent
         response = try(this.chat.streamResponse())
         if typeof(response) == "error" then return this.streamError(response) end if
         this.streamResponseValue = response
-        if this.chat.profile == "qwen35" and this.chat.settings.reasoningMode == "on" then
+        if _qwenThinking(this.chat.profile, this.chat.settings.reasoningMode) then
           thoughtEnd = str.indexOf(this.streamRaw, "</think>", 0)
           if thoughtEnd < 0 then this.streamEmitted = len(this.streamRaw)
           else if this.streamEmitted < thoughtEnd + 8 then this.streamEmitted = thoughtEnd + 8 end if
         end if
         safeEnd = len(this.streamRaw)
-        if this.chat.profile != "remote" then safeEnd = _streamTextEnd(this.streamRaw, true) end if
+        if this.chat.profile != "remote" and this.chat.profile != "harmony" then safeEnd = _streamTextEnd(this.streamRaw, true, this.chat.profile) end if
         if safeEnd > this.streamEmitted then
           visible = str.substr(this.streamRaw, this.streamEmitted, safeEnd - this.streamEmitted)
           this.streamEmitted = safeEnd

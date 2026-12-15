@@ -5,6 +5,9 @@ package std.llm_qwen_gpu
 import std.bytes as raw
 import std.ds.list as lists
 import std.llm_llama_cpu as reference
+import std.llm_gpt_oss as oss
+import std.llm_gguf as gguf
+import std.llm_iq as iq
 import std.llm_spirv_graph as shaders
 import std.llm_tensor as tensor
 import std.llm_gpu_plan as gpuPlan
@@ -61,6 +64,9 @@ struct Arena
   packed
   packedSource
   packedWidth
+  grid3
+  levels4
+  packedQ8
 
   function space(words)
     offset = this.nextWord
@@ -73,6 +79,28 @@ struct Arena
   function constant(values)
     offset = this.space(len(values))
     this.constants.add([offset, tensor.packFloat32(values)])
+    return offset
+  end function
+
+  function codebook(kind)
+    if kind == gguf.TYPE_IQ3_XXS then
+      if this.grid3 == 0 then this.grid3 = this.words(iq.grid3()) end if
+      return this.grid3
+    end if
+    if kind == gguf.TYPE_IQ4_XS then
+      if this.levels4 == 0 then this.levels4 = this.words(iq.levels4()) end if
+      return this.levels4
+    end if
+    return 0
+  end function
+
+  function words(values)
+    data = bytes(len(values) * 4)
+    for i = 0 to len(values) - 1
+      raw.writeU32LE(data, i * 4, values[i])
+    end for
+    offset = this.space(len(values))
+    this.constants.add([offset, data])
     return offset
   end function
 
@@ -93,26 +121,46 @@ struct Arena
   end function
 
   function project(matrix, input, output, finalPass, waitBefore)
+    return this.projectBias(matrix, input, output, finalPass, waitBefore, void)
+  end function
+
+  function projectBias(matrix, input, output, finalPass, waitBefore, biases)
     operation = shaders.PROJECT + matrix.kind
     packedStride = 0
-    if this.packed > 0 and shaders.packedKind(matrix.kind) then
+    biasOffset = 0
+    supported = this.packedQ8 and matrix.kind == gguf.TYPE_Q8_0
+#if defined(MLLM_MINILANG_VULKAN)
+    supported = supported or shaders.packedKind(matrix.kind)
+#endif
+    if this.packed > 0 and supported then
       operation = shaders.DOT_PROJECT + matrix.kind
+      if biases is not void and matrix.kind == gguf.TYPE_Q8_0 then biasOffset = this.constant(biases) end if
       groups = matrix.width div 32
       packedStride = groups * 10
       if this.packedSource != input or this.packedWidth != matrix.width then
-        this.dispatch(shaders.QUANT_INPUT, void, [input, matrix.width, this.packed, packedStride], 1, groups, not finalPass, finalPass, true)
+        this.quantize(input, matrix.width, not finalPass, finalPass)
         this.packedSource = input
         this.packedWidth = matrix.width
         waitBefore = true // The projection reads the result of quantization.
       end if
     end if
     offset = output
+    table = this.codebook(matrix.kind)
     for each part in matrix.accelerator.graphParts
       rows = part.rows
-      this.dispatch(operation, part.buffer, [input, offset, matrix.width, rows, matrix.rows, matrix.width, this.packed, packedStride], 1, (rows + 3) div 4, not finalPass, finalPass, waitBefore)
+      partBias = 0
+      if biasOffset != 0 then partBias = biasOffset + offset - output end if
+      this.dispatch(operation, part.buffer, [input, offset, matrix.width, rows, matrix.rows, matrix.width, this.packed, packedStride, table, partBias], 1, (rows + 3) div 4, not finalPass, finalPass, waitBefore)
       offset = offset + rows
       waitBefore = false // Parts write disjoint output rows.
     end for
+    if biases is not void and biasOffset == 0 then this.bias(output, matrix.rows, biases) end if
+    return true
+  end function
+
+  function quantize(input, width, perToken, finalPass)
+    groups = width div 32
+    this.dispatch(shaders.QUANT_INPUT, void, [input, width, this.packed, groups * 10], 1, groups, perToken, finalPass, true)
   end function
 
   function norm(source, output, width, heads, rowStride, inputStride, outputStride, weights, epsilon, isL2, finalPass, waitBefore)
@@ -123,6 +171,57 @@ struct Arena
 
   function vectorOp(operation, left, right, width, output)
     this.dispatch(operation, void, [left, right, width, output], _groups(width), 1, true, false, true)
+  end function
+
+  function bias(values, width, weights)
+    bias = this.constant(weights)
+    this.dispatch(shaders.BIAS, void, [values, bias, width], _groups(width), 1, true, false, true)
+  end function
+
+  function experts(matrix, input, output, rows, routes, picks, inputStride)
+    first = 0
+    operation = shaders.EXPERT_PROJECT
+    packedStride = 0
+    packedSlot = 0
+    if this.packed > 0 then
+      operation = shaders.EXPERT_DOT
+      packedStride = (matrix.width + inputStride * (picks - 1)) div 32 * 10
+      packedSlot = inputStride div 32 * 10
+    end if
+    for each part in matrix.accelerator.graphParts
+      args = [input, output, matrix.width, part.rows, rows * picks, matrix.width + inputStride * (picks - 1), this.packed, packedStride,
+        picks, routes, rows, first, inputStride, packedSlot]
+      this.dispatch(operation, part.buffer, args, picks, (rows + 3) div 4, true, false, first == 0)
+      first += part.rows
+    end for
+  end function
+
+  function expertGate(layer, output, rows, routes, picks)
+#if defined(MLLM_MINILANG_CUDA)
+    if this.packed == 0 then return false end if
+    gate = layer.gate.accelerator.graphParts
+    up = layer.up.accelerator.graphParts
+    if len(gate) != len(up) then return false end if
+    for i = 0 to len(gate) - 1
+      if gate[i].rows != up[i].rows then return false end if
+    end for
+    gateBias = this.constant(layer.gateBias)
+    upBias = this.constant(layer.upBias)
+    width = layer.gate.width
+    packedStride = (width div 32) * 10
+    first = 0
+    for i = 0 to len(gate) - 1
+      part = gate[i]
+      address = up[i].buffer.handle
+      args = [gateBias, output, width, part.rows, rows * picks, upBias, this.packed, packedStride,
+        picks, routes, rows, first, address & 0xFFFFFFFF, (address >> 32) & 0xFFFFFFFF, _bits(oss.SWIGLU_LIMIT), _bits(oss.SWIGLU_ALPHA)]
+      this.dispatch(shaders.EXPERT_GATE_DOT, part.buffer, args, picks, (rows + 3) div 4, true, false, first == 0)
+      first += part.rows
+    end for
+    return true
+#else
+    return false
+#endif
   end function
 end struct
 
@@ -158,30 +257,60 @@ function open(model, compute, context, requestedBatch)
   batch = math.min(math.min(MAX_BATCH, requestedBatch), math.max(1, MAX_ATTENTION_SCRATCH_BYTES div scoreBytes))
   kvWords = context * model.headWidth * model.kvHeadCount * 2
   if kvWords * 4 > compute.storageRange then return end if
-  arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0)
   llama = model is reference.LlamaModel
-  recurrent = not llama and model.recurrent
-  scratch = _scratch(arena, model, context, compute.packedDot, llama)
+  gptOss = model is oss.Model
+  arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, gptOss)
+  recurrent = not llama and not gptOss and model.recurrent
   input = arena.space(shaders.INPUT_WORDS * batch)
+  hidden = arena.vector(model.width)
   deviceEmbedding = model.embedding.accelerator is not void
+  packedDot = gptOss and compute.packedDot
+#if defined(MLLM_MINILANG_VULKAN)
+  packedDot = compute.packedDot
+#endif
+  scratch = _scratch(arena, model, context, packedDot, llama or gptOss, hidden)
+  experts = void
+  if gptOss then
+    picks = model.activeExperts
+    experts = [arena.vector(model.expertCount), arena.vector(2 * picks), arena.vector(model.ffn * picks),
+      arena.vector(model.ffn * picks), arena.vector(model.width * picks)]
+  end if
   if deviceEmbedding then _embedding(arena, model.embedding, input, scratch.hidden) end if
   sharedRope = void
   sections = [0, 0, 0]
   if not llama then
     sharedRope = arena.constant(model.rope)
-    if len(model.ropeSections) >= 3 then sections = model.ropeSections end if
+    if not gptOss and len(model.ropeSections) >= 3 then sections = model.ropeSections end if
   end if
   epsilon = _bits(model.epsilon)
   for each layer in model.layers
     attentionNorm = arena.constant(layer.attentionNorm)
     arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, attentionNorm, epsilon, false, false, true)
     output = void
-    if llama then
-      rope = arena.constant(layer.rope)
+    if gptOss then
+      arena.projectBias(layer.query, scratch.norm, scratch.query, false, true, layer.queryBias)
+      arena.projectBias(layer.key, scratch.norm, scratch.normalizedKey, false, false, layer.keyBias)
+      arena.projectBias(layer.value, scratch.norm, scratch.value, false, false, layer.valueBias)
+      _attention(arena, scratch, model, context, kvWords, sharedRope, len(model.rope), 1, input, sections, 0,
+        layer.window, arena.constant(layer.sinks), model.concentration)
+      output = layer.attentionOut
+    else if llama then
+      rotary = layer.rope
+      concentration = 1.0
+      original = 0
+      temperature = 0.0
+      if rotary is reference.MistralRope then
+        concentration = rotary.concentration
+        original = rotary.originalContext
+        temperature = rotary.temperature
+        rotary = rotary.frequencies
+      end if
+      rope = arena.constant(rotary)
       arena.project(layer.query, scratch.norm, scratch.query, false, true)
       arena.project(layer.key, scratch.norm, scratch.normalizedKey, false, false)
       arena.project(layer.value, scratch.norm, scratch.value, false, false)
-      _attention(arena, scratch, model, context, kvWords, rope, len(layer.rope), 2, input, sections, 0)
+      _attention(arena, scratch, model, context, kvWords, rope, len(rotary), 2, input, sections, 0, 0, 0,
+        concentration, original, temperature)
       output = layer.attentionOut
     else
       if layer.linear then
@@ -192,16 +321,22 @@ function open(model, compute, context, requestedBatch)
       end if
       output = layer.attention.output
     end if
-    arena.project(output, scratch.attended, scratch.residual, false, true)
+    attentionBias = void
+    if gptOss then attentionBias = layer.attentionBias end if
+    arena.projectBias(output, scratch.attended, scratch.residual, false, true, attentionBias)
     arena.vectorOp(shaders.RESIDUAL, scratch.hidden, scratch.residual, model.width, scratch.hidden)
 
     norm = arena.constant(layer.feedForwardNorm)
     arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, norm, epsilon, false, false, true)
-    arena.project(layer.gate, scratch.norm, scratch.ffGate, false, true)
-    arena.project(layer.up, scratch.norm, scratch.ffUp, false, false)
-    arena.vectorOp(shaders.FEED_GATE, scratch.ffGate, scratch.ffUp, layer.gate.rows, scratch.ffGate)
-    arena.project(layer.down, scratch.ffGate, scratch.residual, false, true)
-    arena.vectorOp(shaders.RESIDUAL, scratch.hidden, scratch.residual, model.width, scratch.hidden)
+    if gptOss then
+      _mixture(arena, scratch, model, layer, experts)
+    else
+      arena.project(layer.gate, scratch.norm, scratch.ffGate, false, true)
+      arena.project(layer.up, scratch.norm, scratch.ffUp, false, false)
+      arena.vectorOp(shaders.FEED_GATE, scratch.ffGate, scratch.ffUp, layer.gate.rows, scratch.ffGate)
+      arena.project(layer.down, scratch.ffGate, scratch.residual, false, true)
+      arena.vectorOp(shaders.RESIDUAL, scratch.hidden, scratch.residual, model.width, scratch.hidden)
+    end if
   end for
   norm = arena.constant(model.finalNorm)
   logits = arena.space(model.output.rows)
@@ -219,7 +354,7 @@ function open(model, compute, context, requestedBatch)
     if state.recurrent then size = size * (gpuPlan.CHECKPOINTS + 1) end if
     if size > compute.storageRange then return end if
   end for
-  plan = gpuPlan.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, scratch.hidden, logits, model.output.rows, best)
+  plan = gpuPlan.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, hidden, logits, model.output.rows, best)
   execution = compute.prepareGraph(plan)
   return Session(model, execution, context, 0, batch, false, deviceEmbedding, recurrent)
 end function
@@ -228,12 +363,37 @@ function _embedding(arena, matrix, input, hidden)
   first = 0
   for each part in matrix.accelerator.graphParts
     rows = part.rows
-    arena.dispatch(shaders.EMBEDDING + matrix.kind, part.buffer, [input, hidden, matrix.width, first, rows], _groups(matrix.width), 1, true, false, false)
+    arena.dispatch(shaders.EMBEDDING + matrix.kind, part.buffer, [input, hidden, matrix.width, first, rows, arena.codebook(matrix.kind)], _groups(matrix.width), 1, true, false, false)
     first = first + rows
   end for
 end function
 
-function _scratch(arena, model, context, packedDot, llama)
+function _mixture(arena, scratch, model, layer, offsets)
+  scores = offsets[0]
+  routes = offsets[1]
+  gate = offsets[2]
+  up = offsets[3]
+  down = offsets[4]
+  picks = model.activeExperts
+  arena.project(layer.router, scratch.norm, scores, false, true)
+  arena.bias(scores, model.expertCount, layer.routerBias)
+  arena.dispatch(shaders.ROUTE, void, [scores, routes, model.expertCount, picks], 1, 1, true, false, true)
+  if arena.packed > 0 then arena.quantize(scratch.norm, model.width, true, false) end if
+  if not arena.expertGate(layer, gate, model.ffn, routes, picks) then
+    arena.experts(layer.gate, scratch.norm, gate, model.ffn, routes, picks, 0)
+    arena.experts(layer.up, scratch.norm, up, model.ffn, routes, picks, 0)
+    gateBias = arena.constant(layer.gateBias)
+    upBias = arena.constant(layer.upBias)
+    args = [gate, up, model.ffn, gateBias, upBias, picks, routes, _bits(oss.SWIGLU_LIMIT), _bits(oss.SWIGLU_ALPHA)]
+    arena.dispatch(shaders.EXPERT_GATE, void, args, _groups(model.ffn), picks, true, false, true)
+  end if
+  if arena.packed > 0 then arena.quantize(gate, model.ffn * picks, true, false) end if
+  arena.experts(layer.down, gate, down, model.width, routes, picks, model.ffn)
+  downBias = arena.constant(layer.downBias)
+  arena.dispatch(shaders.EXPERT_MIX, void, [down, scratch.hidden, model.width, downBias, 0, picks, routes], _groups(model.width), 1, true, false, true)
+end function
+
+function _scratch(arena, model, context, packedDot, dense, hidden)
   query = model.headWidth * model.headCount
   kv = model.headWidth * model.kvHeadCount
   maxMixed = query * 2
@@ -242,8 +402,8 @@ function _scratch(arena, model, context, packedDot, llama)
   maxHeads = 1
   maxFfn = 1
   for each layer in model.layers
-    maxFfn = math.max(maxFfn, layer.gate.rows)
-    if llama or not layer.linear then continue end if
+    if not (model is oss.Model) then maxFfn = math.max(maxFfn, layer.gate.rows) end if
+    if dense or not layer.linear then continue end if
     attention = layer.attention
     maxMixed = math.max(maxMixed, attention.qkv.rows)
     maxQuery = math.max(maxQuery, attention.headWidth * attention.keyHeads * 2)
@@ -252,9 +412,10 @@ function _scratch(arena, model, context, packedDot, llama)
   end for
   if packedDot then
     widest = math.max(model.width, math.max(maxFfn, maxState))
+    if model is oss.Model then widest = math.max(widest, model.ffn * model.activeExperts) end if
     arena.packed = arena.vector(((widest + 31) div 32) * 10)
   end if
-  return Scratch(arena.vector(model.width), arena.vector(model.width), arena.vector(maxMixed), arena.vector(kv), arena.vector(kv), arena.vector(maxState), arena.vector(maxHeads), arena.vector(maxHeads), arena.vector(maxMixed), arena.vector(maxQuery), arena.vector(kv), arena.vector(maxState), arena.vector(maxState), arena.vector(model.width), arena.vector(maxFfn), arena.vector(maxFfn), arena.vector(model.headCount * (context + 1)))
+  return Scratch(hidden, arena.vector(model.width), arena.vector(maxMixed), arena.vector(kv), arena.vector(kv), arena.vector(maxState), arena.vector(maxHeads), arena.vector(maxHeads), arena.vector(maxMixed), arena.vector(maxQuery), arena.vector(kv), arena.vector(maxState), arena.vector(maxState), arena.vector(model.width), arena.vector(maxFfn), arena.vector(maxFfn), arena.vector(model.headCount * (context + 1)))
 end function
 
 function _linear(arena, scratch, layer, epsilon)
@@ -299,7 +460,8 @@ function _qwenProjections(arena, scratch, model, layer, epsilon)
   return 0
 end function
 
-function _attention(arena, scratch, model, context, kvWords, rope, pairs, pairStep, input, sections, gate)
+function _attention(arena, scratch, model, context, kvWords, rope, pairs, pairStep, input, sections, gate, window = 0, sinks = 0,
+    concentration = 1.0, original = 0, temperature = 0.0)
   width = model.headWidth
   heads = model.headCount
   kvHeads = model.kvHeadCount
@@ -309,8 +471,9 @@ function _attention(arena, scratch, model, context, kvWords, rope, pairs, pairSt
   axes = [sections[0], sections[1], sections[2]]
   arena.dispatch(shaders.ROTARY, void, [scratch.query, rope, pairs, heads * pairs, width, query, pairStep, input] + axes, _groups(heads * pairs), 1, true, false, true)
   arena.dispatch(shaders.ROTARY, void, [scratch.normalizedKey, rope, pairs, kvHeads * pairs, width, kv, pairStep, input] + axes, _groups(kvHeads * pairs), 1, true, false, false)
-  scale = _bits(1.0 / math.sqrt(width))
-  args = [scratch.query, scratch.normalizedKey, scratch.value, scratch.scores, scratch.attended, gate, width, heads, kvHeads, context, scale]
+  scale = _bits(concentration * concentration / math.sqrt(width))
+  args = [scratch.query, scratch.normalizedKey, scratch.value, scratch.scores, scratch.attended, gate, width, heads, kvHeads, context,
+    scale, window, sinks, original, _bits(temperature)]
   arena.dispatch(shaders.KV_APPEND, state, args, _groups(kv), 1, true, false, true)
   arena.dispatch(shaders.SCORES, state, args, 0, heads, true, false, true)
   arena.dispatch(shaders.SOFTMAX, state, args, _groups(heads), 1, true, false, true)

@@ -23,6 +23,13 @@ const VALUES = 1111
 const BEST_TOKEN = 1112
 const QUANT_INPUT = 1113
 const BEST_TOKEN_PART = 1114
+const EXPERT_PROJECT = 1115
+const BIAS = 1116
+const ROUTE = 1117
+const EXPERT_GATE = 1118
+const EXPERT_MIX = 1119
+const EXPERT_DOT = 1120
+const EXPERT_GATE_DOT = 1121 // CUDA uses both resident expert matrices in one kernel.
 const LOGITS_TILE = 1024
 const BATCH_PROJECT = 1200
 const DOT_PROJECT = 1300
@@ -181,10 +188,10 @@ function code(operation, subgroup32)
   x = 64
   y = 1
   projection = operation >= PROJECT and operation < RMS or operation >= BATCH_PROJECT and operation < EMBEDDING
-  if projection then x = 32 y = 4 end if
+  if projection or operation == EXPERT_PROJECT or operation == EXPERT_DOT then x = 32 y = 4 end if
   if operation == QUANT_INPUT then x = 32 end if
-  subgroup = projection and subgroup32 or operation == QUANT_INPUT
-  packed = operation >= DOT_PROJECT and operation < EMBEDDING
+  subgroup = projection and subgroup32 or operation == QUANT_INPUT or operation == EXPERT_DOT
+  packed = operation >= DOT_PROJECT and operation < EMBEDDING or operation == EXPERT_DOT
   _header(shader, x, y, subgroup, packed)
   if operation >= EMBEDDING then
     _embedding(shader, operation - EMBEDDING)
@@ -214,6 +221,14 @@ function code(operation, subgroup32)
     _bestToken(shader, operation == BEST_TOKEN_PART)
   else if operation == QUANT_INPUT then
     _quantInput(shader)
+  else if operation == EXPERT_PROJECT then
+    _projection(shader, gguf.TYPE_MXFP4, true)
+  else if operation == EXPERT_DOT then
+    _expertDot(shader)
+  else if operation == ROUTE then
+    _route(shader)
+  else if operation == BIAS or operation == EXPERT_GATE or operation == EXPERT_MIX then
+    _expertVector(shader, operation)
   else
     _attention(shader, operation)
   end if
@@ -293,10 +308,12 @@ function _header(s, x, y, subgroup, packed)
   for i = 0 to 31
     s.emit(43, [5, baseSpv._uint(i), i])
   end for
-  for each value in [32, 34, 48, 64, 128, 144, 160, 176, 192, 208, 210, 255, 256]
+  for each value in [32, 34, 48, 64, 66, 96, 98, 104, 108, 110, 127, 128, 136, 144, 160, 176, 192, 208, 210, 252, 255, 256]
     s.emit(43, [5, baseSpv._uint(value), value])
   end for
   s.emit(43, [5, 413, LOGITS_TILE])
+  s.emit(43, [5, 489, 0xC8643210])
+  s.emit(43, [6, 478, 0x3e800000])
   if subgroup then
     s.emit(43, [6, 408, 0x42fe0000]) // 127.0
   end if
@@ -305,6 +322,13 @@ function _header(s, x, y, subgroup, packed)
     s.emit(43, [5, 410, 0x01010101])
     s.emit(43, [5, 411, 0x03030303])
     s.emit(43, [5, 412, 0x20202020])
+    s.emit(43, [5, 414, 0x07070707])
+    s.emit(43, [5, 415, 0x08080808])
+    s.emit(43, [5, 416, 0x04040404])
+    s.emit(43, [5, 417, 0x02020202])
+    s.emit(43, [5, 418, 0x00200000])
+    s.emit(43, [5, 419, 0x7f7f7f7f])
+    s.emit(43, [5, 420, 0x80808080])
   end if
   s.emit(28, [40, 6, baseSpv._uint(128)])
   s.emit(32, [41, 4, 40])
@@ -347,15 +371,15 @@ function _embedding(s, kind)
   input = s.add(s.param(0), s.mul(token, baseSpv._uint(INPUT_WORDS)))
   row = s.sub(s.asUint(s.get(input)), s.param(3))
   ownsRow = s.beginIf(s.less(row, s.param(4)))
-  weight = s.kernel.decoded(kind, s.add(s.mul(row, width), column))
+  weight = s.kernel.decoded(kind, s.add(s.mul(row, width), column), s.param(5))
   destination = s.add(s.param(1), s.add(s.mul(token, width), column))
   s.set(destination, weight)
   s.endIf(ownsRow)
   s.endIf(active)
 end function
 
-function _projection(s, kind)
-  lane = s.coordinate(0)
+function _projection(s, kind, expert = false)
+  lane = s.mod(s.coordinate(0), baseSpv._uint(32))
   row = s.coordinate(1)
   token = s.coordinate(2)
   width = s.param(2)
@@ -365,14 +389,27 @@ function _projection(s, kind)
   scratch = s.add(localBase, lane)
   // The token guard is uniform throughout the workgroup.
   enabled = s.beginIf(s.less(token, _tokenCount(s)))
+  weightRow = row
+  input = s.add(s.param(0), s.mul(token, s.param(5)))
+  output = s.add(s.param(1), s.add(s.mul(token, s.param(4)), row))
   active = s.less(row, rows)
+  if expert then
+    slot = s.divu(s.coordinate(0), baseSpv._uint(32))
+    picks = s.param(8)
+    routes = s.add(s.param(9), s.mul(token, s.mul(picks, baseSpv._uint(2))))
+    chosen = s.asUint(s.get(s.add(routes, slot)))
+    stride = s.param(10)
+    weightRow = s.sub(s.add(s.mul(chosen, stride), row), s.param(11))
+    active = s.kernel.value(167, 19, [s.less(weightRow, rows), s.less(row, stride)])
+    input = s.add(input, s.mul(slot, s.param(12)))
+    output = s.add(output, s.mul(slot, stride))
+  end if
   s.emit(62, [28, 24])
   liveRow = s.beginIf(active)
-  weightBase = s.mul(row, width)
-  input = s.add(s.param(0), s.mul(token, s.param(5)))
+  weightBase = s.mul(weightRow, width)
   cycle = s.loopFrom(27, lane, width, baseSpv._uint(32))
   col = cycle[3]
-  weight = s.kernel.decoded(kind, s.add(weightBase, col))
+  weight = s.kernel.decoded(kind, s.add(weightBase, col), s.param(8))
   value = s.get(s.add(input, col))
   sum = s.ext(50, [weight, value, s.loadF(28)]) // Fma
   s.emit(62, [28, sum])
@@ -380,10 +417,87 @@ function _projection(s, kind)
   s.endIf(liveRow)
   s.reduce(s.loadF(28), lane, scratch, 32)
   leader = s.beginIf(s.kernel.value(167, 19, [active, s.equal(lane, 22)]))
-  output = s.add(s.param(1), s.add(s.mul(token, s.param(4)), row))
   s.set(output, s.loadF(s.shared(localBase)))
   s.endIf(leader)
   s.endIf(enabled)
+end function
+
+function _route(s)
+  token = s.coordinate(2)
+  enabled = s.beginIf(s.kernel.value(167, 19, [s.equal(s.coordinate(0), 22), s.less(token, _tokenCount(s))]))
+  count = s.param(2)
+  picks = s.param(3)
+  input = s.add(s.param(0), s.mul(token, count))
+  routes = s.add(s.param(1), s.mul(token, s.mul(picks, baseSpv._uint(2))))
+  probabilities = s.add(routes, picks)
+  s.emit(62, [28, 24])
+  cycle = s.loopFrom(27, 22, picks, baseSpv._uint(1))
+  slot = cycle[3]
+  s.emit(62, [30, 46])
+  s.emit(62, [33, 22])
+  scan = s.loopFrom(29, 22, count, baseSpv._uint(1))
+  i = scan[3]
+  score = s.get(s.add(input, i))
+  better = s.beginIf(s.greater(score, s.loadF(30)))
+  s.emit(62, [30, score])
+  s.emit(62, [33, i])
+  s.endIf(better)
+  s.endLoop(scan)
+  id = s.loadU(33)
+  s.set(s.add(routes, slot), s.asFloat(id))
+  s.set(s.add(input, id), 46)
+  first = s.beginIf(s.equal(slot, 22))
+  s.emit(62, [31, s.loadF(30)])
+  s.endIf(first)
+  weight = s.ext(27, [s.minus(s.loadF(30), s.loadF(31))])
+  s.set(s.add(probabilities, slot), weight)
+  s.emit(62, [28, s.plus(s.loadF(28), weight)])
+  s.endLoop(cycle)
+  normalize = s.loopFrom(27, 22, picks, baseSpv._uint(1))
+  address = s.add(probabilities, normalize[3])
+  s.set(address, s.divide(s.get(address), s.loadF(28)))
+  s.endLoop(normalize)
+  s.endIf(enabled)
+end function
+
+function _expertVector(s, operation)
+  token = s.coordinate(2)
+  i = s.coordinate(0)
+  width = s.param(2)
+  active = s.beginIf(s.kernel.value(167, 19, [s.less(i, width), s.less(token, _tokenCount(s))]))
+  if operation == BIAS then
+    address = s.add(s.param(0), s.add(s.mul(token, width), i))
+    s.set(address, s.plus(s.get(address), s.get(s.add(s.param(1), i))))
+  else
+    picks = s.param(5)
+    routes = s.add(s.param(6), s.mul(token, s.mul(picks, baseSpv._uint(2))))
+    if operation == EXPERT_GATE then
+      slot = s.coordinate(1)
+      expert = s.asUint(s.get(s.add(routes, slot)))
+      index = s.add(s.mul(s.add(s.mul(token, picks), slot), width), i)
+      bias = s.add(s.mul(expert, width), i)
+      gate = s.add(s.param(0), index)
+      g = s.ext(37, [s.plus(s.get(gate), s.get(s.add(s.param(3), bias))), s.asFloat(s.param(7))])
+      cap = s.asFloat(s.param(7))
+      u = s.plus(s.get(s.add(s.param(1), index)), s.get(s.add(s.param(4), bias)))
+      clamped = s.ext(43, [u, s.minus(24, cap), cap])
+      s.set(gate, s.times(s.times(g, s.sigmoid(s.times(g, s.asFloat(s.param(8))))), s.plus(45, clamped)))
+    else
+      s.emit(62, [28, 24])
+      cycle = s.loopFrom(27, 22, picks, baseSpv._uint(1))
+      slot = cycle[3]
+      expert = s.asUint(s.get(s.add(routes, slot)))
+      index = s.add(s.mul(s.add(s.mul(token, picks), slot), width), i)
+      bias = s.add(s.mul(expert, width), i)
+      value = s.plus(s.get(s.add(s.param(0), index)), s.get(s.add(s.param(3), bias)))
+      weight = s.get(s.add(s.add(routes, picks), slot))
+      s.emit(62, [28, s.ext(50, [value, weight, s.loadF(28)])])
+      s.endLoop(cycle)
+      output = s.add(s.param(1), s.add(s.mul(token, width), i))
+      s.set(output, s.plus(s.get(output), s.loadF(28)))
+    end if
+  end if
+  s.endIf(active)
 end function
 
 // Each subgroup owns one output row. For prefill, keep several token dot
@@ -408,11 +522,12 @@ function _projectSubgroup(s, kind, tile, packed)
     s.emit(62, [404 + i, 24])
   end for
   if packed then
-    _packedProject(s, kind, inputs, lane, row, width)
+    if kind == gguf.TYPE_Q8_0 then _packedQ8(s, inputs, lane, row, width)
+    else _packedProject(s, kind, inputs, lane, row, width) end if
   else
     cycle = s.loopFrom(27, lane, width, baseSpv._uint(32))
     column = cycle[3]
-    weight = s.kernel.decoded(kind, s.add(weightBase, column))
+    weight = s.kernel.decoded(kind, s.add(weightBase, column), s.param(8))
     for i = 0 to tile - 1
       value = s.get(s.add(inputs[i], column))
       s.emit(62, [404 + i, s.ext(50, [weight, value, s.loadF(404 + i)])])
@@ -424,12 +539,97 @@ function _projectSubgroup(s, kind, tile, packed)
     results = results + [s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.loadF(404 + i)])]
   end for
   leader = s.beginIf(s.equal(lane, 22))
+  bias = 24
+  if packed and kind == gguf.TYPE_Q8_0 then
+    hasBias = s.less(22, s.param(9))
+    address = s.selectU(hasBias, s.add(s.param(9), row), 22)
+    bias = s.selectF(hasBias, s.get(address), 24)
+  end if
   for i = 0 to tile - 1
     valid = s.beginIf(s.less(tokens[i], count))
     output = s.add(s.param(1), s.add(s.mul(tokens[i], s.param(4)), row))
-    s.set(output, results[i])
+    value = results[i]
+    if packed and kind == gguf.TYPE_Q8_0 then value = s.plus(value, bias) end if
+    s.set(output, value)
     s.endIf(valid)
   end for
+  s.endIf(leader)
+  s.endIf(enabled)
+end function
+
+function _packedQ8(s, inputs, lane, row, width)
+  blocks = s.shr(width, baseSpv._uint(5))
+  word = s.bitAnd(lane, baseSpv._uint(7))
+  first = s.shr(lane, baseSpv._uint(3))
+  cycle = s.loopFrom(27, first, blocks, baseSpv._uint(4))
+  block = cycle[3]
+  base = s.mul(s.add(s.mul(row, blocks), block), baseSpv._uint(34))
+  address = s.add(s.add(base, baseSpv._uint(2)), s.shl(word, baseSpv._uint(2)))
+  quant = s.kernel.unalignedWord(address)
+  gain = s.kernel.half(base)
+  for i = 0 to len(inputs) - 1
+    input = s.add(inputs[i], s.mul(block, baseSpv._uint(10)))
+    signal = s.asUint(s.get(s.add(input, word)))
+    dot = s.kernel.value(4450, 62, [signal, quant, 0])
+    scale = s.times(gain, s.get(s.add(input, baseSpv._uint(8))))
+    s.emit(62, [404 + i, s.ext(50, [s.signedFloat(dot), scale, s.loadF(404 + i)])])
+  end for
+  s.endLoop(cycle)
+end function
+
+function _mxValues(s, packed)
+  // Expand four E2M1 magnitudes to [0, 1, 2, 3, 4, 6, 8, 12] per byte.
+  magnitudes = s.bitAnd(packed, 414)
+  half = s.shr(s.bitAnd(magnitudes, 416), baseSpv._uint(2))
+  low = s.bitAnd(magnitudes, 410)
+  middle = s.bitAnd(magnitudes, 417)
+  extra = s.add(s.add(low, middle), s.bitAnd(s.shl(low, baseSpv._uint(1)), middle))
+  magnitude = s.add(magnitudes, s.bitAnd(extra, s.mul(half, baseSpv._uint(255))))
+  // Exclude negative zero before negation to avoid carry into adjacent bytes.
+  nonzero = s.shr(s.bitAnd(s.add(magnitude, 419), 420), baseSpv._uint(7))
+  negative = s.bitAnd(s.shr(s.bitAnd(packed, 415), baseSpv._uint(3)), nonzero)
+  return s.add(s.bitXor(magnitude, s.mul(negative, baseSpv._uint(255))), negative)
+end function
+
+function _expertDot(s)
+  lane = s.loadU(402)
+  row = s.add(s.mul(s.coordinateOf(400, 1), baseSpv._uint(4)), s.loadU(401))
+  slot = s.coordinateOf(400, 0)
+  token = s.coordinate(2)
+  picks = s.param(8)
+  routes = s.add(s.param(9), s.mul(token, s.mul(picks, baseSpv._uint(2))))
+  expert = s.asUint(s.get(s.add(routes, slot)))
+  rows = s.param(10)
+  weightRow = s.sub(s.add(s.mul(expert, rows), row), s.param(11))
+  active = s.kernel.value(167, 19, [s.less(weightRow, s.param(3)), s.less(row, rows)])
+  active = s.kernel.value(167, 19, [active, s.less(token, _tokenCount(s))])
+  enabled = s.beginIf(active)
+  input = s.add(s.param(6), s.add(s.mul(token, s.param(7)), s.mul(slot, s.param(13))))
+  blocks = s.shr(s.param(2), baseSpv._uint(5))
+  word = s.bitAnd(lane, baseSpv._uint(3))
+  first = s.shr(lane, baseSpv._uint(2))
+  rowBase = s.mul(weightRow, blocks)
+  s.emit(62, [28, 24])
+  cycle = s.loopFrom(27, first, blocks, baseSpv._uint(8))
+  block = cycle[3]
+  base = s.mul(s.add(rowBase, block), baseSpv._uint(17))
+  data = s.kernel.unalignedWord(s.add(s.add(base, baseSpv._uint(1)), s.shl(word, baseSpv._uint(2))))
+  group = s.add(input, s.mul(block, baseSpv._uint(10)))
+  low = s.asUint(s.get(s.add(group, word)))
+  high = s.asUint(s.get(s.add(group, s.add(word, baseSpv._uint(4)))))
+  left = s.kernel.value(4450, 62, [low, _mxValues(s, data), 0])
+  right = s.kernel.value(4450, 62, [high, _mxValues(s, s.shr(data, baseSpv._uint(4))), 0])
+  total = s.kernel.value(128, 62, [left, right])
+  exponent = s.kernel.byte(base)
+  exponentBits = s.shl(s.sub(exponent, baseSpv._uint(1)), baseSpv._uint(23))
+  weightScale = s.asFloat(s.selectU(s.less(exponent, baseSpv._uint(2)), s.shl(418, exponent), exponentBits))
+  gain = s.times(weightScale, s.get(s.add(group, baseSpv._uint(8))))
+  s.emit(62, [28, s.ext(50, [s.signedFloat(total), gain, s.loadF(28)])])
+  s.endLoop(cycle)
+  dot = s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.loadF(28)])
+  leader = s.beginIf(s.equal(lane, 22))
+  output = s.add(s.param(1), s.add(s.mul(token, s.param(4)), s.add(s.mul(slot, rows), row)))
+  s.set(output, dot)
   s.endIf(leader)
   s.endIf(enabled)
 end function
@@ -476,7 +676,7 @@ function _quantInput(s)
 end function
 
 function packedKind(kind)
-  return kind == gguf.TYPE_Q4_K or kind == gguf.TYPE_Q5_K or kind == gguf.TYPE_Q6_K
+  return kind == gguf.TYPE_Q3_K or kind == gguf.TYPE_Q4_K or kind == gguf.TYPE_Q5_K or kind == gguf.TYPE_Q6_K or kind == gguf.TYPE_IQ3_XXS
 end function
 
 function _packedProject(s, kind, inputs, lane, row, width)
@@ -490,10 +690,58 @@ function _packedProject(s, kind, inputs, lane, row, width)
   index = s.add(start, block)
   if kind == gguf.TYPE_Q6_K then
     _packedQ6(s, index, block, inputs, word, byte, pair)
+  else if kind == gguf.TYPE_Q3_K then
+    _packedQ3(s, index, block, inputs, word, byte, pair)
+  else if kind == gguf.TYPE_IQ3_XXS then
+    _packedIQ3(s, index, block, inputs, word, pair)
   else
     _packedQ4Q5(s, index, block, inputs, word, byte, pair, kind == gguf.TYPE_Q5_K)
   end if
   s.endLoop(cycle)
+end function
+
+function _packedQ3(s, index, block, inputs, word, byte, pair)
+  base = s.mul(index, baseSpv._uint(110))
+  d = s.kernel.half(s.add(base, baseSpv._uint(108)))
+  shift = s.shl(pair, baseSpv._uint(1))
+  at = s.add(base, byte)
+  high = _unalignedWord(s, at)
+  for half = 0 to 1
+    group = s.add(pair, baseSpv._uint(half * 4))
+    codes = _unalignedWord(s, s.add(at, baseSpv._uint(32 + half * 32)))
+    low = s.bitAnd(s.shr(codes, shift), 411)
+    missing = s.bitAnd(s.bitXor(s.shr(high, group), 410), 410)
+    quant = s.bitOr(low, s.mul(missing, baseSpv._uint(252)))
+    scaleIndex = s.add(s.shl(group, baseSpv._uint(1)), s.shr(word, baseSpv._uint(2)))
+    scale = s.times(d, s.kernel.q3Scale(base, scaleIndex))
+    _dotAccumulate(s, inputs, block, group, word, quant, scale, 24, true)
+  end for
+end function
+
+function _packedIQ3(s, index, block, inputs, word, pair)
+  base = s.mul(index, baseSpv._uint(98))
+  d = s.kernel.half(base)
+  laneShift = s.mul(s.shr(word, baseSpv._uint(1)), baseSpv._uint(7))
+  halfShift = s.shl(s.bitAnd(word, baseSpv._uint(1)), baseSpv._uint(2))
+  for half = 0 to 1
+    group = s.add(pair, baseSpv._uint(half * 4))
+    meta = _unalignedWord(s, s.add(base, s.add(baseSpv._uint(66), s.shl(group, baseSpv._uint(2)))))
+    codes = s.add(s.shl(group, baseSpv._uint(3)), word)
+    grid = s.kernel.byte(s.add(base, s.add(baseSpv._uint(2), codes)))
+    magnitude = s.kernel.codebook(grid, s.param(8))
+    signs = s.bitAnd(s.shr(meta, laneShift), baseSpv._uint(127))
+    parity = s.bitAnd(s.kernel.value(205, 5, [signs]), baseSpv._uint(1))
+    pattern = s.shr(s.bitOr(signs, s.shl(parity, baseSpv._uint(7))), halfShift)
+    ones = 22
+    for i = 0 to 3
+      bit = s.bitAnd(s.shr(pattern, baseSpv._uint(i)), baseSpv._uint(1))
+      ones = s.bitOr(ones, s.shl(bit, baseSpv._uint(i * 8)))
+    end for
+    quant = s.add(s.bitXor(magnitude, s.mul(ones, baseSpv._uint(255))), ones)
+    numerator = s.add(s.shl(s.shr(meta, baseSpv._uint(28)), baseSpv._uint(1)), baseSpv._uint(1))
+    scale = s.times(s.times(d, 478), s.toFloat(numerator))
+    _dotAccumulate(s, inputs, block, group, word, quant, scale, 24, true)
+  end for
 end function
 
 function _packedQ4Q5(s, index, block, inputs, word, byte, pair, fiveBit)
@@ -533,7 +781,7 @@ function _packedQ4Q5(s, index, block, inputs, word, byte, pair, fiveBit)
 end function
 
 function _unalignedWord(s, address)
-  // Q6_K stores 210 bytes per block, alternating 32- and 16-bit alignment.
+  // Some quantized blocks alternate between 32- and 16-bit alignment.
   index = s.shr(address, baseSpv._uint(2))
   first = s.kernel.word(index)
   second = s.kernel.word(s.add(index, baseSpv._uint(1)))
@@ -757,6 +1005,8 @@ function _attention(s, operation)
   kvWidth = s.mul(kvHeads, width)
   stride = s.mul(kvWidth, baseSpv._uint(2))
   scoreStride = s.add(s.param(9), baseSpv._uint(1))
+  window = s.param(11)
+  first = s.selectU(s.kernel.value(167, 19, [s.less(22, window), s.less(window, count)]), s.sub(count, window), 22)
   if operation == KV_APPEND then
     active = s.beginIf(s.less(index, kvWidth))
     offset = s.add(s.mul(token, kvWidth), index)
@@ -767,7 +1017,7 @@ function _attention(s, operation)
     s.setState(s.add(cache, kvWidth), value)
     s.endIf(active)
   else if operation == SCORES then
-    active = s.beginIf(s.less(index, count))
+    active = s.beginIf(s.kernel.value(167, 19, [s.less(index, count), s.kernel.value(174, 19, [index, first])]))
     head = s.coordinate(1)
     kvHead = s.divu(head, s.divu(heads, kvHeads))
     query = s.add(s.param(0), s.add(s.mul(token, queryWidth), s.mul(head, width)))
@@ -780,19 +1030,28 @@ function _attention(s, operation)
     k = s.getState(s.add(key, col))
     s.emit(62, [28, s.ext(50, [q, k, s.loadF(28)])])
     s.endLoop(cycle)
-    s.set(s.add(score, index), s.times(s.loadF(28), s.asFloat(s.param(10))))
+    scale = s.asFloat(s.param(10))
+    length = s.param(13)
+    s.emit(62, [31, scale])
+    scaled = s.beginIf(s.less(22, length))
+    band = s.toFloat(s.divu(position, length))
+    temperature = s.plus(45, s.times(s.asFloat(s.param(14)), s.ext(28, [s.plus(45, band)])))
+    s.emit(62, [31, s.times(scale, temperature)])
+    s.endIf(scaled)
+    s.set(s.add(score, index), s.times(s.loadF(28), s.loadF(31)))
     s.endIf(active)
   else if operation == SOFTMAX then
     active = s.beginIf(s.less(index, heads))
     score = s.add(s.param(3), s.mul(s.add(s.mul(token, heads), index), scoreStride))
-    s.emit(62, [28, 46])
-    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    sink = s.selectF(s.equal(s.param(12), 22), 46, s.get(s.add(s.param(12), index)))
+    s.emit(62, [28, sink])
+    cycle = s.loopFrom(27, first, count, baseSpv._uint(1))
     value = s.get(s.add(score, cycle[3]))
     s.emit(62, [28, s.ext(40, [value, s.loadF(28)])])
     s.endLoop(cycle)
     maximum = s.loadF(28)
-    s.emit(62, [28, 24])
-    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    s.emit(62, [28, s.ext(27, [s.minus(sink, maximum)])])
+    cycle = s.loopFrom(27, first, count, baseSpv._uint(1))
     address = s.add(score, cycle[3])
     weight = s.ext(27, [s.minus(s.get(address), maximum)])
     s.set(address, weight)
@@ -808,7 +1067,7 @@ function _attention(s, operation)
     value = s.add(kvWidth, s.add(s.mul(kvHead, width), channel))
     score = s.add(s.param(3), s.mul(s.add(s.mul(token, heads), head), scoreStride))
     s.emit(62, [28, 24])
-    cycle = s.loopFrom(27, 22, count, baseSpv._uint(1))
+    cycle = s.loopFrom(27, first, count, baseSpv._uint(1))
     past = cycle[3]
     weight = s.get(s.add(score, past))
     cached = s.getState(s.add(s.mul(past, stride), value))

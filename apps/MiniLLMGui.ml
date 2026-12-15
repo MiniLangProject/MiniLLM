@@ -1697,6 +1697,9 @@ function _showSettings()
   reasoningIndex = 0
   if settings.reasoningMode == "off" then reasoningIndex = 1 end if
   if settings.reasoningMode == "on" then reasoningIndex = 2 end if
+  if settings.reasoningMode == "low" then reasoningIndex = 3 end if
+  if settings.reasoningMode == "medium" then reasoningIndex = 4 end if
+  if settings.reasoningMode == "high" then reasoningIndex = 5 end if
   SendMessageW(gPrompt.reasoningCombo, CB_SETCURSEL, reasoningIndex, 0)
 end function
 
@@ -1820,8 +1823,11 @@ function _buildControls(hwnd)
   reasoningLabel = _control("STATIC", "Reasoning", 0, 548, 402, 142, 20, 0)
   gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 548, 423, 142, 128, 0)
   SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Automatisch")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen3.5)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen3.5)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Niedrig (gpt-oss)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Mittel (gpt-oss)")
+  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Hoch (gpt-oss)")
   for each item in gLayout.drawerItems
     if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.hwnd == backendLabel or item.hwnd == gProfileUi.backend or item.hwnd == reasoningLabel or item.hwnd == gPrompt.reasoningCombo or item.hwnd == gApp.tuning.maxToolCalls or item.hwnd == gApp.tuning.stopOnRepetition) then
       gProfileUi.localFields = gProfileUi.localFields + [item.hwnd]
@@ -2960,6 +2966,9 @@ function _settingsFromControls()
   settings.reasoningMode = "auto"
   if reasoningIndex == 1 then settings.reasoningMode = "off" end if
   if reasoningIndex == 2 then settings.reasoningMode = "on" end if
+  if reasoningIndex == 3 then settings.reasoningMode = "low" end if
+  if reasoningIndex == 4 then settings.reasoningMode = "medium" end if
+  if reasoningIndex == 5 then settings.reasoningMode = "high" end if
   if SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1 then
     settings.remoteEndpoint = strings.trim(_readText(gProfileUi.endpoint))
     settings.remoteModel = strings.trim(_readText(gProfileUi.remoteModel))

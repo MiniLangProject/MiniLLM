@@ -9,6 +9,13 @@ import std.time as clock
 
 const CPU_ERROR = 1793
 
+struct MistralRope
+  frequencies
+  concentration
+  originalContext
+  temperature
+end struct
+
 struct Layer
   attentionNorm
   query
@@ -63,7 +70,10 @@ struct LlamaModel
     end if
     states = array(len(this.layers))
     for i = 0 to len(states) - 1
-      state = try(newLayerCache(this, this.layers[i].query.accelerator, context))
+      layer = this.layers[i]
+      projection = layer.query.accelerator
+      if layer.rope is MistralRope then projection = void end if
+      state = try(newLayerCache(this, projection, context))
       if typeof(state) == "error" then
         for each previous in states
           if previous is not void then previous.close() end if
@@ -183,6 +193,14 @@ function prefillInterrupted(deadline)
 end function
 
 function _positionedAttention(model, rope, state, position, query, key, value)
+  if rope is MistralRope then
+    rotate(query, model.headCount, model.headWidth, rope.frequencies, position, false)
+    rotate(key, model.kvHeadCount, model.headWidth, rope.frequencies, position, false)
+    state.keys[position] = key
+    state.values[position] = value
+    adjustment = 1.0 + rope.temperature * math.ln(1.0 + (position div rope.originalContext))
+    return attention(model, query, state, position + 1, void, 0, rope.concentration * math.sqrt(adjustment))
+  end if
   rotate(query, model.headCount, model.headWidth, rope, position, false)
   rotate(key, model.kvHeadCount, model.headWidth, rope, position, false)
   return attend(model, query, key, value, state, position)
@@ -265,34 +283,38 @@ function attend(model, query, key, value, state, position)
   return attention(model, query, state, position + 1)
 end function
 
-function attention(model, query, state, tokenCount)
+function attention(model, query, state, tokenCount, sinks = void, window = 0, concentration = 1.0)
   width = model.headWidth
   output = array(model.headCount * width, 0.0)
-  scores = array(tokenCount)
-  scale = 1.0 / math.sqrt(width)
+  first = 0
+  if window > 0 then first = math.max(0, tokenCount - window) end if
+  scores = array(tokenCount - first)
+  scale = concentration * concentration / math.sqrt(width)
   groupSize = model.headCount div model.kvHeadCount
   for head = 0 to model.headCount - 1
     qOffset = head * width
     kvOffset = (head div groupSize) * width
     maximum = void
-    for token = 0 to tokenCount - 1
+    if sinks is not void then maximum = sinks[head] end if
+    for token = first to tokenCount - 1
       key = state.keys[token]
       score = 0.0
       for i = 0 to width - 1
         score = score + query[qOffset + i] * key[kvOffset + i]
       end for
       score = score * scale
-      scores[token] = score
+      scores[token - first] = score
       if maximum is void or score > maximum then maximum = score end if
     end for
     denominator = 0.0
-    for token = 0 to tokenCount - 1
+    if sinks is not void then denominator = math.exp(sinks[head] - maximum) end if
+    for token = 0 to len(scores) - 1
       score = math.exp(scores[token] - maximum)
       scores[token] = score
       denominator = denominator + score
     end for
-    for token = 0 to tokenCount - 1
-      value = state.values[token]
+    for token = 0 to len(scores) - 1
+      value = state.values[first + token]
       probability = scores[token] / denominator
       for i = 0 to width - 1
         output[qOffset + i] = output[qOffset + i] + probability * value[kvOffset + i]
@@ -325,6 +347,7 @@ function _loadLayer(file, index, width, ffn, queryWidth, kvWidth, baseRope)
   if not file.tensors.has(factorName) then factorName = "rope_freqs.weight" end if
   rope = baseRope
   if file.tensors.has(factorName) then
+    if baseRope is MistralRope then return error(CPU_ERROR, "Mistral YaRN with per-layer frequency factors is unsupported") end if
     factor = tensor.vector(file, factorName, len(baseRope))
     rope = array(len(baseRope))
     for i = 0 to len(rope) - 1
@@ -335,28 +358,61 @@ function _loadLayer(file, index, width, ffn, queryWidth, kvWidth, baseRope)
   return Layer(attentionNorm, query, key, value, attentionOut, feedForwardNorm, gate, up, down, rope)
 end function
 
-function readModel(file)
+function _mistralRope(file, width, base)
+  prefix = "mistral3.rope.scaling."
+  mode = file.scalar(prefix + "type", "none")
+  original = positiveInteger(file, prefix + "original_context_length", 1048576, 8192)
+  factor = file.scalar(prefix + "factor", 1.0)
+  fast = file.scalar(prefix + "yarn_beta_fast", 32.0)
+  slow = file.scalar(prefix + "yarn_beta_slow", 1.0)
+  logMultiplier = file.scalar(prefix + "yarn_log_multiplier", 0.0)
+  temperature = file.scalar("mistral3.attention.temperature_scale", 0.0)
+  if (mode != "yarn" and mode != "none") or factor < 1.0 or fast <= slow or slow <= 0.0 or base <= 1.0 or temperature < 0.0 or logMultiplier < 0.0 then
+    return error(CPU_ERROR, "invalid Mistral rotary or attention scaling")
+  end if
+  if mode == "none" then factor = 1.0 end if
+  pairs = width div 2
+  frequencies = array(pairs)
+  low = math.max(0.0, math.floor(pairs * math.ln(original / (fast * 6.283185307179586)) / math.ln(base)))
+  high = math.min(width - 1, math.ceil(pairs * math.ln(original / (slow * 6.283185307179586)) / math.ln(base)))
+  for i = 0 to pairs - 1
+    blend = math.max(0.0, math.min(1.0, (i - low) / math.max(0.001, high - low)))
+    frequencies[i] = math.pow(base, -(i * 1.0) / pairs) * ((1.0 - blend) + blend / factor)
+  end for
+  logarithm = 0.1 * math.ln(factor)
+  concentration = (1.0 + logarithm) * (1.0 + logarithm) / (1.0 + logarithm * logMultiplier)
+  return MistralRope(frequencies, concentration, original, temperature)
+end function
+
+function readModel(file, architecture = "llama")
   vocab = tokenizer.load(file)
   template = file.scalar("tokenizer.chat_template", "")
-  width = positiveInteger(file, "llama.embedding_length", 16384, 0)
-  headCount = positiveInteger(file, "llama.attention.head_count", 256, 0)
-  kvHeads = positiveInteger(file, "llama.attention.head_count_kv", headCount, headCount)
+  key = architecture + "."
+  width = positiveInteger(file, key + "embedding_length", 16384, 0)
+  headCount = positiveInteger(file, key + "attention.head_count", 256, 0)
+  kvHeads = positiveInteger(file, key + "attention.head_count_kv", headCount, headCount)
   if width % headCount != 0 or headCount % kvHeads != 0 then return error(CPU_ERROR, "invalid Llama head grouping") end if
-  headWidth = positiveInteger(file, "llama.attention.key_length", 512, width div headCount)
-  if file.scalar("llama.attention.value_length", headWidth) != headWidth then
+  headWidth = positiveInteger(file, key + "attention.key_length", 512, width div headCount)
+  if file.scalar(key + "attention.value_length", headWidth) != headWidth then
     return error(CPU_ERROR, "Llama key and value head widths must match")
   end if
-  ffn = positiveInteger(file, "llama.feed_forward_length", 131072, 0)
-  layerCount = positiveInteger(file, "llama.block_count", 256, 0)
-  contextLimit = positiveInteger(file, "llama.context_length", 1048576, 0)
-  rotaryWidth = positiveInteger(file, "llama.rope.dimension_count", headWidth, headWidth)
-  base = file.scalar("llama.rope.freq_base", 10000.0)
-  epsilon = file.scalar("llama.attention.layer_norm_rms_epsilon", 0.00001)
+  ffn = positiveInteger(file, key + "feed_forward_length", 131072, 0)
+  layerCount = positiveInteger(file, key + "block_count", 256, 0)
+  contextLimit = positiveInteger(file, key + "context_length", 1048576, 0)
+  rotaryWidth = positiveInteger(file, key + "rope.dimension_count", headWidth, headWidth)
+  base = file.scalar(key + "rope.freq_base", 10000.0)
+  epsilon = file.scalar(key + "attention.layer_norm_rms_epsilon", 0.00001)
   if rotaryWidth % 2 != 0 or base <= 0 or epsilon <= 0 then return error(CPU_ERROR, "invalid Llama normalization or rotary metadata") end if
-  rope = array(rotaryWidth div 2)
-  for i = 0 to len(rope) - 1
-    rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
-  end for
+  rope = void
+  if architecture == "mistral3" then
+    if rotaryWidth != headWidth then return error(CPU_ERROR, "Mistral decoder requires full-head rotary embeddings") end if
+    rope = _mistralRope(file, rotaryWidth, base)
+  else
+    rope = array(rotaryWidth div 2)
+    for i = 0 to len(rope) - 1
+      rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
+    end for
+  end if
   vocabSize = len(vocab.tokens)
   embedding = tensor.load(file, "token_embd.weight", width, vocabSize)
   output = embedding

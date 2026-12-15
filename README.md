@@ -357,9 +357,9 @@ unknown keys, and out-of-range values.
 | `maxToolResultChars` | `8192` | Limit per tool result |
 | `contextOverflow` | `drop_oldest` | Drop the oldest complete turns. Other options are `summarize` and `error` |
 | `maxSummaryChars` | `2000` | Maximum length of the automatic summary |
-| `chatProfile` | `auto` | Can also be set to `qwen35`, `qwen25`, `chatml`, `llama3`, or `qwen3asr` |
+| `chatProfile` | `auto` | Can also be set to `qwen3`, `qwen35`, `qwen25`, `chatml`, `llama3`, `qwen3asr`, `harmony`, or `mistral` |
 | `systemPrompt` | `You are a helpful assistant.` | Instructions for the next prompt, up to 16,000 characters |
-| `reasoningMode` | `auto` | Qwen3.5 also accepts `off` and `on` |
+| `reasoningMode` | `auto` | Qwen3, Qwen3.5, and Qwen3.8 accept `off` and `on`. gpt-oss accepts `low`, `medium`, and `high`. |
 | `projectorPath` | `""` | Load a compatible `mmproj` for image or audio input |
 
 The [Qwen3.5-2B model card](https://huggingface.co/Qwen/Qwen3.5-2B) documents
@@ -380,8 +380,9 @@ CLI and GUI builds reserve 24 GiB of virtual heap for large GGUF files.
 Tool parameters support `string`, `number`, `integer`, `boolean`, `object`, and
 `array`. The runtime validates names, types, required parameters, duplicates,
 and size limits before invoking a handler. Results must be free of structural
-markers. The tool-call parsers support `qwen35`, `qwen25`, `llama3`, and
-`chatml`. Tool-call generation depends on the model and prompt.
+markers. The tool-call parsers support `qwen3`, `qwen35`, `qwen25`, `llama3`,
+`chatml`, `harmony`, and `mistral`. Tool-call generation depends on the model
+and prompt.
 
 ## Models and tests
 
@@ -422,9 +423,26 @@ Passing a real model to
 `build/linux-x64/llm_cpu_batch_smoke build/Qwen3-0.6B-Q5_0.gguf` also exercises
 GGUF inference with four CPU workers.
 
-The engine supports Llama 3 with GPT-2 BPE, Qwen3, Qwen3.5, and Qwen3-ASR.
+The engine supports Llama 3 with GPT-2 BPE, Qwen3, Qwen3.5, Qwen3.8, Qwen3-ASR,
+OpenAI gpt-oss with MXFP4 experts, and the Mistral 3 text decoder with Tekken
+BPE used by Devstral Small 2.
+
+The model catalog includes Qwen3.8 27B in IQ3_XXS and Q3_K_M, Qwen3 14B in
+Q6_K, and Devstral Small 2 24B in Q4_K_M. Devstral uses the Mistral chat
+format and can call registered MiniLang tools. Projector support for these
+Mistral models is currently unavailable.
+
+In MiniLLMGui, select **OpenAI gpt-oss-20b · MXFP4** in the Hugging Face model
+catalog and save it as a local model profile. Use the
+[MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/blob/main/gpt-oss-20b-MXFP4.gguf)
+with a 4,096-token starting context and full GPU offload on a 16 GB GPU.
+Use the CPU backend if the model and context do not fit in VRAM. gpt-oss
+processes text and supports MiniLang tools through Harmony. The chat stream
+displays the final answer.
+
 The GGUF loader reads Float32, Float16, BFloat16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-Q4_K, Q5_K, and Q6_K. Image input requires a compatible Qwen3.5 projector,
+Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_XS, and MXFP4. Image input requires a
+compatible Qwen3.5 projector,
 and transcription requires a compatible Qwen3-ASR projector. Both paths are
 available in GPU builds for Windows and Linux. The image encoder resizes
 images to a maximum of 192 pixels on the longest edge. The audio decoder

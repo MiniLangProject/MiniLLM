@@ -39,6 +39,8 @@ function main(args)
   if len(parsed) != 1 or parsed[0].get("b") != "23.25" then return error(1785, "tool-call parser failed") end if
   parsedJson = try(chat.parseToolCalls("<tool_call>{\"name\":\"add_numbers\",\"arguments\":{\"a\":17.5,\"b\":23.25}}</tool_call>"))
   if typeof(parsedJson) == "error" or len(parsedJson) != 1 or parsedJson[0].getNumber("a") != 17.5 then return error(1785, "JSON tool-call parser failed") end if
+  mistral = chat._mistralCalls("[TOOL_CALLS]lookup_code[ARGS]{}")
+  if len(mistral) != 1 or mistral[0].name != "lookup_code" or len(mistral[0].arguments) != 0 then return error(1785, "Mistral tool without parameters was not parsed") end if
   missingEnd = try(chat.parseToolCalls("<tool_call>{\"name\":\"add_numbers\",\"arguments\":{\"a\":17.5,\"b\":23.25}}"))
   if typeof(missingEnd) == "error" or len(missingEnd) != 1 then return error(1785, "complete JSON call without closing tag was rejected") end if
   duplicateDefinition = try(chat.Tool.create("duplicate", "Duplicate parameter check", [chat.Parameter("x", "First", true), chat.Parameter("x", "Again", true)], addNumbers))

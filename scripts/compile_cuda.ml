@@ -3,6 +3,7 @@
 import std.bytes as raw
 import std.fs as fs
 import std.llm_json as json
+import std.string as strings
 
 #if TARGET_OS == "windows"
 extern function _create(result as bytes, source as cstr, name as cstr, headers as i32, headerSources as ptr, headerNames as ptr) from "nvrtc64_120_0.dll" symbol "nvrtcCreateProgram" returns i32
@@ -53,9 +54,21 @@ function main(args)
   if status != 0 then print "nvrtcCreateProgram failed: " + str(status) return 1 end if
   program = raw.readU32LE(slot, 0) | (raw.readU32LE(slot, 4) << 32)
   compiled = try(_compile(program, args[2]))
+  capability = toNumber(strings.substr(args[2], 8, len(args[2]) - 8))
+  tuned = compiled
+  if capability < 61 and typeof(compiled) != "error" then
+    tuned = try(_compile(program, "compute_61"))
+  end if
   status = _destroy(slot)
   if typeof(compiled) == "error" then print compiled.message return 1 end if
+  if typeof(tuned) == "error" then print tuned.message return 1 end if
   literal = json.stringify(json.string(compiled))
-  written = fs.writeAllText(args[1], "package std.llm_cuda_program\nfunction source() return " + literal + " end function\n")
+  packed = "source()"
+  if capability < 61 then
+    capability = 61
+    packed = json.stringify(json.string(tuned))
+  end if
+  written = fs.writeAllText(args[1], "package std.llm_cuda_program\nfunction source() return " + literal + " end function\n" +
+    "function packedSource() return " + packed + " end function\nfunction packedCapability() return " + str(capability) + " end function\n")
   return 0
 end function

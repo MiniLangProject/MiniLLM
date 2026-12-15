@@ -3,6 +3,7 @@ package std.llm_engine
 
 import std.llm_gguf as gguf
 import std.llm_llama_cpu as llama
+import std.llm_tokenizer as tokenizer
 import std.llm_loaders as loaders
 import std.ds.hashmap as map
 import std.ds.list as lists
@@ -660,6 +661,10 @@ struct Generation
       token = logits
       if typeof(logits) != "int" then token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng) end if
       if this.vocabulary.isEnding(token) then
+        if this.vocabulary is tokenizer.Tokenizer and this.vocabulary.harmony and this.vocabulary.tokens[token] == "<|call|>" then
+          this._releaseRepeatBytes()
+          this._decodePiece(bytes("<|call|>"))
+        end if
         this.finish("eog")
         break
       end if
@@ -712,6 +717,7 @@ function newGeneration(engine, context, batchTokens, threads)
       openGraph = engine.loader.openGraph
       if openGraph is not void then
         accelerated = try(openGraph(engine.model, engine.compute, context, batchTokens))
+        if typeof(accelerated) == "error" and engine.loader.architecture == "gpt-oss" then return accelerated end if
         if accelerated is not void and typeof(accelerated) != "error" then
           decoder = accelerated
           batch = decoder.batch
