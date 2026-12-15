@@ -169,6 +169,53 @@ struct Arena
     this.dispatch(operation, void, [source, output, width, rowStride, inputStride, outputStride, weights, epsilon], 1, heads, not finalPass, finalPass, waitBefore)
   end function
 
+  function decoderNorm(source, output, width, weights, epsilon, residual, finalPass)
+#if defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_VULKAN)
+    if this.packedQ8 and this.packed > 0 and width % 32 == 0 then
+      this.dispatch(shaders.NORM_PACKED, void, [source, output, width, weights, epsilon, residual, this.packed], 1, 1, not finalPass, finalPass, true)
+      this.packedSource = output
+      this.packedWidth = width
+      return true
+    end if
+#endif
+    if residual != 0 then
+      this.dispatch(shaders.RESIDUAL_NORM, void, [source, output, width, width, width, width, weights, epsilon, residual],
+        1, 1, not finalPass, finalPass, true)
+    else
+      this.norm(source, output, width, 1, width, width, width, weights, epsilon, false, finalPass, true)
+    end if
+    return false
+  end function
+
+  function projectQkv(layer, scratch)
+#if defined(MLLM_MINILANG_CUDA)
+    if this.packed <= 0 or this.packedSource != scratch.norm then return false end if
+    query = layer.query
+    key = layer.key
+    value = layer.value
+    if query.kind != gguf.TYPE_Q8_0 or key.kind != gguf.TYPE_Q8_0 or value.kind != gguf.TYPE_Q8_0 then return false end if
+    width = query.width
+    if width != this.packedWidth or width != key.width or width != value.width or key.rows != value.rows then return false end if
+    qParts = query.accelerator.graphParts
+    kParts = key.accelerator.graphParts
+    vParts = value.accelerator.graphParts
+    if len(qParts) != 1 or len(kParts) != 1 or len(vParts) != 1 then return false end if
+    kAddress = kParts[0].buffer.handle
+    vAddress = vParts[0].buffer.handle
+    qBias = this.constant(layer.queryBias)
+    kBias = this.constant(layer.keyBias)
+    vBias = this.constant(layer.valueBias)
+    rows = query.rows + key.rows * 2
+    args = [scratch.query, scratch.normalizedKey, scratch.value, width, query.rows, key.rows,
+      this.packed, (width div 32) * 10, qBias, kBias, vBias,
+      kAddress & 0xFFFFFFFF, (kAddress >> 32) & 0xFFFFFFFF, vAddress & 0xFFFFFFFF, (vAddress >> 32) & 0xFFFFFFFF]
+    this.dispatch(shaders.QKV_DOT, qParts[0].buffer, args, 1, (rows + 3) div 4, true, false, true)
+    return true
+#else
+    return false
+#endif
+  end function
+
   function vectorOp(operation, left, right, width, output)
     this.dispatch(operation, void, [left, right, width, output], _groups(width), 1, true, false, true)
   end function
@@ -253,12 +300,26 @@ end function
 
 function open(model, compute, context, requestedBatch)
   if context < 1 or context > model.contextLimit then return error(1794, "invalid decoder context size") end if
-  scoreBytes = model.headCount * (context + 1) * 4
-  batch = math.min(math.min(MAX_BATCH, requestedBatch), math.max(1, MAX_ATTENTION_SCRATCH_BYTES div scoreBytes))
-  kvWords = context * model.headWidth * model.kvHeadCount * 2
-  if kvWords * 4 > compute.storageRange then return end if
   llama = model is reference.LlamaModel
   gptOss = model is oss.Model
+  flashAttention = false
+#if defined(MLLM_MINILANG_CUDA)
+  flashAttention = gptOss and compute.packedDot and model.headWidth == 64 and len(model.rope) == 32
+#endif
+  scoreWords = model.headCount * (context + 1)
+  if flashAttention then
+    tiles = (context + shaders.ATTENTION_TILE_SIZE - 1) div shaders.ATTENTION_TILE_SIZE
+    scoreWords = model.headCount * tiles * (model.headWidth + 2)
+  end if
+  scoreBytes = scoreWords * 4
+  batch = math.min(math.min(MAX_BATCH, requestedBatch), math.max(1, MAX_ATTENTION_SCRATCH_BYTES div scoreBytes))
+#if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
+  // Keep the scalar prefill on Windows integrated GPUs within a short submission.
+  if compute.integrated and not compute.packedDot then batch = math.min(batch, 4) end if
+#endif
+  kvWords = context * model.headWidth * model.kvHeadCount * 2
+  if flashAttention then kvWords = kvWords div 2 end if
+  if kvWords * 4 > compute.storageRange then return end if
   arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, gptOss)
   recurrent = not llama and not gptOss and model.recurrent
   input = arena.space(shaders.INPUT_WORDS * batch)
@@ -268,8 +329,9 @@ function open(model, compute, context, requestedBatch)
 #if defined(MLLM_MINILANG_VULKAN)
   packedDot = compute.packedDot
 #endif
-  scratch = _scratch(arena, model, context, packedDot, llama or gptOss, hidden)
+  scratch = _scratch(arena, model, scoreWords, packedDot, llama or gptOss, hidden)
   experts = void
+  slidingCaches = []
   if gptOss then
     picks = model.activeExperts
     experts = [arena.vector(model.expertCount), arena.vector(2 * picks), arena.vector(model.ffn * picks),
@@ -285,14 +347,28 @@ function open(model, compute, context, requestedBatch)
   epsilon = _bits(model.epsilon)
   for each layer in model.layers
     attentionNorm = arena.constant(layer.attentionNorm)
-    arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, attentionNorm, epsilon, false, false, true)
+    arena.decoderNorm(scratch.hidden, scratch.norm, model.width, attentionNorm, epsilon, 0, false)
     output = void
     if gptOss then
-      arena.projectBias(layer.query, scratch.norm, scratch.query, false, true, layer.queryBias)
-      arena.projectBias(layer.key, scratch.norm, scratch.normalizedKey, false, false, layer.keyBias)
-      arena.projectBias(layer.value, scratch.norm, scratch.value, false, false, layer.valueBias)
+      if not arena.projectQkv(layer, scratch) then
+        arena.projectBias(layer.query, scratch.norm, scratch.query, false, true, layer.queryBias)
+        arena.projectBias(layer.key, scratch.norm, scratch.normalizedKey, false, false, layer.keyBias)
+        arena.projectBias(layer.value, scratch.norm, scratch.value, false, false, layer.valueBias)
+      end if
+      cacheCells = 0
+      if flashAttention and layer.window > 0 then
+        // Keep room for batched appends and reuse after a recent chat edit.
+        cells = math.max(768, layer.window + batch - 1)
+        if cells < context then
+          cacheCells = cells
+          range = [cells, layer.window]
+          if len(slidingCaches) == 0 or slidingCaches[len(slidingCaches) - 1] != range then
+            slidingCaches = slidingCaches + [range]
+          end if
+        end if
+      end if
       _attention(arena, scratch, model, context, kvWords, sharedRope, len(model.rope), 1, input, sections, 0,
-        layer.window, arena.constant(layer.sinks), model.concentration)
+        layer.window, arena.constant(layer.sinks), model.concentration, 0, 0.0, flashAttention, cacheCells)
       output = layer.attentionOut
     else if llama then
       rotary = layer.rope
@@ -324,12 +400,10 @@ function open(model, compute, context, requestedBatch)
     attentionBias = void
     if gptOss then attentionBias = layer.attentionBias end if
     arena.projectBias(output, scratch.attended, scratch.residual, false, true, attentionBias)
-    arena.vectorOp(shaders.RESIDUAL, scratch.hidden, scratch.residual, model.width, scratch.hidden)
-
     norm = arena.constant(layer.feedForwardNorm)
-    arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, norm, epsilon, false, false, true)
+    packedNorm = arena.decoderNorm(scratch.hidden, scratch.norm, model.width, norm, epsilon, scratch.residual, false)
     if gptOss then
-      _mixture(arena, scratch, model, layer, experts)
+      _mixture(arena, scratch, model, layer, experts, packedNorm)
     else
       arena.project(layer.gate, scratch.norm, scratch.ffGate, false, true)
       arena.project(layer.up, scratch.norm, scratch.ffUp, false, false)
@@ -343,10 +417,23 @@ function open(model, compute, context, requestedBatch)
   best = arena.space(1)
   groups = (model.output.rows + shaders.LOGITS_TILE - 1) div shaders.LOGITS_TILE
   partial = arena.space(groups)
-  arena.norm(scratch.hidden, scratch.norm, model.width, 1, model.width, model.width, model.width, norm, epsilon, false, true, true)
+  arena.decoderNorm(scratch.hidden, scratch.norm, model.width, norm, epsilon, 0, true)
   arena.project(model.output, scratch.norm, logits, true, true)
   arena.dispatch(shaders.BEST_TOKEN_PART, void, [logits, model.output.rows, partial], groups, 1, false, true, true)
   arena.dispatch(shaders.BEST_TOKEN, void, [logits, groups, best, partial], 1, 1, false, true, true)
+  head = arena.head.toArray()
+  sampling = []
+  candidateOutput = 0
+#if defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
+  if groups >= gpuPlan.CANDIDATE_LIMIT and groups <= gpuPlan.CANDIDATE_TILE_LIMIT then
+    candidateOutput = arena.space(2 + gpuPlan.CANDIDATE_CAPACITY * 2)
+    arena.head = lists.List.new()
+    args = [logits, model.output.rows, partial, shaders.LOGITS_TILE, groups, candidateOutput, gpuPlan.CANDIDATE_CAPACITY]
+    arena.dispatch(shaders.CANDIDATE_CUTOFF, void, args, 1, 1, false, true, true)
+    arena.dispatch(shaders.CANDIDATE_GATHER, void, args, _groups(model.output.rows), 1, false, true, true)
+    sampling = arena.head.toArray()
+  end if
+#endif
   if arena.nextWord * 4 > compute.storageRange then return end if
   states = arena.states.toArray()
   for each state in states
@@ -354,9 +441,9 @@ function open(model, compute, context, requestedBatch)
     if state.recurrent then size = size * (gpuPlan.CHECKPOINTS + 1) end if
     if size > compute.storageRange then return end if
   end for
-  plan = gpuPlan.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), arena.head.toArray(), model.headCount, batch, input, hidden, logits, model.output.rows, best)
+  plan = gpuPlan.GraphPlan(arena.nextWord, states, arena.constants.toArray(), arena.body.toArray(), head, model.headCount, batch, input, hidden, logits, model.output.rows, best, sampling, candidateOutput)
   execution = compute.prepareGraph(plan)
-  return Session(model, execution, context, 0, batch, false, deviceEmbedding, recurrent)
+  return Session(model, execution, context, 0, batch, false, deviceEmbedding, recurrent, slidingCaches, 0, 0)
 end function
 
 function _embedding(arena, matrix, input, hidden)
@@ -368,7 +455,7 @@ function _embedding(arena, matrix, input, hidden)
   end for
 end function
 
-function _mixture(arena, scratch, model, layer, offsets)
+function _mixture(arena, scratch, model, layer, offsets, packedNorm)
   scores = offsets[0]
   routes = offsets[1]
   gate = offsets[2]
@@ -378,7 +465,7 @@ function _mixture(arena, scratch, model, layer, offsets)
   arena.project(layer.router, scratch.norm, scores, false, true)
   arena.bias(scores, model.expertCount, layer.routerBias)
   arena.dispatch(shaders.ROUTE, void, [scores, routes, model.expertCount, picks], 1, 1, true, false, true)
-  if arena.packed > 0 then arena.quantize(scratch.norm, model.width, true, false) end if
+  if arena.packed > 0 and not packedNorm then arena.quantize(scratch.norm, model.width, true, false) end if
   if not arena.expertGate(layer, gate, model.ffn, routes, picks) then
     arena.experts(layer.gate, scratch.norm, gate, model.ffn, routes, picks, 0)
     arena.experts(layer.up, scratch.norm, up, model.ffn, routes, picks, 0)
@@ -393,7 +480,7 @@ function _mixture(arena, scratch, model, layer, offsets)
   arena.dispatch(shaders.EXPERT_MIX, void, [down, scratch.hidden, model.width, downBias, 0, picks, routes], _groups(model.width), 1, true, false, true)
 end function
 
-function _scratch(arena, model, context, packedDot, dense, hidden)
+function _scratch(arena, model, scoreWords, packedDot, dense, hidden)
   query = model.headWidth * model.headCount
   kv = model.headWidth * model.kvHeadCount
   maxMixed = query * 2
@@ -415,7 +502,7 @@ function _scratch(arena, model, context, packedDot, dense, hidden)
     if model is oss.Model then widest = math.max(widest, model.ffn * model.activeExperts) end if
     arena.packed = arena.vector(((widest + 31) div 32) * 10)
   end if
-  return Scratch(hidden, arena.vector(model.width), arena.vector(maxMixed), arena.vector(kv), arena.vector(kv), arena.vector(maxState), arena.vector(maxHeads), arena.vector(maxHeads), arena.vector(maxMixed), arena.vector(maxQuery), arena.vector(kv), arena.vector(maxState), arena.vector(maxState), arena.vector(model.width), arena.vector(maxFfn), arena.vector(maxFfn), arena.vector(model.headCount * (context + 1)))
+  return Scratch(hidden, arena.vector(model.width), arena.vector(maxMixed), arena.vector(kv), arena.vector(kv), arena.vector(maxState), arena.vector(maxHeads), arena.vector(maxHeads), arena.vector(maxMixed), arena.vector(maxQuery), arena.vector(kv), arena.vector(maxState), arena.vector(maxState), arena.vector(model.width), arena.vector(maxFfn), arena.vector(maxFfn), arena.vector(scoreWords))
 end function
 
 function _linear(arena, scratch, layer, epsilon)
@@ -461,19 +548,28 @@ function _qwenProjections(arena, scratch, model, layer, epsilon)
 end function
 
 function _attention(arena, scratch, model, context, kvWords, rope, pairs, pairStep, input, sections, gate, window = 0, sinks = 0,
-    concentration = 1.0, original = 0, temperature = 0.0)
+    concentration = 1.0, original = 0, temperature = 0.0, flashAttention = false, cacheCells = 0)
   width = model.headWidth
   heads = model.headCount
   kvHeads = model.kvHeadCount
   query = width * heads
   kv = width * kvHeads
+  if cacheCells > 0 then kvWords = cacheCells * kv end if
   state = arena.state(kvWords, false)
-  axes = [sections[0], sections[1], sections[2]]
-  arena.dispatch(shaders.ROTARY, void, [scratch.query, rope, pairs, heads * pairs, width, query, pairStep, input] + axes, _groups(heads * pairs), 1, true, false, true)
-  arena.dispatch(shaders.ROTARY, void, [scratch.normalizedKey, rope, pairs, kvHeads * pairs, width, kv, pairStep, input] + axes, _groups(kvHeads * pairs), 1, true, false, false)
   scale = _bits(concentration * concentration / math.sqrt(width))
   args = [scratch.query, scratch.normalizedKey, scratch.value, scratch.scores, scratch.attended, gate, width, heads, kvHeads, context,
     scale, window, sinks, original, _bits(temperature)]
+  if flashAttention then
+    args[13] = cacheCells
+    rotateArgs = [scratch.query, scratch.normalizedKey, scratch.value, rope, input, heads, kvHeads, cacheCells]
+    arena.dispatch(shaders.ROTARY_KV_HALF, state, rotateArgs, _groups((heads + kvHeads) * pairs), 1, true, false, true)
+    arena.dispatch(shaders.ATTENTION_TILE, state, args, 0, heads, true, false, true)
+    arena.dispatch(shaders.ATTENTION_MERGE, void, args, heads, 1, true, false, true)
+    return
+  end if
+  axes = [sections[0], sections[1], sections[2]]
+  arena.dispatch(shaders.ROTARY, void, [scratch.query, rope, pairs, heads * pairs, width, query, pairStep, input] + axes, _groups(heads * pairs), 1, true, false, true)
+  arena.dispatch(shaders.ROTARY, void, [scratch.normalizedKey, rope, pairs, kvHeads * pairs, width, kv, pairStep, input] + axes, _groups(kvHeads * pairs), 1, true, false, false)
   arena.dispatch(shaders.KV_APPEND, state, args, _groups(kv), 1, true, false, true)
   arena.dispatch(shaders.SCORES, state, args, 0, heads, true, false, true)
   arena.dispatch(shaders.SOFTMAX, state, args, _groups(heads), 1, true, false, true)
@@ -489,6 +585,14 @@ struct Session
   greedy
   deviceEmbedding
   recurrent
+  slidingCaches
+  highWater
+  sampleTopK
+
+  function candidateLimit()
+    if this.graph.plan.candidateOutput == 0 then return 0 end if
+    return gpuPlan.CANDIDATE_LIMIT
+  end function
 
   function forward(token, wantLogits)
     return this.forwardAt(token, this.position, wantLogits)
@@ -545,19 +649,31 @@ struct Session
         raw.writeU32LE(input, offset + 4, coordinate)
       end if
     end for
-    result = this.graph.run(this.position, count, input, hidden, wantLogits, this.greedy)
+    selection = this.greedy
+    if this.sampleTopK > 0 then selection = this.sampleTopK end if
+    result = this.graph.run(this.position, count, input, hidden, wantLogits, selection)
     this.position = this.position + count
-    if wantLogits and not this.greedy then return tensor.unpackFloat32(result) end if
+    if len(this.slidingCaches) > 0 then this.highWater = math.max(this.highWater, this.position) end if
+    if wantLogits and not this.greedy and not (result is gpuPlan.CandidateLogits) then return tensor.unpackFloat32(result) end if
     return result
   end function
 
-  function reset() this.position = 0 return true end function
+  function reset()
+    this.position = 0
+    this.highWater = 0
+    return true
+  end function
   function canRewind() return not this.recurrent end function
   function checkpoint()
     if this.recurrent then return this.graph.snapshot(this.position) end if
   end function
 
   function rewind(position, checkpoint)
+    // The earliest key still in the ring limits how far a chat can rewind.
+    for each range in this.slidingCaches
+      firstNeeded = math.max(0, position + 1 - range[1])
+      if this.highWater - range[0] > firstNeeded then return false end if
+    end for
     if this.recurrent then restored = this.graph.restore(checkpoint) end if
     this.position = position
     return true

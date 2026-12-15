@@ -3,6 +3,9 @@
 package std.llm_gpu_plan
 
 const CHECKPOINTS = 4
+const CANDIDATE_LIMIT = 64
+const CANDIDATE_CAPACITY = 2048
+const CANDIDATE_TILE_LIMIT = 256
 
 struct WeightPart
   buffer
@@ -32,6 +35,13 @@ struct GraphPlan
   logits
   vocabularySize
   best
+  sampling
+  candidateOutput
+end struct
+
+struct CandidateLogits
+  // Count and cutoff token ID, followed by (token ID, float32 score) pairs.
+  data
 end struct
 
 struct GraphState

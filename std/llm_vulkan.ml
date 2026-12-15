@@ -176,6 +176,7 @@ struct Compute
   subgroup32
   packedDot
   storageRange
+  integrated
 
   function close()
     if this.device != 0 then
@@ -393,7 +394,7 @@ function _selectDevice(instance, allowSoftware)
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
       if (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         // VkPhysicalDeviceProperties.limits at 296, maxStorageBufferRange at 28.
-        candidate = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324)]
+        candidate = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324), kind]
         if requested == index then return candidate end if
         index = index + 1
         if rank > highest then
@@ -464,7 +465,8 @@ function _openDevice(instance, allowSoftware, api)
     _destroyDevice(device, 0)
     return mutex
   end if
-  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0, subgroup32, not (dotFeature is void), selected[4])
+  return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0,
+    subgroup32, not (dotFeature is void), selected[4], selected[5] == 1)
 end function
 
 function open()

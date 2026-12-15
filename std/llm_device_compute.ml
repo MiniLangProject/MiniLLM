@@ -114,7 +114,7 @@ struct Compute
 
   function prepareGraph(schedule)
     if not this.mutex.acquire() then return error(DEVICE_ERROR, "could not lock GPU") end if
-    graph = Graph(this, schedule, void, [], [], [], [], array(plan.CHECKPOINTS, -1), false, 0, 0, [])
+    graph = Graph(this, schedule, void, [], [], [], [], [], array(plan.CHECKPOINTS, -1), false, 0, 0, -1, [])
     initialized = try(_initialize(graph))
     if typeof(initialized) == "error" then _releaseGraph(graph) end if
     this.mutex.release()
@@ -220,6 +220,7 @@ struct Step
   perToken
   localX
   localY
+  maxGroupsX
 end struct
 
 struct Graph
@@ -230,16 +231,18 @@ struct Graph
   recurrent
   body
   head
+  sampling
   savedPositions
   closed
   sequence
   sequenceGroups
+  sequenceMode
   ownedKernels
 
-  function run(position, count, input, hidden, wantLogits, greedy)
+  function run(position, count, input, hidden, wantLogits, selection)
     if this.closed or this.compute.driver is void then return error(DEVICE_ERROR, "GPU decoder is closed") end if
     if not this.compute.mutex.acquire() then return error(DEVICE_ERROR, "could not lock GPU") end if
-    result = try(_run(this, position, count, input, hidden, wantLogits, greedy))
+    result = try(_run(this, position, count, input, hidden, wantLogits, selection))
     this.compute.mutex.release()
     return result
   end function
@@ -295,6 +298,7 @@ function _initialize(graph)
   end for
   graph.body = _compileSteps(graph, graph.plan.body)
   graph.head = _compileSteps(graph, graph.plan.head)
+  graph.sampling = _compileSteps(graph, graph.plan.sampling)
   return true
 end function
 
@@ -313,6 +317,7 @@ function _releaseGraph(graph)
 end function
 
 function _compileSteps(graph, dispatches)
+  if len(dispatches) == 0 then return [] end if
   steps = array(len(dispatches))
   for i = 0 to len(steps) - 1
     dispatch = dispatches[i]
@@ -324,6 +329,7 @@ function _compileSteps(graph, dispatches)
     localY = 1
     x = dispatch.groupsX
     y = dispatch.groupsY
+    maxGroupsX = 0
     parameters = dispatch.parameters
     batchName = ""
     name = ""
@@ -344,17 +350,28 @@ function _compileSteps(graph, dispatches)
       localX = 32
       localY = 4
     else
-      names = ["rms_norm", "l2_norm", "rotary", "residual", "feed_gate", "convolution", "recurrent_delta", "delta_gate", "kv_append", "attention_scores", "attention_softmax", "attention_values", "best_token", "quant_input", "best_part", "expert_project", "bias", "expert_route", "expert_gate", "expert_mix", "expert_dot", "expert_gate_dot"]
+      names = ["rms_norm", "l2_norm", "rotary", "residual", "feed_gate", "convolution", "recurrent_delta", "delta_gate", "kv_append", "attention_scores", "attention_softmax", "attention_values", "best_token", "quant_input", "best_part", "expert_project", "bias", "expert_route", "expert_gate", "expert_mix", "expert_dot", "expert_gate_dot", "rotary_kv_half", "attention_tile", "attention_merge", "norm_packed", "qkv_dot", "candidate_cutoff", "candidate_gather", "residual_norm"]
       name = names[operation - ops.RMS]
       if operation == ops.SOFTMAX then x = graph.plan.heads end if
       if operation == ops.EXPERT_PROJECT then localX = 32 localY = 4 end if
-      if operation == ops.EXPERT_DOT or operation == ops.EXPERT_GATE_DOT then localX = 32 localY = 8 y = (y + 1) div 2 end if
+      if operation == ops.EXPERT_DOT or operation == ops.EXPERT_GATE_DOT or operation == ops.QKV_DOT then
+        localX = 32
+        localY = 8
+        y = (y + 1) div 2
+      end if
       if operation == ops.QUANT_INPUT then localX = 32 localY = 4 y = (y + 3) div 4 end if
+      if operation == ops.NORM_PACKED then localX = 32 localY = 8 end if
+      if operation == ops.ATTENTION_TILE then
+        localX = 32
+        localY = 4
+        window = raw.readU32LE(parameters, 11 * 4)
+        maxGroupsX = (window + ops.ATTENTION_TILE_SIZE - 1) div ops.ATTENTION_TILE_SIZE
+      end if
     end if
     kernel = _stepKernel(graph, name, buffer, parameters)
     batch = void
     if batchName != "" then batch = _stepKernel(graph, batchName, buffer, parameters) end if
-    steps[i] = Step(kernel, batch, buffer.handle, parameters, x, y, dispatch.perToken, localX, localY)
+    steps[i] = Step(kernel, batch, buffer.handle, parameters, x, y, dispatch.perToken, localX, localY, maxGroupsX)
   end for
   return steps
 end function
@@ -372,10 +389,12 @@ function _stepKernel(graph, name, buffer, parameters)
 end function
 
 function _dispatch(driver, arena, steps, position, count, limit)
+  if limit <= 0 then return true end if
   for i = 0 to limit - 1
     step = steps[i]
     x = step.x
     if x == 0 then x = (position + count + 63) div 64 end if
+    if step.maxGroupsX > 0 then x = math.min(x, step.maxGroupsX) end if
     z = 1
     kernel = step.kernel
     if step.perToken then
@@ -394,24 +413,25 @@ function _dispatch(driver, arena, steps, position, count, limit)
   return true
 end function
 
-function _launch(graph, position, count, wantLogits, greedy)
+function _launch(graph, position, count, wantLogits, mode)
 #if defined(MLLM_MINILANG_CUDA)
   driver = graph.compute.driver
-  if wantLogits and greedy and count == 1 and graph.sequenceGroups >= 0 then
+  if wantLogits and count == 1 and graph.sequenceGroups >= 0 then
     groups = position div 64 + 1
-    if groups > graph.sequenceGroups then
+    if groups > graph.sequenceGroups or mode != graph.sequenceMode then
       // Grow the captured launch range geometrically. Attention kernels guard
       // the actual token count so the same sequence also handles rewinds.
-      groups = math.max(groups, graph.sequenceGroups * 2)
+      if groups > graph.sequenceGroups then groups = math.max(groups, graph.sequenceGroups * 2) end if
       if graph.sequence != 0 then driver.releaseSequence(graph.sequence) graph.sequence = 0 end if
       begun = try(driver.beginSequence())
       if typeof(begun) != "error" then
-        recorded = try(_recordPass(graph, groups * 64 - 1, count, wantLogits, greedy))
+        recorded = try(_recordPass(graph, groups * 64 - 1, count, wantLogits, mode))
         captured = try(driver.finishSequence(typeof(recorded) != "error"))
         if typeof(recorded) == "error" then return recorded end if
         if typeof(captured) != "error" then
           graph.sequence = captured
           graph.sequenceGroups = groups
+          graph.sequenceMode = mode
         end if
       end if
       if graph.sequence == 0 then graph.sequenceGroups = -1 end if
@@ -419,48 +439,63 @@ function _launch(graph, position, count, wantLogits, greedy)
     if graph.sequence != 0 then return driver.dispatchSequence(graph.sequence) end if
   end if
 #endif
-  return _recordPass(graph, position, count, wantLogits, greedy)
+  return _recordPass(graph, position, count, wantLogits, mode)
 end function
 
-function _recordPass(graph, position, count, wantLogits, greedy)
+function _recordPass(graph, position, count, wantLogits, mode)
   driver = graph.compute.driver
   arena = graph.arena.handle
   launched = _dispatch(driver, arena, graph.body, position, count, len(graph.body))
   if not wantLogits then return true end if
   limit = len(graph.head)
-  if not greedy then limit = limit - 2 end if
-  return _dispatch(driver, arena, graph.head, position, 1, limit)
+  if mode == 0 then limit -= 2 end if
+  if mode == 2 then limit -= 1 end if
+  launched = _dispatch(driver, arena, graph.head, position, 1, limit)
+  if mode == 2 then return _dispatch(driver, arena, graph.sampling, position, 1, len(graph.sampling)) end if
+  return launched
 end function
 
-function _run(graph, position, count, input, hidden, wantLogits, greedy)
+function _run(graph, position, count, input, hidden, wantLogits, selection)
   driver = graph.compute.driver
   entered = driver.enter()
   arena = graph.arena.handle
   inputBytes = graph.plan.input * 4
   hiddenBytes = graph.plan.hidden * 4
+  mode = 0
+  if typeof(selection) == "int" and graph.plan.candidateOutput > 0 then mode = 2
+  else if selection then mode = 1 end if
   if graph.plan.input == 8 and graph.plan.hidden == 8 + graph.plan.batch * ops.INPUT_WORDS then
     size = inputBytes + len(input)
     if hidden is not void then size = hiddenBytes + len(hidden) end if
     upload = bytes(size)
     raw.writeU32LE(upload, 0, position)
     raw.writeU32LE(upload, 4, count)
+    if mode == 2 then raw.writeU32LE(upload, 8, selection) end if
     copyBytes(upload, inputBytes, input, 0, len(input))
     if hidden is not void then copyBytes(upload, hiddenBytes, hidden, 0, len(hidden)) end if
     written = driver.write(arena, 0, nativeBytesPtr(upload), size)
   else
     header = bytes(8)
+    if mode == 2 then header = bytes(12) end if
     raw.writeU32LE(header, 0, position)
     raw.writeU32LE(header, 4, count)
+    if mode == 2 then raw.writeU32LE(header, 8, selection) end if
     written = driver.write(arena, 0, nativeBytesPtr(header), len(header))
     written = driver.write(arena, inputBytes, nativeBytesPtr(input), len(input))
     if hidden is not void then written = driver.write(arena, hiddenBytes, nativeBytesPtr(hidden), len(hidden)) end if
   end if
-  launched = _launch(graph, position, count, wantLogits, greedy)
+  launched = _launch(graph, position, count, wantLogits, mode)
   if not wantLogits then return driver.finish() end if
-  if greedy then
+  if mode == 1 then
     best = bytes(4)
     read = driver.read(arena, graph.plan.best * 4, best, 4)
     return raw.readU32LE(best, 0)
+  end if
+  if mode == 2 then
+    data = bytes((2 + plan.CANDIDATE_CAPACITY * 2) * 4)
+    read = driver.read(arena, graph.plan.candidateOutput * 4, data, len(data))
+    retained = raw.readU32LE(data, 0)
+    if retained >= selection and retained <= plan.CANDIDATE_CAPACITY then return plan.CandidateLogits(data) end if
   end if
   result = bytes(graph.plan.vocabularySize * 4)
   read = driver.read(arena, graph.plan.logits * 4, result, len(result))

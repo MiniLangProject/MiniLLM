@@ -30,6 +30,15 @@ const EXPERT_GATE = 1118
 const EXPERT_MIX = 1119
 const EXPERT_DOT = 1120
 const EXPERT_GATE_DOT = 1121 // CUDA uses both resident expert matrices in one kernel.
+const ROTARY_KV_HALF = 1122
+const ATTENTION_TILE = 1123
+const ATTENTION_MERGE = 1124
+const NORM_PACKED = 1125
+const QKV_DOT = 1126
+const CANDIDATE_CUTOFF = 1127
+const CANDIDATE_GATHER = 1128
+const RESIDUAL_NORM = 1129
+const ATTENTION_TILE_SIZE = 64
 const LOGITS_TILE = 1024
 const BATCH_PROJECT = 1200
 const DOT_PROJECT = 1300
@@ -190,7 +199,8 @@ function code(operation, subgroup32)
   projection = operation >= PROJECT and operation < RMS or operation >= BATCH_PROJECT and operation < EMBEDDING
   if projection or operation == EXPERT_PROJECT or operation == EXPERT_DOT then x = 32 y = 4 end if
   if operation == QUANT_INPUT then x = 32 end if
-  subgroup = projection and subgroup32 or operation == QUANT_INPUT or operation == EXPERT_DOT
+  if operation == NORM_PACKED then x = 32 y = 8 end if
+  subgroup = projection and subgroup32 or operation == QUANT_INPUT or operation == EXPERT_DOT or operation == NORM_PACKED
   packed = operation >= DOT_PROJECT and operation < EMBEDDING or operation == EXPERT_DOT
   _header(shader, x, y, subgroup, packed)
   if operation >= EMBEDDING then
@@ -209,6 +219,8 @@ function code(operation, subgroup32)
     end if
   else if operation == RMS or operation == L2 then
     _normalize(shader, operation == L2)
+  else if operation == RESIDUAL_NORM then
+    _normalize(shader, false, true)
   else if operation == ROTARY then
     _rotate(shader)
   else if operation == RESIDUAL or operation == FEED_GATE or operation == DELTA_GATE then
@@ -221,6 +233,8 @@ function code(operation, subgroup32)
     _bestToken(shader, operation == BEST_TOKEN_PART)
   else if operation == QUANT_INPUT then
     _quantInput(shader)
+  else if operation == NORM_PACKED then
+    _normPacked(shader)
   else if operation == EXPERT_PROJECT then
     _projection(shader, gguf.TYPE_MXFP4, true)
   else if operation == EXPERT_DOT then
@@ -303,6 +317,7 @@ function _header(s, x, y, subgroup, packed)
   s.emit(43, [5, 22, 0])
   s.emit(43, [6, 24, 0])
   s.emit(43, [5, 44, 0x108]) // AcquireRelease | WorkgroupMemory
+  s.emit(43, [5, 421, 0x148]) // AcquireRelease | WorkgroupMemory | UniformMemory
   s.emit(43, [6, 45, 0x3f800000])
   s.emit(43, [6, 46, 0xff800000]) // initial maximum: -infinity
   for i = 0 to 31
@@ -644,11 +659,18 @@ function _quantInput(s)
   word = s.mod(lane, baseSpv._uint(8))
   first = s.add(s.param(0), s.add(s.mul(token, s.param(1)), s.add(s.mul(group, baseSpv._uint(32)), s.mul(word, baseSpv._uint(4)))))
   values = []
+  for i = 0 to 3
+    values = values + [s.get(s.add(first, baseSpv._uint(i)))]
+  end for
+  output = s.add(s.param(2), s.add(s.mul(token, s.param(3)), s.mul(group, baseSpv._uint(10))))
+  _packActivation(s, lane, word, values, output)
+  s.endIf(active)
+end function
+
+function _packActivation(s, lane, word, values, output)
   maximum = 24
   sum = 24
-  for i = 0 to 3
-    value = s.get(s.add(first, baseSpv._uint(i)))
-    values = values + [value]
+  for each value in values
     maximum = s.ext(40, [maximum, s.ext(4, [value])])
     sum = s.plus(sum, value)
   end for
@@ -657,7 +679,6 @@ function _quantInput(s)
   scale = s.divide(maximum, 408)
   denominator = s.selectF(s.greater(maximum, 24), maximum, 45)
   inverse = s.divide(408, denominator)
-  output = s.add(s.param(2), s.add(s.mul(token, s.param(3)), s.mul(group, baseSpv._uint(10))))
   enabled = s.beginIf(s.less(lane, baseSpv._uint(8)))
   packed = 22
   for i = 0 to 3
@@ -672,6 +693,61 @@ function _quantInput(s)
   s.set(s.add(output, baseSpv._uint(9)), sum)
   s.endIf(leader)
   s.endIf(enabled)
+end function
+
+function _normPacked(s)
+  lane = s.loadU(402)
+  row = s.loadU(401)
+  token = s.coordinate(2)
+  active = s.beginIf(s.less(token, _tokenCount(s)))
+  width = s.param(2)
+  offset = s.mul(token, width)
+  input = s.add(s.param(0), offset)
+  output = s.add(s.param(1), offset)
+  residual = s.param(5)
+  first = s.add(s.mul(row, baseSpv._uint(32)), lane)
+  s.emit(62, [28, 24])
+  cycle = s.loopFrom(27, first, width, baseSpv._uint(256))
+  col = cycle[3]
+  address = s.add(input, col)
+  s.emit(62, [30, s.get(address)])
+  hasResidual = s.beginIf(s.less(22, residual))
+  value = s.plus(s.loadF(30), s.get(s.add(s.add(residual, offset), col)))
+  s.set(address, value)
+  s.emit(62, [30, value])
+  s.endIf(hasResidual)
+  value = s.loadF(30)
+  s.emit(62, [28, s.ext(50, [value, value, s.loadF(28)])])
+  s.endLoop(cycle)
+  partial = s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.loadF(28)])
+  leader = s.beginIf(s.equal(lane, 22))
+  s.emit(62, [s.shared(row), partial])
+  s.endIf(leader)
+  // The next pass can read a residual written by a different invocation.
+  s.emit(224, [baseSpv._uint(2), baseSpv._uint(2), 421])
+  local = s.loadF(s.shared(s.bitAnd(lane, baseSpv._uint(7))))
+  squares = s.kernel.value(350, 6, [baseSpv._uint(3), 0, s.selectF(s.less(lane, baseSpv._uint(8)), local, 24)])
+  inverse = s.ext(32, [s.plus(s.divide(squares, s.toFloat(width)), s.asFloat(s.param(4)))])
+
+  groups = s.divu(width, baseSpv._uint(32))
+  word = s.bitAnd(lane, baseSpv._uint(7))
+  pack = s.loopFrom(27, row, groups, baseSpv._uint(8))
+  group = pack[3]
+  col = s.add(s.mul(group, baseSpv._uint(32)), s.mul(word, baseSpv._uint(4)))
+  values = []
+  for i = 0 to 3
+    index = s.add(col, baseSpv._uint(i))
+    value = s.times(s.times(s.get(s.add(input, index)), inverse), s.get(s.add(s.param(3), index)))
+    values = values + [value]
+  end for
+  writer = s.beginIf(s.less(lane, baseSpv._uint(8)))
+  for i = 0 to 3
+    s.set(s.add(s.add(output, col), baseSpv._uint(i)), values[i])
+  end for
+  s.endIf(writer)
+  packed = s.add(s.param(6), s.mul(s.add(s.mul(token, groups), group), baseSpv._uint(10)))
+  _packActivation(s, lane, word, values, packed)
+  s.endLoop(pack)
   s.endIf(active)
 end function
 
@@ -832,20 +908,27 @@ function _dotAccumulate(s, inputs, block, group, word, quant, scale, minimum, ce
   end for
 end function
 
-function _normalize(s, l2)
+function _normalize(s, l2, withResidual = false)
   lane = s.coordinate(0)
   head = s.coordinate(1)
   token = s.coordinate(2)
   enabled = s.beginIf(s.less(token, _tokenCount(s)))
   width = s.param(2)
-  input = s.add(s.param(0), s.add(s.mul(token, s.param(4)), s.mul(head, s.param(3))))
+  offset = s.add(s.mul(token, s.param(4)), s.mul(head, s.param(3)))
+  input = s.add(s.param(0), offset)
   output = s.add(s.param(1), s.add(s.mul(token, s.param(5)), s.mul(head, width)))
   s.emit(62, [28, 24])
   cycle = s.loopFrom(27, lane, width, baseSpv._uint(64))
-  value = s.get(s.add(input, cycle[3]))
+  address = s.add(input, cycle[3])
+  value = s.get(address)
+  if withResidual then
+    value = s.plus(value, s.get(s.add(s.add(s.param(8), offset), cycle[3])))
+    s.set(address, value)
+  end if
   s.emit(62, [28, s.ext(50, [value, value, s.loadF(28)])])
   s.endLoop(cycle)
   s.reduce(s.loadF(28), lane, lane, 64)
+  if withResidual then s.emit(224, [baseSpv._uint(2), baseSpv._uint(2), 421]) end if
   squares = s.loadF(s.shared(22))
   if not l2 then squares = s.divide(squares, s.toFloat(width)) end if
   inverse = s.ext(32, [s.plus(squares, s.asFloat(s.param(7)))])

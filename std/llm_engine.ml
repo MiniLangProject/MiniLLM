@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package std.llm_engine
 
+import std.bytes as raw
 import std.llm_gguf as gguf
+import std.llm_gpu_plan as gpuPlan
 import std.llm_llama_cpu as llama
 import std.llm_tokenizer as tokenizer
 import std.llm_loaders as loaders
@@ -241,7 +243,20 @@ function _sample(logits, recent, temperature, topK, topP, penalty, rng)
   end if
   if temperature == 0 then return llama.greedy(logits) end if
   sorted = _rankCandidates(logits, topK)
-  count = len(sorted)
+  return _sampleRanked(sorted, len(sorted), temperature, topP, rng)
+end function
+
+function _sampleCompact(data, temperature, topK, topP, rng)
+  candidates = array(raw.readU32LE(data, 0))
+  for i = 0 to len(candidates) - 1
+    offset = 8 + i * 8
+    candidates[i] = [raw.readU32LE(data, offset), gguf.float32(raw.readU32LE(data, offset + 4))]
+  end for
+  sorted = sorting.sortFastBy(candidates, _better)
+  return _sampleRanked(sorted, topK, temperature, topP, rng)
+end function
+
+function _sampleRanked(sorted, count, temperature, topP, rng)
   maximum = sorted[0][1]
   weights = array(count)
   sum = 0.0
@@ -415,6 +430,7 @@ struct Generation
     if prefix == this.decoder.position then return prefix end if
     if this.decoder.canRewind() then
       moved = this.decoder.rewind(prefix, void)
+      if moved == false then return this._resetCache() end if
     else
       selected = void
       for each entry in this.checkpoints
@@ -499,7 +515,13 @@ struct Generation
     this.topK = topK
     this.topP = topP
     this.penalty = penalty
-    if this.deviceGraph then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
+    if this.deviceGraph then
+      this.decoder.greedy = temperature == 0 and penalty == 1.0
+      this.decoder.sampleTopK = 0
+      if temperature > 0 and penalty == 1.0 and topK > 0 and topK <= this.decoder.candidateLimit() then
+        this.decoder.sampleTopK = topK
+      end if
+    end if
     this.rng = random.seeded(seed)
     this.started = started
     this.ended = -1
@@ -659,7 +681,11 @@ struct Generation
       end if
       if this.ended >= 0 or this._interrupted() then break end if
       token = logits
-      if typeof(logits) != "int" then token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng) end if
+      if logits is gpuPlan.CandidateLogits then
+        token = _sampleCompact(logits.data, this.temperature, this.topK, this.topP, this.rng)
+      else if typeof(logits) != "int" then
+        token = _sample(logits, this.history, this.temperature, this.topK, this.topP, this.penalty, this.rng)
+      end if
       if this.vocabulary.isEnding(token) then
         if this.vocabulary is tokenizer.Tokenizer and this.vocabulary.harmony and this.vocabulary.tokens[token] == "<|call|>" then
           this._releaseRepeatBytes()

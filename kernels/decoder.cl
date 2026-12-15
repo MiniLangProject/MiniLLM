@@ -335,11 +335,9 @@ DEVICE int mxfp4_bytes(uint codes) {
     return (int)((magnitudes ^ (negative * 255)) + negative);
 }
 
-KERNEL quant_input(ARGS) {
-    uint group = GROUP_Y * blockDim.y + LOCAL_ROW, lane = LANE;
-    if (group >= P(1) / 32) return;
-    uint src = P(0) + TOKEN * P(1) + group * 32;
-    float value = A[src + lane], peak = fabsf(value);
+DEVICE void pack_activation(uint *arena, uint dst, float value) {
+    uint lane = LANE;
+    float peak = fabsf(value);
     for (uint distance = 16; distance > 0; distance >>= 1)
         peak = MAX(peak, __shfl_xor_sync(0xffffffff, peak, distance));
     float scale = peak * (1.0f / 127.0f);
@@ -347,30 +345,98 @@ KERNEL quant_input(ARGS) {
     uint packed = (uint)(quant & 255) << ((lane & 3) * 8);
     packed |= __shfl_xor_sync(0xffffffff, packed, 1);
     packed |= __shfl_xor_sync(0xffffffff, packed, 2);
-    uint dst = P(2) + TOKEN * P(3) + group * 10;
     if ((lane & 3) == 0) arena[dst + (lane >> 2)] = packed;
     if (lane == 0) A[dst + 8] = scale;
 }
 
-KERNEL dot8(ARGS) {
-    uint lane = LANE, row = GROUP_Y * blockDim.y + LOCAL_ROW;
-    if (row >= P(3)) return;
-    uint blocks = P(2) >> 5, word = lane & 7;
-    uint src = P(6) + TOKEN * P(7);
+KERNEL quant_input(ARGS) {
+    uint group = GROUP_Y * blockDim.y + LOCAL_ROW;
+    if (group >= P(1) / 32) return;
+    uint src = P(0) + TOKEN * P(1) + group * 32;
+    uint dst = P(2) + TOKEN * P(3) + group * 10;
+    pack_activation(arena, dst, A[src + LANE]);
+}
+
+// Normalize one token and produce the packed activation consumed by its
+// projections. The feed-forward norm also applies the attention residual.
+KERNEL norm_packed(ARGS) {
+    LOCAL float sums[8];
+    uint width = P(2), row = LOCAL_ROW, lane = LANE;
+    uint offset = TOKEN * width, source = P(0) + offset;
+    float square = 0.0f;
+    for (uint col = row * 32 + lane; col < width; col += 256) {
+        float value = A[source + col];
+        if (P(5)) {
+            value += A[P(5) + offset + col];
+            A[source + col] = value;
+        }
+        square = FMA(value, value, square);
+    }
+    square = sum32(square, lane, row, 0);
+    if (lane == 0) sums[row] = square;
+    BARRIER();
+    if (row == 0) {
+        square = sum32(lane < 8 ? sums[lane] : 0.0f, lane, row, 0);
+        if (lane == 0) sums[0] = RSQRT(square / width + F32(P(4)));
+    }
+    BARRIER();
+    float factor = sums[0];
+    uint groups = width / 32, dst = P(6) + TOKEN * groups * 10;
+    for (uint group = row; group < groups; group += 8) {
+        uint col = group * 32 + lane;
+        float value = A[source + col] * factor * A[P(3) + col];
+        A[P(1) + offset + col] = value;
+        pack_activation(arena, dst + group * 10, value);
+    }
+}
+
+DEVICE float q8_dot_row(const uint *weights, uint *arena, uint src, uint row, uint width) {
+    uint lane = LANE, blocks = width >> 5, word = lane & 7;
     float sum = 0.0f;
     for (uint block = lane >> 3; block < blocks; block += 4) {
         uint offset = (row * blocks + block) * 34;
         uint input = src + block * 10;
-        int weights = (int)unaligned_u32(backing, offset + 2 + word * 4);
-        int dot = __dp4a(weights, (int)arena[input + word], 0);
-        float scale = half_bits(read16(W, offset)) * A[input + 8];
+        int quants = (int)unaligned_u32(weights, offset + 2 + word * 4);
+        int dot = __dp4a(quants, (int)arena[input + word], 0);
+        float scale = half_bits(read16((const uchar *)weights, offset)) * A[input + 8];
         sum = FMA((float)dot, scale, sum);
     }
-    float result = sum32(sum, lane, LOCAL_ROW, 0);
-    if (lane == 0) {
+    return sum32(sum, lane, LOCAL_ROW, 0);
+}
+
+KERNEL dot8(ARGS) {
+    uint row = GROUP_Y * blockDim.y + LOCAL_ROW;
+    if (row >= P(3)) return;
+    float result = q8_dot_row(backing, arena, P(6) + TOKEN * P(7), row, P(2));
+    if (LANE == 0) {
         if (P(9)) result += A[P(9) + row];
         A[P(1) + TOKEN * P(4) + row] = result;
     }
+}
+
+// Query, key and value consume the same packed activation. Each warp
+// selects its matrix independently so all three can occupy the same grid.
+KERNEL qkv_dot(ARGS) {
+    uint row = GROUP_Y * blockDim.y + LOCAL_ROW, qRows = P(4), kvRows = P(5);
+    if (row >= qRows + 2 * kvRows) return;
+    const uint *weights = backing;
+    uint output = P(0), rows = qRows, bias = P(8);
+    if (row >= qRows) {
+        row -= qRows;
+        rows = kvRows;
+        if (row < kvRows) {
+            weights = (const uint *)(((unsigned long long)P(12) << 32) | P(11));
+            output = P(1);
+            bias = P(9);
+        } else {
+            row -= kvRows;
+            weights = (const uint *)(((unsigned long long)P(14) << 32) | P(13));
+            output = P(2);
+            bias = P(10);
+        }
+    }
+    float result = q8_dot_row(weights, arena, P(6) + TOKEN * P(7), row, P(3));
+    if (LANE == 0) A[output + TOKEN * rows + row] = result + A[bias + row];
 }
 
 KERNEL expert_dot(ARGS) {
@@ -482,14 +548,21 @@ KERNEL embedding(ARGS) {
     if (X < P(2) && row < P(4)) A[P(1) + TOKEN * P(2) + X] = decoded(backing, P(15), row * P(2) + X);
 }
 
-#define NORM(NAME, RMS) \
+#define NORM(NAME, RMS, RESIDUAL) \
 KERNEL NAME(ARGS) { \
     LOCAL float sums[64]; \
     uint width = P(2), lane = LANE; \
     uint src = P(0) + TOKEN * P(4) + GROUP_Y * P(3); \
     uint dst = P(1) + TOKEN * P(5) + GROUP_Y * width; \
     float square = 0.0f; \
-    for (uint i = lane; i < width; i += 64) square = FMA(A[src + i], A[src + i], square); \
+    for (uint i = lane; i < width; i += 64) { \
+        float value = A[src + i]; \
+        if (RESIDUAL) { \
+            value += A[P(8) + TOKEN * P(4) + GROUP_Y * P(3) + i]; \
+            A[src + i] = value; \
+        } \
+        square = FMA(value, value, square); \
+    } \
     sums[lane] = square; \
     BARRIER(); \
     for (uint shift = 32; shift; shift >>= 1) { \
@@ -499,8 +572,9 @@ KERNEL NAME(ARGS) { \
     float norm = RSQRT((RMS ? sums[0] / width : sums[0]) + F32(P(7))); \
     for (uint i = lane; i < width; i += 64) A[dst + i] = A[src + i] * norm * (RMS ? A[P(6) + i] : 1.0f); \
 }
-NORM(rms_norm, 1)
-NORM(l2_norm, 0)
+NORM(rms_norm, 1, 0)
+NORM(l2_norm, 0, 0)
+NORM(residual_norm, 1, 1)
 
 KERNEL rotary(ARGS) {
     if (X >= P(3)) return;
@@ -641,6 +715,162 @@ KERNEL attention_values(ARGS) {
     A[P(4) + TOKEN * queryWidth + X] = result;
 }
 
+#ifdef __CUDACC__
+#define ATTENTION_TILE_SIZE 64
+#define ATTENTION_TILE_WORDS (ATTENTION_TILE_SIZE + 2)
+
+DEVICE unsigned short half_from_float(float value) {
+    unsigned short bits;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(bits) : "f"(value));
+    return bits;
+}
+
+DEVICE uint attention_cache_cell(uint position, uint cells) {
+    return cells && position >= cells ? position % cells : position;
+}
+
+KERNEL rotary_kv_half(ARGS) {
+    uint head = X >> 5, pair = X & 31, heads = P(5), kvHeads = P(6);
+    if (head >= heads + kvHeads) return;
+    uint metadata = P(4) + TOKEN * 5;
+    uint position = arena[metadata + 4] ? 0 : arena[metadata + 1];
+    float sine, cosine;
+    sincosf((float)position * A[P(3) + pair], &sine, &cosine);
+    if (head < heads) {
+        uint index = P(0) + (TOKEN * heads + head) * 64 + pair;
+        float left = A[index], right = A[index + 32];
+        A[index] = left * cosine - right * sine;
+        A[index + 32] = left * sine + right * cosine;
+    } else {
+        uint col = (head - heads) * 64 + pair, width = kvHeads * 64;
+        uint source = TOKEN * width + col;
+        uint destination = attention_cache_cell(arena[0] + TOKEN, P(7)) * width * 2 + col;
+        unsigned short *cache = (unsigned short *)backing;
+        float left = A[P(1) + source], right = A[P(1) + source + 32];
+        cache[destination] = half_from_float(left * cosine - right * sine);
+        cache[destination + 32] = half_from_float(left * sine + right * cosine);
+        cache[destination + width] = half_from_float(A[P(2) + source]);
+        cache[destination + width + 32] = half_from_float(A[P(2) + source + 32]);
+    }
+}
+
+DEVICE uint attention_length(uint count, uint window) {
+    return window != 0 && window < count ? window : count;
+}
+
+DEVICE uint attention_tile_offset(uint base, uint context, uint heads, uint head, uint token) {
+    uint tiles = (context + ATTENTION_TILE_SIZE - 1) / ATTENTION_TILE_SIZE;
+    return base + (token * heads + head) * tiles * ATTENTION_TILE_WORDS;
+}
+
+// Each block attends to one head and up to 64 cached tokens. Scores and
+// probabilities stay in shared memory. Only the weighted value and the
+// softmax statistics leave the block when there is more than one tile.
+KERNEL attention_tile(ARGS) {
+    uint count = arena[0] + TOKEN + 1;
+    uint length = attention_length(count, P(11));
+    uint start = GROUP_X * ATTENTION_TILE_SIZE;
+    if (start >= length) return;
+    uint first = count - length + start, size = min(length - start, (uint)ATTENTION_TILE_SIZE);
+    uint head = GROUP_Y, heads = P(7), kvHeads = P(8);
+    uint kvHead = head / (heads / kvHeads), kvStride = kvHeads * 64;
+    uint query = P(0) + (TOKEN * heads + head) * 64;
+    uint part = LANE & 7, item = LOCAL_ROW * 4 + (LANE >> 3);
+    bool single = length <= ATTENTION_TILE_SIZE;
+    LOCAL float stats[ATTENTION_TILE_WORDS], partial[4 * 64];
+    float qLow[4], qHigh[4];
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        uint col = (part + j * 8) * 2;
+        qLow[j] = A[query + col];
+        qHigh[j] = A[query + col + 1];
+    }
+    for (uint i = item; i < ATTENTION_TILE_SIZE; i += 16) {
+        float dot = 0.0f;
+        if (i < size) {
+            uint key = attention_cache_cell(first + i, P(13)) * kvStride + kvHead * 32 + part;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint pair = backing[key + j * 8];
+                dot = FMA(qLow[j], half_bits(pair), dot);
+                dot = FMA(qHigh[j], half_bits(pair >> 16), dot);
+            }
+        }
+        for (uint step = 4; step > 0; step >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, step, 8);
+        if (part == 0) stats[i] = i < size ? dot * F32(P(10)) : NEG;
+    }
+    BARRIER();
+    if (LOCAL_ROW == 0) {
+        float sink = single && P(12) ? A[P(12) + head] : NEG;
+        float peak = MAX(sink, MAX(stats[LANE], stats[LANE + 32]));
+        for (uint step = 16; step > 0; step >>= 1)
+            peak = MAX(peak, __shfl_xor_sync(0xffffffff, peak, step));
+        float low = __expf(stats[LANE] - peak), high = __expf(stats[LANE + 32] - peak);
+        stats[LANE] = low;
+        stats[LANE + 32] = high;
+        float sum = low + high;
+        if (LANE == 0 && single && P(12)) sum += __expf(sink - peak);
+        sum = sum32(sum, LANE, 0, 0);
+        if (LANE == 0) {
+            stats[64] = peak;
+            stats[65] = sum;
+        }
+    }
+    BARRIER();
+    float low = 0.0f, high = 0.0f;
+    for (uint i = LOCAL_ROW; i < size; i += 4) {
+        uint value = attention_cache_cell(first + i, P(13)) * kvStride + kvHeads * 32 + kvHead * 32 + LANE;
+        uint v = backing[value];
+        low = FMA(stats[i], half_bits(v), low);
+        high = FMA(stats[i], half_bits(v >> 16), high);
+    }
+    partial[LOCAL_ROW * 64 + LANE * 2] = low;
+    partial[LOCAL_ROW * 64 + LANE * 2 + 1] = high;
+    BARRIER();
+    if (LOCAL_ROW == 0) {
+        uint col = LANE * 2;
+        for (uint row = 1; row < 4; ++row) {
+            low += partial[row * 64 + col];
+            high += partial[row * 64 + col + 1];
+        }
+        if (single) {
+            uint target = P(4) + (TOKEN * heads + head) * 64 + col;
+            A[target] = low / stats[65];
+            A[target + 1] = high / stats[65];
+        } else {
+            uint target = attention_tile_offset(P(3), P(9), heads, head, TOKEN) + GROUP_X * ATTENTION_TILE_WORDS;
+            A[target + col] = low;
+            A[target + col + 1] = high;
+            if (LANE == 0) {
+                A[target + 64] = stats[64];
+                A[target + 65] = stats[65];
+            }
+        }
+    }
+}
+
+KERNEL attention_merge(ARGS) {
+    uint length = attention_length(arena[0] + TOKEN + 1, P(11));
+    if (length <= ATTENTION_TILE_SIZE) return;
+    uint tiles = (length + ATTENTION_TILE_SIZE - 1) / ATTENTION_TILE_SIZE;
+    uint head = GROUP_X, heads = P(7);
+    uint start = attention_tile_offset(P(3), P(9), heads, head, TOKEN);
+    float sink = P(12) ? A[P(12) + head] : NEG;
+    float peak = sink;
+    for (uint tile = 0; tile < tiles; ++tile)
+        peak = MAX(peak, A[start + tile * ATTENTION_TILE_WORDS + 64]);
+    float sum = P(12) ? __expf(sink - peak) : 0.0f, result = 0.0f;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        uint index = start + tile * ATTENTION_TILE_WORDS;
+        float scale = __expf(A[index + 64] - peak);
+        sum = FMA(scale, A[index + 65], sum);
+        result = FMA(scale, A[index + LANE], result);
+    }
+    A[P(4) + (TOKEN * heads + head) * 64 + LANE] = result / sum;
+}
+#endif
+
 #define BEST(NAME, PARTIAL) \
 KERNEL NAME(ARGS) { \
     LOCAL float scores[64]; \
@@ -670,3 +900,70 @@ KERNEL NAME(ARGS) { \
 }
 BEST(best_part, 1)
 BEST(best_token, 0)
+
+DEVICE int candidate_better(float score, uint id, float other, uint otherId) {
+    return score > other || (score == other && id < otherId);
+}
+
+// The Kth strongest tile winner gives a lower bound for the global Kth
+// score. Keep the token ID in the comparison to handle ties exactly.
+KERNEL candidate_cutoff(ARGS) {
+    LOCAL float scores[256];
+    LOCAL uint ids[256];
+    for (uint tile = LANE; tile < 256; tile += 64) {
+        uint id = tile < P(4) ? arena[P(2) + tile] : 0xffffffffu;
+        bool valid = id < P(1) && id / P(3) == tile;
+        float score = valid ? A[P(0) + id] : F32(0xff800000u);
+        if (isnan(score)) valid = false;
+        scores[tile] = valid ? score : F32(0xff800000u);
+        ids[tile] = valid ? id : 0xffffffffu;
+    }
+    BARRIER();
+    for (uint size = 2; size <= 256; size <<= 1) {
+        for (uint stride = size >> 1; stride; stride >>= 1) {
+            for (uint i = LANE; i < 256; i += 64) {
+                uint other = i ^ stride;
+                if (other <= i) continue;
+                float a = scores[i], b = scores[other];
+                uint left = ids[i], right = ids[other];
+                if (candidate_better(a, left, b, right) != ((i & size) == 0)) {
+                    scores[i] = b;
+                    scores[other] = a;
+                    ids[i] = right;
+                    ids[other] = left;
+                }
+            }
+            BARRIER();
+        }
+    }
+    if (LANE == 0) {
+        uint k = arena[2], cutoff = k && k <= P(4) ? ids[k - 1] : 0xffffffffu;
+        arena[P(5)] = cutoff == 0xffffffffu ? P(6) + 1 : 0;
+        arena[P(5) + 1] = cutoff;
+    }
+}
+
+KERNEL candidate_gather(ARGS) {
+    uint id = X, cutoff = arena[P(5) + 1];
+    if (id >= P(1) || cutoff == 0xffffffffu) return;
+    float score = A[P(0) + id];
+    if (isnan(score)) {
+#ifdef __CUDACC__
+        atomicMax(arena + P(5), P(6) + 1);
+#else
+        atomic_max((volatile GLOBAL uint *)arena + P(5), P(6) + 1);
+#endif
+        return;
+    }
+    if (!candidate_better(score, id, A[P(0) + cutoff], cutoff) && id != cutoff) return;
+#ifdef __CUDACC__
+    uint slot = atomicAdd(arena + P(5), 1);
+#else
+    uint slot = atomic_inc((volatile GLOBAL uint *)arena + P(5));
+#endif
+    if (slot < P(6)) {
+        uint output = P(5) + 2 + slot * 2;
+        arena[output] = id;
+        A[output + 1] = score;
+    }
+}
