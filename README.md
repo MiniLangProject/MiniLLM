@@ -238,8 +238,10 @@ German and English.
 - **Diktieren** records from the Windows default microphone. Click **Fertig**
   to append the transcript to your draft, where you can edit it before sending.
 - **Sprachchat** uses the selected text model. Start with an empty composer,
-  speak, and click **Fertig**. MiniLLM sends the transcript and reads the
-  reply with Fish Audio Drama 3. Set up Drama 3 as described below.
+  speak, and click **Fertig**. MiniLLM sends the transcript and uses Fish Audio
+  Drama 3 to read complete sentences as the reply arrives. If the models need
+  the GPU in sequence, MiniLLM reads the completed reply. Set up Drama 3 as
+  described below.
 - **Stop** cancels the recording or active turn. Each recording ends after
   at most 30 seconds. Audio is held in memory. An online chat profile
   receives the transcribed text.

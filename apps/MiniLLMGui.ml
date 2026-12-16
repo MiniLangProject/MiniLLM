@@ -3632,7 +3632,8 @@ function _send(voiceTurn = false)
   play = generator is not void and generator.key == "drama3" and SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) == 1
   readVoice = ""
   if generator is void and (gWorkspace.readReplies or voiceTurn) then readVoice = gWorkspace.speechVoice end if
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readVoice != "" and gWorkspace.readDuringReply)
+  readDuring = readVoice != "" and (voiceTurn or gWorkspace.readDuringReply)
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readDuring)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
