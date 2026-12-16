@@ -150,12 +150,15 @@ const EM_REPLACESEL = 0xC2
 const EM_SETREADONLY = 0xCF
 const EM_SETMARGINS = 0xD3
 const EM_EXGETSEL = 0x434
+const EM_EXSETSEL = 0x437
 const EM_SETTEXTEX = 0x461
 const EM_EXLIMITTEXT = 0x435
 const EM_SETBKGNDCOLOR = 0x443
 const EM_SETCHARFORMAT = 0x444
 const EM_GETCHARFORMAT = 0x43A
 const EM_FINDTEXTEXW = 0x47C
+const EM_GETSCROLLPOS = 0x4DD
+const EM_SETSCROLLPOS = 0x4DE
 const SB_BOTTOM = 7
 const SB_VERT = 1
 const BM_GETCHECK = 0xF0
@@ -495,6 +498,8 @@ struct GuiState
   smokeChatPath
   markdownStart
   markdownText
+  spinnerOffset
+  spinnerFrame
 end struct
 
 struct QueuedTurn
@@ -516,6 +521,8 @@ struct QueuedTurn
   readVoice
   readParts
   readDuring
+  startedAt
+  generationMs
 end struct
 
 struct InferenceQueue
@@ -974,6 +981,24 @@ function _selectTextEnd(hwnd)
   SendMessageW(hwnd, EM_SETSEL, length, length)
 end function
 
+function _transcriptEnd(hwnd)
+  _selectTextEnd(hwnd)
+  span = bytes(8)
+  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, span)
+  return rawbytes.readU32LE(span, 4)
+end function
+
+function _replaceTranscriptCharacter(hwnd, index, value)
+  selection = bytes(8)
+  scroll = bytes(8)
+  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, selection)
+  SendMessageBufferW(hwnd, EM_GETSCROLLPOS, 0, scroll)
+  SendMessageW(hwnd, EM_SETSEL, index, index + 1)
+  SendMessageTextW(hwnd, EM_REPLACESEL, 0, value)
+  SendMessageBufferW(hwnd, EM_EXSETSEL, 0, selection)
+  SendMessageBufferW(hwnd, EM_SETSCROLLPOS, 0, scroll)
+end function
+
 function _scrollTranscript()
   global gApp
   if gApp.transcriptEdit == 0 then return end if
@@ -1022,10 +1047,7 @@ end function
 function _appendMarkdown(value)
   global gApp
   if gApp.markdownStart < 0 then
-    _selectTextEnd(gApp.transcriptEdit)
-    span = bytes(8)
-    SendMessageBufferW(gApp.transcriptEdit, EM_EXGETSEL, 0, span)
-    gApp.markdownStart = rawbytes.readU32LE(span, 4)
+    gApp.markdownStart = _transcriptEnd(gApp.transcriptEdit)
   end if
   gApp.markdownText = gApp.markdownText + value
   _append(value)
@@ -1235,13 +1257,54 @@ function _themeLabel()
   return "Nachtmodus einschalten"
 end function
 
-function _updateSpeedLabel()
-  global gSpeedLabel, gWorkspace
+function _durationLabel(milliseconds)
+  if milliseconds < 0 then return "– s" end if
+  if milliseconds < 1000 then return str(milliseconds) + " ms" end if
+  tenths = (milliseconds + 50) div 100
+  return str(tenths div 10) + "," + str(tenths % 10) + " s"
+end function
+
+function _updateSpeedLabel(now = -1)
+  global gSpeedLabel, gWorkspace, gInference
   if gSpeedLabel == 0 then return end if
-  label = "Letzte Antwort: – Tok/s"
+  rate = 0.0
+  elapsed = -1
   record = gWorkspace.findChat(gWorkspace.activeChatId)
-  if record is not void and record.lastTokensPerSecond > 0 then label = "Letzte Antwort: " + chat.formatTokenRate(record.lastTokensPerSecond) + " Tok/s" end if
-  SetWindowTextW(gSpeedLabel, label)
+  if record is not void then
+    rate = record.lastTokensPerSecond
+    elapsed = record.lastGenerationMs
+  end if
+  turn = gInference.running
+  if turn is not void and turn.chatId == gWorkspace.activeChatId and turn.readParts is void then
+    if turn.generationMs < 0 then
+      if now < 0 then now = clock.ticks() end if
+      rate = 0.0
+      elapsed = now - turn.startedAt
+    else if turn.generator is not void then
+      rate = 0.0
+      elapsed = turn.generationMs
+    end if
+  end if
+  label = chat.formatTokenRate(rate) + " Tok/s · " + _durationLabel(elapsed)
+  if _readText(gSpeedLabel) != label then SetWindowTextW(gSpeedLabel, label) end if
+end function
+
+function _updateGenerationUi(now)
+  global gApp, gLayout, gWorkspace, gInference
+  if gLayout.drawerOpen then return end if
+  _updateSpeedLabel(now)
+  if gApp.spinnerOffset < 0 then return end if
+  turn = gInference.running
+  frame = -1
+  if turn is not void and turn.chatId == gWorkspace.activeChatId and turn.readParts is void and turn.generationMs < 0 then frame = (now div 110) % 4 end if
+  if frame == gApp.spinnerFrame then return end if
+  glyph = " "
+  if frame >= 0 then
+    frames = ["◐", "◓", "◑", "◒"]
+    glyph = frames[frame]
+  end if
+  _replaceTranscriptCharacter(gApp.transcriptEdit, gApp.spinnerOffset, glyph)
+  gApp.spinnerFrame = frame
 end function
 
 function _refreshSidebar()
@@ -1354,6 +1417,8 @@ function _clearChatView()
   _restoreDraft()
   gApp.markdownStart = -1
   gApp.markdownText = ""
+  gApp.spinnerOffset = -1
+  gApp.spinnerFrame = -1
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
@@ -1813,7 +1878,7 @@ function _buildControls(hwnd)
   gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
   gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
   gApp.statusLabel = _control("STATIC", "Kein Modell geladen", 0, 278, 64, 800, 22, 0)
-  gSpeedLabel = _control("STATIC", "Letzte Antwort: – Tok/s", 0x2, 960, 29, 240, 24, 0)
+  gSpeedLabel = _control("STATIC", "– Tok/s · – s", 0x2, 960, 29, 240, 24, 0)
   SendMessageW(gApp.transcriptEdit, EM_SETMARGINS, 3, 24 | (24 << 16))
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
   gLayout.buildingDrawer = true
@@ -3444,7 +3509,7 @@ function _queueReading(id, text, voice)
   if len(parts) == 0 then return error(1785, "Keine vorlesbare Antwort gefunden.") end if
   missing = generation.find("drama3").missing(generation.directory())
   if missing != "" then return error(1785, "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
-  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false)
+  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false, -1, -1)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   return true
@@ -3501,15 +3566,16 @@ function _worker(request)
     audio = void
     if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
     result = try(turn.generator.runWithOutput(gInference.images, audio, turn.stopSignal))
+    finishedAt = clock.ticks()
     warning = ""
     if audio is not void then
       if typeof(result) != "error" and audio.player.failure == "" then
-        events.Send(chat.AgentEvent("playback", "WAV gespeichert · Wiedergabe läuft …", void, void, void))
+        events.Send(chat.AgentEvent("playback", "WAV gespeichert · Wiedergabe läuft …", void, void, finishedAt))
       end if
       audio.player.close(typeof(result) == "error", turn.stopSignal)
       if audio.player.failure != "" then warning = " · Wiedergabe nicht verfügbar (" + audio.player.failure + ")" end if
     end if
-    if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, warning, void))
+    if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, warning, finishedAt))
     else if turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
     else events.Send(chat.AgentEvent("error", result.message, void, void, void)) end if
     return true
@@ -3633,7 +3699,7 @@ function _send(voiceTurn = false)
   readVoice = ""
   if generator is void and (gWorkspace.readReplies or voiceTurn) then readVoice = gWorkspace.speechVoice end if
   readDuring = readVoice != "" and (voiceTurn or gWorkspace.readDuringReply)
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readDuring)
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readDuring, -1, -1)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
@@ -4176,6 +4242,7 @@ function _activeModelSettings()
 end function
 
 function _paintTurn(turn)
+  global gApp
   if turn.readParts is not void then return end if
   _append("DU\r\n" + turn.displayText + "\r\n")
   if turn.mediaPath != "" then
@@ -4184,7 +4251,14 @@ function _paintTurn(turn)
     _appendAttachment(turn.mediaPath, kind)
   end if
   if turn.filePath != "" then _appendAttachment(turn.filePath, "file") end if
-  _append("\r\nMINILLM\r\n")
+  _append("\r\nMINILLM")
+  if turn.generationMs < 0 then
+    hwnd = gApp.transcriptEdit
+    gApp.spinnerOffset = _transcriptEnd(hwnd) + 1
+    gApp.spinnerFrame = -1
+    SendMessageTextW(hwnd, EM_REPLACESEL, 0, "  ")
+  end if
+  _append("\r\n")
   if turn.streamResponses then
     for each event in turn.journal.toArray()
       _handleEvent(event)
@@ -4247,6 +4321,7 @@ function _startNextTurn()
     if typeof(events) != "error" then
       worker = Thread(_worker, "MiniLLMGui-inference")
       gInference.running = turn
+      turn.startedAt = clock.ticks()
       if worker.Start([turn, events]) then
         gApp.events = events
         gApp.worker = worker
@@ -4311,6 +4386,7 @@ function _receiveTurnEvent(turn, event)
     return
   end if
   if event.kind == "playback" then
+    if typeof(event.response) == "int" then turn.generationMs = event.response - turn.startedAt end if
     turn.audioStatus = event.text
     if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _status(event.text) end if
     return
@@ -4320,9 +4396,22 @@ function _receiveTurnEvent(turn, event)
     return
   end if
   turn.journal.add(event)
-  if event.kind == "done" then
+  completed = event.kind == "done" or event.kind == "generated"
+  terminal = completed or event.kind == "error" or event.kind == "cancelled"
+  if terminal and turn.generationMs < 0 then
+    ended = clock.ticks()
+    if event.kind == "generated" then ended = event.response end if
+    turn.generationMs = ended - turn.startedAt
+  end if
+  if completed then
     record = gWorkspace.findChat(turn.chatId)
-    if record is not void then record.lastTokensPerSecond = chat.tokensPerSecond(event.response.stats) end if
+    if record is not void then
+      record.lastGenerationMs = turn.generationMs
+      record.lastTokensPerSecond = 0.0
+      if event.kind == "done" then record.lastTokensPerSecond = chat.tokensPerSecond(event.response.stats) end if
+    end if
+  end if
+  if event.kind == "done" then
     gInference.outcomes.set(turn.chatId, _doneStatus(event.response.stats))
   else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, "Gespeichert · " + turn.generator.model.name + event.result)
   else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
@@ -4331,6 +4420,7 @@ function _receiveTurnEvent(turn, event)
   if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then
     if turn.streamResponses then _handleEvent(event)
     else _paintCompleteTurn(turn) end if
+    if terminal then _updateGenerationUi(clock.ticks()) end if
   end if
 end function
 
@@ -4502,11 +4592,17 @@ function _setupRemoteSmoke(settings)
 end function
 
 function _startQueueSmoke()
-  global gApp, gWorkspace, gInference
+  global gApp, gWorkspace, gInference, gSpeedLabel
   SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
   _send()
   first = gWorkspace.activeChatId
   if gApp.worker is void or first == "" then return error(1785, "first turn failed to start") end if
+  started = gInference.running.startedAt
+  _updateGenerationUi(started + 110)
+  spinning = _readText(gApp.transcriptEdit)
+  _updateGenerationUi(started + 220)
+  if gApp.spinnerFrame < 0 or not strings.contains(spinning, "MINILLM ") or spinning == _readText(gApp.transcriptEdit) then return error(1785, "spinner did not animate beside the assistant heading") end if
+  if not strings.endsWith(_readText(gSpeedLabel), "220 ms") then return error(1785, "generation timer did not advance") end if
   _newChat()
   SetWindowTextW(gApp.inputEdit, "Say only the word moonlight.")
   _send()
@@ -4526,18 +4622,19 @@ function _startQueueSmoke()
 end function
 
 function _checkQueueSmoke()
-  global gApp, gWorkspace
+  global gApp, gWorkspace, gSpeedLabel
   if len(gWorkspace.chats) != 3 then return "wrong number of chats" end if
   expected = ["sunrise", "moonlight"]
   for i = 0 to 1
     record = gWorkspace.chats[i]
     history = chat.readHistory(gWorkspace.chatPath(record.id))
     if len(history.messages) != 2 or not strings.contains(history.messages[0].content, expected[i]) or not strings.contains(strings.toLowerAscii(history.messages[1].content), expected[i]) then return "mixed or missing messages for " + expected[i] end if
-    if record.lastTokensPerSecond <= 0 then return "missing generation stats" end if
+    if record.lastTokensPerSecond <= 0 or record.lastGenerationMs < 0 then return "missing generation stats" end if
   end for
   if fs.isFile(gWorkspace.chatPath(gWorkspace.chats[2].id)) then return "cancelled chat was executed" end if
   response = _readText(gApp.transcriptEdit)
   if not strings.contains(response, "moonlight") or strings.contains(response, "sunrise") then return "visible transcript switched incorrectly" end if
+  if gApp.spinnerFrame >= 0 or not strings.endsWith(_readText(gSpeedLabel), _durationLabel(gWorkspace.chats[1].lastGenerationMs)) then return "generation indicators did not settle" end if
   return "queue ok"
 end function
 
@@ -4571,6 +4668,8 @@ function _showHistory()
   global gApp, gWorkspace, gLayout
   gApp.markdownStart = -1
   gApp.markdownText = ""
+  gApp.spinnerOffset = -1
+  gApp.spinnerFrame = -1
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
@@ -5015,6 +5114,7 @@ function _wndproc(hwnd, message, wParam, lParam)
     _pollHub()
     if not gApp.closing or gApp.worker is not void then _poll() end if
     if _speechActive() then _pollSpeech() end if
+    if gInference.running is not void or gApp.spinnerFrame >= 0 then _updateGenerationUi(clock.ticks()) end if
     return 0
   end if
   if message == WM_CLOSE then
@@ -5193,7 +5293,7 @@ function main(args)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
   gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0)
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)

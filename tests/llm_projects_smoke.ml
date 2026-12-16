@@ -29,12 +29,14 @@ function main(args)
   if typeof(writtenFile) == "error" or workspace.readProjectFile(project.id, "created.txt") != "Hello project" then return 1 end if
   defaultRight = try(workspace.defaultPolicy.setTool("write_project_file", true))
   if typeof(defaultRight) == "error" then return 1 end if
-  chat = try(workspace.newChat("Erster Chat"))
+  chat = try(workspace.newChat("Erster Chat", ""))
   if typeof(chat) == "error" then return 1 end if
+  if chat.lastGenerationMs != -1 then return 1 end if
   if not chat.policy.allows("write_project_file") then return 1 end if
   chat.policy.setTool("write_project_file", false)
   if not workspace.defaultPolicy.allows("write_project_file") then return 1 end if
   chat.lastTokensPerSecond = 37.5
+  chat.lastGenerationMs = 2437
   updated = try(workspace.save())
   if typeof(updated) == "error" then return 1 end if
   location = try(workspace.chatPath(chat.id))
@@ -44,7 +46,7 @@ function main(args)
   if typeof(found) == "error" or not strings.contains(found, "Projekt Alpha") then return 1 end if
   loaded = try(projects.Workspace.load())
   if typeof(loaded) == "error" or len(loaded.projects) != 1 or len(loaded.chats) != 1 then return 1 end if
-  if loaded.chats[0].lastTokensPerSecond != 37.5 then return 1 end if
+  if loaded.chats[0].lastTokensPerSecond != 37.5 or loaded.chats[0].lastGenerationMs != 2437 then return 1 end if
   if loaded.chats[0].policy.allows("write_project_file") or not loaded.defaultPolicy.allows("write_project_file") then return 1 end if
   if loaded.theme != "dark" or loaded.activeProjectId != project.id or loaded.activeChatId != chat.id then return 1 end if
 
@@ -61,7 +63,7 @@ function main(args)
   if not strings.contains(found, "Grüße aus dem Projekt") or not strings.contains(found, "Projekt Alpha") then return 1 end if
   loaded = projects.Workspace.load()
   entry = loaded.findChat(chat.id)
-  if entry.projectId != other.id or entry.lastTokensPerSecond != 37.5 or entry.policy.allows("write_project_file") then return 1 end if
+  if entry.projectId != other.id or entry.lastTokensPerSecond != 37.5 or entry.lastGenerationMs != 2437 or entry.policy.allows("write_project_file") then return 1 end if
 
   staged = location + ".deleting"
   parked = files.atomicMove(location, staged, false)
@@ -80,7 +82,7 @@ function main(args)
 
   removedAssignment = workspace.moveChat(chat.id, "")
   if workspace.activeProjectId != "" or workspace.findChat(chat.id).projectId != "" then return 1 end if
-  kept = workspace.newChat("Bleibt erhalten")
+  kept = workspace.newChat("Bleibt erhalten", "")
   deleted = workspace.deleteChat(chat.id)
   if fs.exists(location) or fs.exists(staged) or workspace.findChat(chat.id) is not void or workspace.activeChatId != kept.id then return 1 end if
   reloaded = projects.Workspace.load()
