@@ -3430,6 +3430,11 @@ function _generatorJob(generator, text)
   name = generator.key + "-" + uuid.v4() + generator.extension
   job = generation.Request.create(generator.key, text, paths.join(folder, name))
   if generator.key == "drama3" then job.voice = gWorkspace.speechVoice end if
+  if generator.key == "flux3" then
+    job.width = 512
+    job.height = 512
+    job.steps = 8
+  end if
   if gApp.smokeMode == "--smoke-generate" then
     job.seed = 23
     if generator.extension == ".png" then
