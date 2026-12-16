@@ -104,6 +104,8 @@ extern function GetTempPathW(capacity as u32, buffer as bytes) from "kernel32.dl
 extern function GetCurrentProcessId() from "kernel32.dll" returns u32
 extern function DeleteFileW(path as wstr) from "kernel32.dll" returns bool
 extern function GetScrollInfo(hwnd as ptr, bar as i32, info as bytes) from "user32.dll" returns bool
+extern function _wideSize(codepage as u32, flags as u32, text as cstr, length as i32, output as ptr, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
+extern function _wideBytes(codepage as u32, flags as u32, text as cstr, length as i32, output as bytes, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
 extern function GdiplusStartup(token as bytes, input as bytes, output as ptr) from "gdiplus.dll" returns i32
 extern function GdiplusShutdown(token as ptr) from "gdiplus.dll" returns void
 extern function GdipLoadImageFromFile(path as wstr, image as bytes) from "gdiplus.dll" returns i32
@@ -143,6 +145,8 @@ const WM_CTLCOLORSTATIC = 0x138
 const WM_KEYDOWN = 0x100
 const WM_VSCROLL = 0x115
 const EM_SETSEL = 0xB1
+const EM_LINESCROLL = 0xB6
+const EM_LINEINDEX = 0xBB
 const EM_POSFROMCHAR = 0xD6
 const EM_GETFIRSTVISIBLELINE = 0xCE
 const EM_LIMITTEXT = 0xC5
@@ -150,6 +154,7 @@ const EM_REPLACESEL = 0xC2
 const EM_SETREADONLY = 0xCF
 const EM_SETMARGINS = 0xD3
 const EM_EXGETSEL = 0x434
+const EM_EXLINEFROMCHAR = 0x436
 const EM_EXSETSEL = 0x437
 const EM_SETTEXTEX = 0x461
 const EM_EXLIMITTEXT = 0x435
@@ -157,8 +162,9 @@ const EM_SETBKGNDCOLOR = 0x443
 const EM_SETCHARFORMAT = 0x444
 const EM_GETCHARFORMAT = 0x43A
 const EM_FINDTEXTEXW = 0x47C
-const EM_GETSCROLLPOS = 0x4DD
-const EM_SETSCROLLPOS = 0x4DE
+const EM_GETTEXTLENGTHEX = 0x45F
+const GTL_NUMCHARS = 0x8
+const SB_PAGEUP = 2
 const SB_BOTTOM = 7
 const SB_VERT = 1
 const BM_GETCHECK = 0xF0
@@ -501,6 +507,7 @@ struct GuiState
   markdownText
   spinnerOffset
   spinnerFrame
+  drawerTranscriptView
 end struct
 
 struct QueuedTurn
@@ -704,7 +711,6 @@ function _setTheme(theme)
   DwmSetWindowAttribute(gApp.hwnd, 20, dark, 4)
   _formatTranscript()
   _formatTranscript(gPendingPreview)
-  _scrollTranscript()
   gWorkspace.theme = theme
   saved = try(gWorkspace.save())
   RedrawWindow(gApp.hwnd, 0, 0, 0x0085)
@@ -985,21 +991,95 @@ function _selectTextEnd(hwnd)
 end function
 
 function _transcriptEnd(hwnd)
+  options = bytes(8)
+  rawbytes.writeU32LE(options, 0, GTL_NUMCHARS)
+  rawbytes.writeU32LE(options, 4, 1200)
+  return SendMessageW(hwnd, EM_GETTEXTLENGTHEX, nativeBytesPtr(options), 0)
+end function
+
+function _firstVisibleLine(hwnd)
+  return SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0)
+end function
+
+function _scrollAtBottom(hwnd)
+  info = bytes(28, 0)
+  rawbytes.writeU32LE(info, 0, 28)
+  rawbytes.writeU32LE(info, 4, 0x07)
+  if not GetScrollInfo(hwnd, SB_VERT, info) then return true end if
+  maximum = rawbytes.readU32LE(info, 12)
+  page = rawbytes.readU32LE(info, 16)
+  position = rawbytes.readU32LE(info, 20)
+  return position + page >= maximum
+end function
+
+// Keep the first visible character as the anchor when word wrapping changes.
+function _scrollAnchor(hwnd)
+  if _scrollAtBottom(hwnd) then return -1 end if
+  return SendMessageW(hwnd, EM_LINEINDEX, _firstVisibleLine(hwnd), 0)
+end function
+
+function _restoreScroll(hwnd, anchor)
+  if anchor < 0 then SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0) return end if
+  line = SendMessageW(hwnd, EM_EXLINEFROMCHAR, 0, anchor)
+  offset = line - _firstVisibleLine(hwnd)
+  if offset != 0 then SendMessageW(hwnd, EM_LINESCROLL, 0, offset) end if
+end function
+
+struct TranscriptView
+  anchor
+  selection
+end struct
+
+function _captureTranscriptView(hwnd)
+  selection = bytes(8)
+  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, selection)
+  return TranscriptView(_scrollAnchor(hwnd), selection)
+end function
+
+function _restoreTranscriptView(hwnd, view)
+  SendMessageBufferW(hwnd, EM_EXSETSEL, 0, view.selection)
+  _restoreScroll(hwnd, view.anchor)
+end function
+
+function _transcriptView()
+  global gApp
+  if IsWindowVisible(gApp.transcriptEdit) then return _captureTranscriptView(gApp.transcriptEdit) end if
+end function
+
+function _wideText(value)
+  required = _wideSize(65001, 8, value, -1, 0, 0)
+  if required <= 0 then return end if
+  wide = bytes(required * 2, 0)
+  if _wideBytes(65001, 8, value, -1, wide, required) <= 0 then return end if
+  return wide
+end function
+
+function _replaceTranscriptSelection(hwnd, value)
+  // The compiler's wstr conversion buffer is too small for long chat messages.
+  if len(value) < 4000 then SendMessageTextW(hwnd, EM_REPLACESEL, 0, value) return end if
+  wide = _wideText(value)
+  if wide is not void then SendMessageBufferW(hwnd, EM_REPLACESEL, 0, wide) end if
+end function
+
+function _appendTranscriptText(hwnd, value)
+  view = _captureTranscriptView(hwnd)
   _selectTextEnd(hwnd)
-  span = bytes(8)
-  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, span)
-  return rawbytes.readU32LE(span, 4)
+  _replaceTranscriptSelection(hwnd, value)
+  _restoreTranscriptView(hwnd, view)
+end function
+
+function _replaceTranscriptText(hwnd, start, value)
+  view = _captureTranscriptView(hwnd)
+  SendMessageW(hwnd, EM_SETSEL, start, GetWindowTextLengthW(hwnd))
+  _replaceTranscriptSelection(hwnd, value)
+  _restoreTranscriptView(hwnd, view)
 end function
 
 function _replaceTranscriptCharacter(hwnd, index, value)
-  selection = bytes(8)
-  scroll = bytes(8)
-  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, selection)
-  SendMessageBufferW(hwnd, EM_GETSCROLLPOS, 0, scroll)
+  view = _captureTranscriptView(hwnd)
   SendMessageW(hwnd, EM_SETSEL, index, index + 1)
   SendMessageTextW(hwnd, EM_REPLACESEL, 0, value)
-  SendMessageBufferW(hwnd, EM_EXSETSEL, 0, selection)
-  SendMessageBufferW(hwnd, EM_SETSCROLLPOS, 0, scroll)
+  _restoreTranscriptView(hwnd, view)
 end function
 
 function _scrollTranscript()
@@ -1019,16 +1099,16 @@ function _append(value)
   wasEmpty = gApp.transcript == ""
   gApp.transcript = gApp.transcript + value
   if len(gApp.transcript) > 60000 then gApp.transcript = strings.substr(gApp.transcript, len(gApp.transcript) - 50000, 50000) end if
-  _selectTextEnd(gApp.transcriptEdit)
-  SendMessageTextW(gApp.transcriptEdit, EM_REPLACESEL, 0, value)
-  ShowWindow(gApp.transcriptEdit, 5)
+  if wasEmpty then ShowWindow(gApp.transcriptEdit, 5) end if
+  _appendTranscriptText(gApp.transcriptEdit, value)
   if wasEmpty then InvalidateRect(gApp.hwnd, 0, false) end if
-  _scrollTranscript()
 end function
 
 function _insertRtf(rtf, target = void, replaceFrom = -1)
   global gApp
   if target is void then target = gApp.transcriptEdit end if
+  view = void
+  if target == gApp.transcriptEdit then view = _transcriptView() end if
   data = bytes(rtf)
   terminated = bytes(len(data) + 1, 0)
   CopyNativeBytes(nativeBytesPtr(terminated), data, len(data))
@@ -1043,7 +1123,7 @@ function _insertRtf(rtf, target = void, replaceFrom = -1)
   SendMessageW(target, EM_SETREADONLY, 1, 0)
   after = GetWindowTextLengthW(target)
   _formatTranscript(target)
-  if target == gApp.transcriptEdit then _scrollTranscript() end if
+  if view is not void then _restoreTranscriptView(target, view) end if
   return inserted > 0 and (replaceFrom >= 0 or after > before)
 end function
 
@@ -1069,9 +1149,7 @@ function _finishMarkdown()
   formatted = markdown.render(text, width * 15)
   if formatted is void then return end if
   if not _insertRtf(formatted, gApp.transcriptEdit, start) then
-    SendMessageW(gApp.transcriptEdit, EM_SETSEL, start, GetWindowTextLengthW(gApp.transcriptEdit))
-    SendMessageTextW(gApp.transcriptEdit, EM_REPLACESEL, 0, text)
-    _scrollTranscript()
+    _replaceTranscriptText(gApp.transcriptEdit, start, text)
   end if
 end function
 
@@ -1079,7 +1157,8 @@ function _chatTextPosition(needle)
   global gApp
   query = bytes(32)
   rawbytes.writeU32LE(query, 4, 0xFFFFFFFF)
-  wide = _wideAscii(needle)
+  wide = _wideText(needle)
+  if wide is void then return end if
   _putPointer(query, 8, nativeBytesPtr(wide))
   index = SendMessageBufferW(gApp.transcriptEdit, EM_FINDTEXTEXW, 1, query)
   if index == -1 then return end if
@@ -1110,6 +1189,53 @@ function _smokeMarkdown()
   clean = not strings.contains(content, "**") and not strings.contains(content, ":---:") and strings.contains(content, "Übersicht 🌍") and strings.contains(content, "Heiß und kalt") and strings.contains(content, "{\\rtf1}") and strings.contains(content, "a|b") and strings.contains(content, "Nächste Nachricht.")
   if bold and table and clean then return "markdown ok" end if
   return "markdown failed, bold=" + str(bold) + ", table=" + str(table) + "\n" + content
+end function
+
+function _smokeScroll()
+  global gApp, gPendingLabel, gPendingPreview
+  hwnd = gApp.transcriptEdit
+  _append("DU\r\nHello from the user.\r\n\r\nMINILLM\r\n")
+  _handleEvent(chat.AgentEvent("text", "Hello from MiniLLM.", void, void, void))
+  _finishMarkdown()
+  _append("\r\n\r\n")
+  content = _readText(hwnd)
+  if not IsWindowVisible(hwnd) or _firstVisibleLine(hwnd) != 0 or not strings.contains(content, "Hello from the user.") or not strings.contains(content, "Hello from MiniLLM.") then return "short chat is not visible" end if
+  if IsWindowVisible(gPendingLabel) or IsWindowVisible(gPendingPreview) then return "empty attachment preview is visible" end if
+
+  lines = sb.StringBuilder.withCapacity(30000)
+  for i = 1 to 3000
+    lines.appendString("Line " + str(i) + "\r\n")
+  end for
+  wasAtBottom = _scrollAtBottom(hwnd)
+  _append(lines.toString())
+  firstLine = _firstVisibleLine(hwnd)
+  atBottom = _scrollAtBottom(hwnd)
+  if not atBottom or firstLine < 2800 then
+    return "long chat did not scroll to the last reply · before append " + str(wasAtBottom) + " · at bottom " + str(atBottom) + " · first line " + str(firstLine) + " · length " + str(_transcriptEnd(hwnd))
+  end if
+
+  SendMessageW(hwnd, EM_SETSEL, 0, 2)
+  SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0)
+  SendMessageW(hwnd, WM_VSCROLL, SB_PAGEUP, 0)
+  before = _captureTranscriptView(hwnd)
+  if before.anchor < 0 or _firstVisibleLine(hwnd) < 2800 then return "could not scroll up from the newest reply" end if
+  _handleEvent(chat.AgentEvent("text", "**First streamed piece.**\r\n", void, void, void))
+  _handleEvent(chat.AgentEvent("text", "Second streamed piece.\r\n", void, void, void))
+  if _scrollAnchor(hwnd) != before.anchor then return "streaming moved the reading position" end if
+  _finishMarkdown()
+  _replaceTranscriptCharacter(hwnd, _transcriptEnd(hwnd) - 2, "!")
+  gApp.filePath = "scroll-test.txt"
+  _updatePendingLabel()
+  gApp.filePath = ""
+  _updatePendingLabel()
+  after = _captureTranscriptView(hwnd)
+  if after.anchor != before.anchor then return "formatting or layout moved the reading position" end if
+  if rawbytes.readU32LE(after.selection, 0) != rawbytes.readU32LE(before.selection, 0) or rawbytes.readU32LE(after.selection, 4) != rawbytes.readU32LE(before.selection, 4) then return "generation cleared the user's selection" end if
+
+  SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0)
+  _handleEvent(chat.AgentEvent("text", lines.toString(), void, void, void))
+  if not _scrollAtBottom(hwnd) or _firstVisibleLine(hwnd) < 5800 then return "scrolling to the end did not resume following" end if
+  return "scroll ok"
 end function
 
 function _imageRtf(path, maxWidth = 420, maxHeight = 260)
@@ -1425,6 +1551,7 @@ function _clearChatView()
   gApp.markdownText = ""
   gApp.spinnerOffset = -1
   gApp.spinnerFrame = -1
+  gApp.drawerTranscriptView = void
   gApp.transcript = ""
   SetWindowTextW(gApp.transcriptEdit, "")
   ShowWindow(gApp.transcriptEdit, 0)
@@ -2128,7 +2255,11 @@ function _layout()
     MoveWindow(gPendingPreview, contentLeft + 22, previewTop, contentWidth - 44, 80, true)
     MoveWindow(gPendingLabel, contentLeft + 22, labelTop, contentWidth - 44, 24, true)
   end if
-  MoveWindow(gApp.transcriptEdit, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108, true)
+  transcript = gApp.transcriptEdit
+  anchor = void
+  if IsWindowVisible(transcript) then anchor = _scrollAnchor(transcript) end if
+  MoveWindow(transcript, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108, true)
+  if anchor is not void then _restoreScroll(transcript, anchor) end if
   if gPendingPreview != 0 then
     if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
   end if
@@ -2213,7 +2344,6 @@ function _layout()
     end if
     MoveWindow(item.hwnd, x, y, fieldWidth, fieldHeight, true)
   end for
-  _scrollTranscript()
   InvalidateRect(gApp.hwnd, 0, false)
 end function
 
@@ -2250,6 +2380,7 @@ end function
 function _toggleDrawer()
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
+  if not gLayout.drawerOpen then gApp.drawerTranscriptView = _transcriptView() end if
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
   if gLayout.drawerOpen then showChat = 0 end if
@@ -2277,7 +2408,8 @@ function _toggleDrawer()
     else if gLayout.drawerPage == 3 then SetFocus(gCatalog.query)
     else SetFocus(gHub.installedCombo) end if
   else
-    _showHistory()
+    _showHistory(gApp.drawerTranscriptView)
+    gApp.drawerTranscriptView = void
     _setBusy(_chatTurn(gWorkspace.activeChatId) is not void)
     _showTurnStatus(gWorkspace.activeChatId)
     SetFocus(gApp.inputEdit)
@@ -3711,6 +3843,7 @@ function _send(questionEndedAt = -1)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
   _restoreDraft()
+  _scrollTranscript()
   _paintTurn(turn)
   _setBusy(true)
   _refreshSidebar()
@@ -4267,7 +4400,7 @@ function _paintTurn(turn)
     hwnd = gApp.transcriptEdit
     gApp.spinnerOffset = _transcriptEnd(hwnd) + 1
     gApp.spinnerFrame = -1
-    SendMessageTextW(hwnd, EM_REPLACESEL, 0, "  ")
+    _appendTranscriptText(hwnd, "  ")
   end if
   _append("\r\n")
   if turn.streamResponses then
@@ -4346,7 +4479,7 @@ function _startNextTurn()
     if turn.stopSignal is not void then turn.stopSignal.close() end if
     _restoreTurnDraft(turn)
     gInference.outcomes.set(turn.chatId, "Inferenz-Thread konnte nicht starten.")
-    if gWorkspace.activeChatId == turn.chatId then _showHistory() _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
+    if gWorkspace.activeChatId == turn.chatId then _showHistory(_transcriptView()) _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
   end while
 end function
 
@@ -4379,7 +4512,7 @@ function _stopSelectedTurn()
     if gInference.pending.get(i).chatId == id then
       turn = gInference.pending.removeAt(i)
       _restoreTurnDraft(turn)
-      _showHistory()
+      _showHistory(_transcriptView())
       if turn.readParts is void then _restoreDraft() end if
       _setBusy(false)
       _refreshSidebar()
@@ -4500,7 +4633,7 @@ function _poll()
   _setBusy(_chatTurn(gWorkspace.activeChatId) is not void)
   if gWorkspace.activeChatId == turn.chatId then
     if retryable then _restoreDraft() end if
-    if gInference.boundChatId == turn.chatId and gApp.conversation.profile == "qwen3asr" then _showHistory() end if
+    if gInference.boundChatId == turn.chatId and gApp.conversation.profile == "qwen3asr" then _showHistory(_transcriptView()) end if
     _updateSpeedLabel()
   end if
   _showTurnStatus(gWorkspace.activeChatId)
@@ -4688,7 +4821,7 @@ function _handleEvent(event)
   end if
 end function
 
-function _showHistory()
+function _showHistory(view = void)
   global gApp, gWorkspace, gLayout
   gApp.markdownStart = -1
   gApp.markdownText = ""
@@ -4740,7 +4873,8 @@ function _showHistory()
   end if
   turn = _chatTurn(id)
   if turn is not void then _paintTurn(turn) end if
-  _scrollTranscript()
+  if view is void then _scrollTranscript()
+  else _restoreTranscriptView(gApp.transcriptEdit, view) end if
 end function
 
 function _saveChat(path)
@@ -5317,7 +5451,7 @@ function main(args)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
   gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0, -1)
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1)
+  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1, void)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
   rawbytes.writeU32LE(definition, 0, 0)
@@ -5350,29 +5484,7 @@ function main(args)
       if result == "markdown ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-scroll" then
-      _append("DU\r\nHello from the user.\r\n\r\nMINILLM\r\n")
-      _handleEvent(chat.AgentEvent("text", "Hello from MiniLLM.", void, void, void))
-      _append("\r\n\r\n")
-      UpdateWindow(gApp.transcriptEdit)
-      content = _readText(gApp.transcriptEdit)
-      firstVisible = SendMessageW(gApp.transcriptEdit, EM_GETFIRSTVISIBLELINE, 0, 0)
-      shortVisible = IsWindowVisible(gApp.transcriptEdit) and firstVisible == 0 and strings.contains(content, "Hello from the user.") and strings.contains(content, "Hello from MiniLLM.")
-      composerClear = not IsWindowVisible(gPendingLabel) and not IsWindowVisible(gPendingPreview)
-      lines = ""
-      for i = 0 to 199
-        lines = lines + "Line " + str(i) + "\r\n"
-      end for
-      _append(lines)
-      UpdateWindow(gApp.transcriptEdit)
-      info = bytes(28, 0)
-      rawbytes.writeU32LE(info, 0, 28)
-      rawbytes.writeU32LE(info, 4, 0x17)
-      got = GetScrollInfo(gApp.transcriptEdit, SB_VERT, info)
-      maximum = rawbytes.readU32LE(info, 12)
-      page = rawbytes.readU32LE(info, 16)
-      position = rawbytes.readU32LE(info, 20)
-      result = "scroll failed, short visible=" + str(shortVisible) + ", first line=" + str(firstVisible) + ", composer clear=" + str(composerClear) + ", position=" + str(position) + ", page=" + str(page) + ", maximum=" + str(maximum)
-      if shortVisible and composerClear and got and maximum > page and position + page >= maximum then result = "scroll ok" end if
+      result = _smokeScroll()
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "scroll ok" then return 0 else return 1 end if
