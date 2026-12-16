@@ -31,9 +31,16 @@ struct ChatRecord
   projectId
   lastTokensPerSecond
   lastGenerationMs
+  lastVoiceReplyMs
   policy
   modelId
 end struct
+
+function _savedDuration(item, key)
+  duration = json.get(item, key)
+  if duration is not void and duration.kind == "number" and typeof(duration.numberValue) == "int" and duration.numberValue >= 0 then return duration.numberValue end if
+  return -1
+end function
 
 struct Workspace
   root
@@ -101,9 +108,6 @@ struct Workspace
         speed = json.get(item, "lastTokensPerSecond")
         rate = 0.0
         if speed is not void and speed.kind == "number" and speed.numberValue >= 0 and speed.numberValue < 10000 then rate = speed.numberValue end if
-        duration = json.get(item, "lastGenerationMs")
-        elapsed = -1
-        if duration is not void and duration.kind == "number" and typeof(duration.numberValue) == "int" and duration.numberValue >= 0 then elapsed = duration.numberValue end if
         if uuid.isValid(id) and title != "" and (projectId == "" or workspace.findProject(projectId) is not void) then
           policy = try(access.Policy.fromJsonValue(json.get(item, "policy")))
           if typeof(policy) == "error" then return policy end if
@@ -114,7 +118,9 @@ struct Workspace
             restored = try(files.atomicMove(staged, chatFile, false))
             if typeof(restored) == "error" then return restored end if
           end if
-          workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate, elapsed, policy, json.asString(json.get(item, "modelId"), ""))]
+          elapsed = _savedDuration(item, "lastGenerationMs")
+          voiceReply = _savedDuration(item, "lastVoiceReplyMs")
+          workspace.chats = workspace.chats + [ChatRecord(id, title, projectId, rate, elapsed, voiceReply, policy, json.asString(json.get(item, "modelId"), ""))]
         end if
       end for
     end if
@@ -137,7 +143,7 @@ struct Workspace
     if len(this.chats) > 0 then
       for i = 0 to len(this.chats) - 1
         item = this.chats[i]
-        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "lastGenerationMs", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), json.number(item.lastGenerationMs), item.policy.toJsonValue(), json.string(item.modelId)])]
+        chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "lastGenerationMs", "lastVoiceReplyMs", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), json.number(item.lastGenerationMs), json.number(item.lastVoiceReplyMs), item.policy.toJsonValue(), json.string(item.modelId)])]
       end for
     end if
     document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses", "speechVoice", "readReplies", "readDuringReply", "asrEngine", "asrModelPath", "asrProjectorPath"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses), json.string(this.speechVoice), json.bool(this.readReplies), json.bool(this.readDuringReply), json.string(this.asrEngine), json.string(this.asrModelPath), json.string(this.asrProjectorPath)])
@@ -202,7 +208,7 @@ struct Workspace
   function newChat(title, modelId = "")
     id = try(uuid.v4())
     if typeof(id) == "error" then return id end if
-    chat = ChatRecord(id, title, this.activeProjectId, 0.0, -1, this.defaultPolicy.copy(), modelId)
+    chat = ChatRecord(id, title, this.activeProjectId, 0.0, -1, -1, this.defaultPolicy.copy(), modelId)
     previousChats = this.chats
     previousId = this.activeChatId
     this.chats = this.chats + [chat]

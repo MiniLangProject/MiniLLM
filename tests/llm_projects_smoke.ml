@@ -31,12 +31,13 @@ function main(args)
   if typeof(defaultRight) == "error" then return 1 end if
   chat = try(workspace.newChat("Erster Chat", ""))
   if typeof(chat) == "error" then return 1 end if
-  if chat.lastGenerationMs != -1 then return 1 end if
+  if chat.lastGenerationMs != -1 or chat.lastVoiceReplyMs != -1 then return 1 end if
   if not chat.policy.allows("write_project_file") then return 1 end if
   chat.policy.setTool("write_project_file", false)
   if not workspace.defaultPolicy.allows("write_project_file") then return 1 end if
   chat.lastTokensPerSecond = 37.5
   chat.lastGenerationMs = 2437
+  chat.lastVoiceReplyMs = 754
   updated = try(workspace.save())
   if typeof(updated) == "error" then return 1 end if
   location = try(workspace.chatPath(chat.id))
@@ -46,7 +47,7 @@ function main(args)
   if typeof(found) == "error" or not strings.contains(found, "Projekt Alpha") then return 1 end if
   loaded = try(projects.Workspace.load())
   if typeof(loaded) == "error" or len(loaded.projects) != 1 or len(loaded.chats) != 1 then return 1 end if
-  if loaded.chats[0].lastTokensPerSecond != 37.5 or loaded.chats[0].lastGenerationMs != 2437 then return 1 end if
+  if loaded.chats[0].lastTokensPerSecond != 37.5 or loaded.chats[0].lastGenerationMs != 2437 or loaded.chats[0].lastVoiceReplyMs != 754 then return 1 end if
   if loaded.chats[0].policy.allows("write_project_file") or not loaded.defaultPolicy.allows("write_project_file") then return 1 end if
   if loaded.theme != "dark" or loaded.activeProjectId != project.id or loaded.activeChatId != chat.id then return 1 end if
 

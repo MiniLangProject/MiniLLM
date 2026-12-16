@@ -279,6 +279,7 @@ const COLOR_MUTED = 0x00B4ABA3
 const COLOR_ACCENT = 0x00B9D64B
 const COLOR_BORDER = 0x0045403A
 const COMPOSER_TOP_OFFSET = 180
+const CHAT_METRICS_WIDTH = 350
 
 struct UiPalette
   canvas
@@ -523,6 +524,7 @@ struct QueuedTurn
   readDuring
   startedAt
   generationMs
+  questionEndedAt
 end struct
 
 struct InferenceQueue
@@ -551,6 +553,7 @@ struct SpeechInput
   recognizer
   nemotronModel
   lastQwenUse
+  questionEndedAt
 end struct
 
 struct LiveSpeech
@@ -775,7 +778,7 @@ function _paint()
       project = gWorkspace.findProject(gWorkspace.activeProjectId)
       if project is not void then chatTitle = project.name end if
     end if
-    _drawText(hdc, chatTitle, 278, 22, mainRight - 262, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+    _drawText(hdc, chatTitle, 278, 22, mainRight - CHAT_METRICS_WIDTH - 32, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
     if gApp.transcript == "" then
       centerX = 247 + ((mainRight - 247) >> 1)
       centerY = 130 + ((height - 330) >> 1)
@@ -1286,6 +1289,9 @@ function _updateSpeedLabel(now = -1)
     end if
   end if
   label = chat.formatTokenRate(rate) + " Tok/s · " + _durationLabel(elapsed)
+  if record is not void and record.lastVoiceReplyMs >= 0 then
+    label = label + " · Bis Sprachausgabe " + _durationLabel(record.lastVoiceReplyMs)
+  end if
   if _readText(gSpeedLabel) != label then SetWindowTextW(gSpeedLabel, label) end if
 end function
 
@@ -2150,7 +2156,7 @@ function _layout()
   MoveWindow(gApp.openButton, 16, height - 160, 103, 32, true)
   MoveWindow(gApp.saveButton, 126, height - 160, 103, 32, true)
   MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
-  MoveWindow(gSpeedLabel, mainRight - 250, 28, 230, 25, true)
+  MoveWindow(gSpeedLabel, mainRight - CHAT_METRICS_WIDTH - 20, 28, CHAT_METRICS_WIDTH, 25, true)
   catalogWidth = math.min(width - 307, 1320)
   catalogColumn = (catalogWidth - 18) div 2
   catalogRight = gLayout.drawerX + 22 + catalogColumn + 18
@@ -3493,23 +3499,23 @@ struct SpeechOutput
   events
 
   function push(block)
-    first = this.player.queued == 0 and this.player.failure == ""
+    first = this.player.queued == 0
     this.player.push(block)
-    if first and this.player.failure == "" then
-      this.events.Send(chat.AgentEvent("playback", "Live-Wiedergabe · Sprache wird erzeugt …", void, void, void))
+    if first and this.player.queued > 0 then
+      this.events.Send(chat.AgentEvent("speech-started", "Live-Wiedergabe · Sprache wird erzeugt …", void, void, this.player.first))
     end if
   end function
 end struct
 
 // Queue narration only after the completed answer has been saved. Reading
 // does not add a user message, replace the draft or create an audio file.
-function _queueReading(id, text, voice)
+function _queueReading(id, text, voice, questionEndedAt = -1)
   global gInference
   parts = narration.passages(text)
   if len(parts) == 0 then return error(1785, "Keine vorlesbare Antwort gefunden.") end if
   missing = generation.find("drama3").missing(generation.directory())
   if missing != "" then return error(1785, "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
-  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false, -1, -1)
+  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false, -1, -1, questionEndedAt)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   return true
@@ -3641,7 +3647,7 @@ function _chatLoop(turn, events, agent, reader)
   end while
 end function
 
-function _send(voiceTurn = false)
+function _send(questionEndedAt = -1)
   global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech
   if gApp.busy or gApp.closing then return end if
   text = strings.trim(_readText(gApp.inputEdit))
@@ -3696,10 +3702,11 @@ function _send(voiceTurn = false)
     end if
   end if
   play = generator is not void and generator.key == "drama3" and SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) == 1
+  voiceTurn = questionEndedAt >= 0
   readVoice = ""
   if generator is void and (gWorkspace.readReplies or voiceTurn) then readVoice = gWorkspace.speechVoice end if
   readDuring = readVoice != "" and (voiceTurn or gWorkspace.readDuringReply)
-  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readDuring, -1, -1)
+  turn = QueuedTurn(id, settings, modelText, text, gApp.mediaPath, gApp.filePath, _currentProjectId(), gWorkspace.activePolicy().copy(), list.List.new(), gInstalledModules, gWorkspace.streamResponses, job, play, "", void, readVoice, void, readDuring, -1, -1, questionEndedAt)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   gInference.drafts.remove(oldDraft)
@@ -3837,6 +3844,7 @@ function _startSpeech(voiceTurn)
   end if
   gSpeechInput.recorder = recorder
   gSpeechInput.voiceTurn = voiceTurn
+  gSpeechInput.questionEndedAt = -1
   gSpeechInput.draft = draft
   _setSpeechLock(true)
   if live then _status("Live-Transkription · bis zu 30 Sekunden · mit „Fertig“ bestätigen")
@@ -3945,6 +3953,7 @@ end function
 
 function _finishSpeech(keep)
   global gSpeechInput
+  if keep and gSpeechInput.voiceTurn then gSpeechInput.questionEndedAt = clock.ticks() end if
   pcm = try(gSpeechInput.recorder.finish(keep))
   gSpeechInput.recorder = void
   if gSpeechInput.live is not void then
@@ -4035,6 +4044,8 @@ function _pollSpeech()
   gSpeechInput.stopSignal.close()
   gSpeechInput.worker = void
   gSpeechInput.stopSignal = void
+  questionEndedAt = gSpeechInput.questionEndedAt
+  gSpeechInput.questionEndedAt = -1
   if gSpeechInput.live is not void then
     live = gSpeechInput.live
     if gSpeechInput.recorder is not void then
@@ -4057,7 +4068,7 @@ function _pollSpeech()
   if typeof(result) != "string" or result == "" then _status("Keine Sprache erkannt.") return end if
   _showSpeechDraft(result)
   SetFocus(gApp.inputEdit)
-  if gSpeechInput.voiceTurn then _send(true)
+  if gSpeechInput.voiceTurn then _send(questionEndedAt)
   else _status("Diktat eingefügt.") end if
 end function
 
@@ -4385,10 +4396,19 @@ function _receiveTurnEvent(turn, event)
     else gInference.outcomes.set(turn.chatId, event.text) end if
     return
   end if
-  if event.kind == "playback" then
-    if typeof(event.response) == "int" then turn.generationMs = event.response - turn.startedAt end if
+  if event.kind == "playback" or event.kind == "speech-started" then
+    if event.kind == "speech-started" then
+      if turn.questionEndedAt >= 0 and event.response >= turn.questionEndedAt then
+        record = gWorkspace.findChat(turn.chatId)
+        if record is not void then record.lastVoiceReplyMs = event.response - turn.questionEndedAt end if
+        turn.questionEndedAt = -1
+      end if
+    else if typeof(event.response) == "int" then turn.generationMs = event.response - turn.startedAt end if
     turn.audioStatus = event.text
-    if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _status(event.text) end if
+    if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then
+      _status(event.text)
+      if event.kind == "speech-started" then _updateSpeedLabel() end if
+    end if
     return
   end if
   if turn.readParts is not void then
@@ -4425,7 +4445,7 @@ function _receiveTurnEvent(turn, event)
 end function
 
 function _poll()
-  global gApp, gHub, gInference, gWorkspace, gSpeechInput
+  global gApp, gHub, gInference, gWorkspace, gSpeechInput, gSpeedLabel
   if gApp.worker is void then
     if not _speechActive() then
       gInference.images.releaseIdle()
@@ -4467,7 +4487,7 @@ function _poll()
     persisted = try(gApp.conversation.save(gWorkspace.chatPath(turn.chatId)))
     if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Chat konnte nicht gespeichert werden: " + persisted.message)
     else if not gApp.closing and tail is not void and tail.kind == "done" and turn.readVoice != "" and not turn.readDuring then
-      queued = try(_queueReading(turn.chatId, tail.response.text, turn.readVoice))
+      queued = try(_queueReading(turn.chatId, tail.response.text, turn.readVoice, turn.questionEndedAt))
       if typeof(queued) == "error" then gInference.outcomes.set(turn.chatId, queued.message) end if
     end if
   end if
@@ -4491,7 +4511,11 @@ function _poll()
   if gApp.smokeMode == "--smoke-live-read" then
     status = gInference.outcomes.get(turn.chatId)
     history = try(chat.readHistory(gWorkspace.chatPath(turn.chatId)))
-    if turn.readDuring and status == "Antwort vorgelesen" and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
+    record = gWorkspace.findChat(turn.chatId)
+    measured = record is not void and record.lastVoiceReplyMs >= 150
+    if measured then measured = strings.endsWith(_readText(gSpeedLabel), "Bis Sprachausgabe " + _durationLabel(record.lastVoiceReplyMs)) end if
+    if not measured then fs.writeAllText(gApp.smokeOutput, "voice reply timing missing")
+    else if turn.readDuring and status == "Antwort vorgelesen" and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
       fs.writeAllText(gApp.smokeOutput, "live read ok")
     else fs.writeAllText(gApp.smokeOutput, "live read failed · " + str(status)) end if
     DestroyWindow(gApp.hwnd)
@@ -5292,7 +5316,7 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
-  gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0)
+  gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0, -1)
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
@@ -5545,7 +5569,8 @@ function main(args)
         if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if
       end if
       SetWindowTextW(gApp.inputEdit, prompt)
-      _send()
+      if smokeMode == "--smoke-live-read" then _send(clock.ticks() - 150)
+      else _send() end if
       if smokeMode == "--smoke-cancel" and gApp.busy then gApp.worker.Stop() end if
     end if
   else
