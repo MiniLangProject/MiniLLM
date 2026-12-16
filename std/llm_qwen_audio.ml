@@ -11,6 +11,11 @@ import std.llm_gguf as gguf
 import std.llm_llama_cpu as cpu
 import std.llm_qwen_vision as nn
 import std.llm_tensor as tensor
+import std.concurrent.thread_pool as workers
+import std.llm_gpu_plan as gpuPlan
+import std.llm_spirv_graph as shaders
+import std.llm_qwen_gpu as gpuDecoder
+import std.bytes as raw
 import std.math as math
 
 const AUDIO_ERROR = 1797
@@ -88,6 +93,8 @@ struct Projector
   down
   width
   heads
+  frontend
+  encoder
 
   function encode(path)
     samples = audioInput.load(path)
@@ -96,17 +103,29 @@ struct Projector
 
   function encodeSamples(samples)
     features = _mel(this.dft, this.filters, samples)
-    tokens = lists.List.new()
-    start = 0
-    while start < len(features)
-      size = math.min(WINDOW_FRAMES, len(features) - start)
-      states = _encodeWindow(this, features, start, size)
-      tokens.addAll(states)
-      start = start + size
-    end while
-    return nn.Projection(tokens.toArray(), 0, 0)
+    pool = void
+#if TARGET_OS == "windows"
+    // The Windows build uses concurrent GC while these workers are alive.
+    if this.encoder is void and len(features) >= 400 then pool = try(workers.ThreadPool.new(4)) end if
+    if typeof(pool) == "error" then pool = void end if
+#endif
+    encoded = try(_encodeFeatures(this, features, pool))
+    if pool is not void then pool.close() end if
+    return encoded
   end function
 end struct
+
+function _encodeFeatures(projector, features, pool)
+  tokens = lists.List.new()
+  start = 0
+  while start < len(features)
+    size = math.min(WINDOW_FRAMES, len(features) - start)
+    states = _encodeWindow(projector, features, start, size, pool)
+    tokens.addAll(states)
+    start = start + size
+  end while
+  return nn.Projection(tokens.toArray(), 0, 0)
+end function
 
 function _erf(value)
   sign = 1.0
@@ -218,6 +237,7 @@ function _mel(dft, filters, samples)
 end function
 
 function _encodeChunk(projector, features, start, size)
+  if projector.frontend is not void then return _encodeGpuChunk(projector, features, start, size) end if
   cells = array(CHUNK_FRAMES * MEL_COUNT)
   for y = 0 to MEL_COUNT - 1
     for x = 0 to CHUNK_FRAMES - 1
@@ -248,7 +268,248 @@ function _encodeChunk(projector, features, start, size)
   return states
 end function
 
-function _encodeWindow(projector, features, start, size)
+function _encodeGpuChunk(projector, features, start, size)
+  input = array(CHUNK_FRAMES * MEL_COUNT, 0.0)
+  for y = 0 to MEL_COUNT - 1
+    for x = 0 to size - 1
+      input[y * CHUNK_FRAMES + x] = features[start + x][y]
+    end for
+  end for
+  frames = (size + 7) div 8
+  packed = tensor.packFloat32(input)
+  result = projector.frontend.run(0, frames, packed, void, true, false)
+  states = array(frames)
+  stride = projector.width * 4
+  for x = 0 to frames - 1
+    state = tensor.unpackFloat32(slice(result, x * stride, stride))
+    cpu.addResidual(state, projector.positions.row(x))
+    states[x] = state
+  end for
+  return states
+end function
+
+function _constants(values)
+  packed = bytes(shaders.PUSH_WORDS * 4)
+  for i = 0 to len(values) - 1
+    raw.writeU32LE(packed, i * 4, values[i])
+  end for
+  return packed
+end function
+
+function _geluWords()
+  packed = tensor.packFloat32([0.7071067811865475, 0.5, 0.3275911, 1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592])
+  words = array(len(packed) div 4)
+  for i = 0 to len(words) - 1
+    words[i] = raw.readU32LE(packed, i * 4)
+  end for
+  return words
+end function
+
+function _tapOffsets(input, zero, frames, frequencies, channels, outFrames, outFrequencies)
+  table = bytes(outFrames * outFrequencies * 9 * 4)
+  offset = 0
+  for y = 0 to outFrequencies - 1
+    for x = 0 to outFrames - 1
+      for dy = 0 to 2
+        py = y * 2 + dy - 1
+        for dx = 0 to 2
+          px = x * 2 + dx - 1
+          pixel = zero
+          if px >= 0 and px < frames and py >= 0 and py < frequencies then
+            pixel = input + (py * frames + px) * channels
+          end if
+          raw.writeU32LE(table, offset, pixel)
+          offset += 4
+        end for
+      end for
+    end for
+  end for
+  return table
+end function
+
+// Keep convolution intermediates on the GPU and project the final frames
+// in the same submission. The portable path handles other weight layouts.
+function _frontendGraph(compute, convolutions, projection)
+  input = 8
+  frames = CHUNK_FRAMES
+  frequencies = MEL_COUNT
+  channels = 1
+  source = input
+  cursor = source + frames * frequencies
+  initial = []
+  steps = []
+  coefficients = _geluWords()
+  for i = 0 to len(convolutions) - 1
+    conv = convolutions[i]
+    weights = conv.weights
+    if len(weights.accelerator.graphParts) != 1 then return end if
+    operation = shaders.AUDIO_CONV_F32
+    if weights.kind == gguf.TYPE_F16 then operation = shaders.AUDIO_CONV_F16
+    else if weights.kind != gguf.TYPE_F32 then return end if
+    outFrames = (frames + 1) div 2
+    outFrequencies = (frequencies + 1) div 2
+    outCells = outFrames * outFrequencies
+    zero = cursor
+    taps = zero + channels
+    bias = taps + outCells * 9
+    output = bias + weights.rows
+    initial = initial + [[zero, bytes(channels * 4)],
+      [taps, _tapOffsets(source, zero, frames, frequencies, channels, outFrames, outFrequencies)],
+      [bias, tensor.packFloat32(conv.bias)]]
+    layout = 0
+    if i == len(convolutions) - 1 then layout = outFrequencies end if
+    parameters = _constants([taps, output, weights.width, weights.rows, bias, outFrames, layout] + coefficients)
+    part = weights.accelerator.graphParts[0]
+    steps = steps + [gpuPlan.GraphDispatch(operation, part.buffer, parameters, outCells, (weights.rows + 3) div 4, false, i > 0)]
+    source = output
+    frames = outFrames
+    frequencies = outFrequencies
+    channels = weights.rows
+    cursor = output + outCells * channels
+  end for
+  output = cursor
+  for each part in projection.accelerator.graphParts
+    parameters = _constants([source, cursor, projection.width, part.rows, projection.rows, projection.width])
+    steps = steps + [gpuPlan.GraphDispatch(shaders.PROJECT + projection.kind, part.buffer, parameters, 1, (part.rows + 3) div 4, true, cursor == output)]
+    cursor += part.rows
+  end for
+  values = frames * projection.rows
+  capacity = output + values
+  if capacity * 4 > compute.storageRange then return end if
+  plan = gpuPlan.GraphPlan(capacity, [], initial, steps, [], 0, frames, input, 0, output, values, 0, [], 0)
+  return compute.prepareGraph(plan)
+end function
+
+function _gpuNorm(arena, norm, input, output, width)
+  weights = arena.constant(norm.weight)
+  bias = arena.constant(norm.bias)
+  arena.dispatch(shaders.AUDIO_LAYER_NORM, void, [input, output, width, weights, bias, gpuDecoder._bits(norm.epsilon)], 1, 1, true, false, true)
+end function
+
+function _gpuLinear(arena, layer, input, output)
+  arena.projectBias(layer.weights, input, output, false, true, layer.bias)
+end function
+
+function _gpuGelu(arena, input, width, coefficients)
+  arena.dispatch(shaders.AUDIO_GELU, void, [input, 0, width, 0, 0, 0, 0] + coefficients, gpuDecoder._groups(width), 1, true, false, true)
+end function
+
+// The audio encoder uses dense bidirectional attention. Its entire window
+// shares one activation arena, with only the input and final output copied.
+function _encoderGraph(compute, projector, ffn)
+  frames = ((CHUNK_FRAMES + 7) div 8) * (WINDOW_FRAMES div CHUNK_FRAMES)
+  width = projector.width
+  heads = projector.heads
+  arena = gpuDecoder.Arena(8, frames, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, false)
+  input = arena.vector(width)
+  normalized = arena.vector(width)
+  query = arena.vector(width)
+  key = arena.vector(width)
+  value = arena.vector(width)
+  attended = arena.vector(width)
+  residual = arena.vector(width)
+  scores = arena.space(frames * heads * (frames + 1))
+  feed = arena.vector(ffn)
+  output = arena.vector(projector.down.weights.rows)
+  kv = arena.state(frames * width * 2, false)
+  headWidth = width div heads
+  scale = gpuDecoder._bits(1.0 / math.sqrt(headWidth))
+  attention = [query, key, value, scores, attended, 0, headWidth, heads, heads, frames, scale, 0, 0, 0, 0, 1]
+  coefficients = _geluWords()
+  for each block in projector.blocks
+    _gpuNorm(arena, block.norm1, input, normalized, width)
+    _gpuLinear(arena, block.query, normalized, query)
+    _gpuLinear(arena, block.key, normalized, key)
+    _gpuLinear(arena, block.value, normalized, value)
+    arena.dispatch(shaders.KV_APPEND, kv, attention, gpuDecoder._groups(width), 1, true, false, true)
+    arena.dispatch(shaders.SCORES, kv, attention, gpuDecoder._groups(frames), heads, true, false, true)
+    arena.dispatch(shaders.SOFTMAX, kv, attention, gpuDecoder._groups(heads), 1, true, false, true)
+    arena.dispatch(shaders.VALUES, kv, attention, gpuDecoder._groups(width), 1, true, false, true)
+    _gpuLinear(arena, block.output, attended, residual)
+    arena.vectorOp(shaders.RESIDUAL, input, residual, width, input)
+    _gpuNorm(arena, block.norm2, input, normalized, width)
+    _gpuLinear(arena, block.up, normalized, feed)
+    _gpuGelu(arena, feed, ffn, coefficients)
+    _gpuLinear(arena, block.down, feed, residual)
+    arena.vectorOp(shaders.RESIDUAL, input, residual, width, input)
+  end for
+  _gpuNorm(arena, projector.post, input, normalized, width)
+  _gpuLinear(arena, projector.up, normalized, residual)
+  _gpuGelu(arena, residual, width, coefficients)
+  _gpuLinear(arena, projector.down, residual, output)
+  if arena.nextWord * 4 > compute.storageRange or frames * width * 8 > compute.storageRange then return end if
+  plan = gpuPlan.GraphPlan(arena.nextWord, arena.states.toArray(), arena.constants.toArray(), arena.body.toArray(), [], heads, frames, input, 0, output, frames * projector.down.weights.rows, 0, [], 0)
+  return compute.prepareGraph(plan)
+end function
+
+function _encodeGpuWindow(projector, states)
+  count = len(states)
+  stride = projector.width * 4
+  input = bytes(count * stride)
+  for i = 0 to count - 1
+    packed = tensor.packFloat32(states[i])
+    copyBytes(input, i * stride, packed, 0, stride)
+  end for
+  result = projector.encoder.run(0, count, input, void, true, false)
+  output = array(count)
+  stride = projector.down.weights.rows * 4
+  for i = 0 to count - 1
+    output[i] = tensor.unpackFloat32(slice(result, i * stride, stride))
+  end for
+  return output
+end function
+
+struct AttentionWork
+  vectors
+  heads
+  width
+  first
+  endAt
+end struct
+
+function _attentionTile(work)
+  output = array(work.endAt - work.first)
+  headWidth = work.width div work.heads
+  for i = work.first to work.endAt - 1
+    output[i - work.first] = nn._attend(work.vectors, work.vectors[i], work.heads, headWidth, work.width)
+  end for
+  return output
+end function
+
+function _attention(vectors, heads, width, pool)
+  count = len(vectors)
+  parts = pool.workerCount()
+  jobs = array(parts)
+  for i = 0 to parts - 1
+    work = AttentionWork(vectors, heads, width, i * count div parts, (i + 1) * count div parts)
+    jobs[i] = try(pool.submit(_attentionTile, work))
+  end for
+  output = array(count)
+  failure = void
+  for i = 0 to parts - 1
+    job = jobs[i]
+    jobResult = job
+    if job is void then
+      jobResult = try(_attentionTile(AttentionWork(vectors, heads, width, i * count div parts, (i + 1) * count div parts)))
+    else if typeof(job) != "error" then
+      if job.wait() then jobResult = try(job.getResult())
+      else jobResult = error(AUDIO_ERROR, "audio attention worker did not finish") end if
+      job.close()
+    end if
+    if typeof(jobResult) == "error" then failure = jobResult
+    else if jobResult is void then failure = error(AUDIO_ERROR, "audio attention worker returned no samples")
+    else
+      first = i * count div parts
+      for j = 0 to len(jobResult) - 1
+        output[first + j] = jobResult[j]
+      end for
+    end if
+  end for
+  if failure is not void then return failure end if
+  return output
+end function
+
+function _encodeWindow(projector, features, start, size, pool)
   states = []
   offset = 0
   while offset < size
@@ -257,6 +518,7 @@ function _encodeWindow(projector, features, start, size)
     states = states + chunk
     offset = offset + frames
   end while
+  if projector.encoder is not void then return _encodeGpuWindow(projector, states) end if
   count = len(states)
   for each block in projector.blocks
     qkv = array(count)
@@ -267,9 +529,13 @@ function _encodeWindow(projector, features, start, size)
       val = block.value.apply(value)
       qkv[i] = query + key + val
     end for
+    attended = void
+    if pool is not void and count >= 48 then attended = _attention(qkv, projector.heads, projector.width, pool) end if
     for i = 0 to count - 1
-      attended = nn._attend(qkv, qkv[i], projector.heads, projector.width div projector.heads, projector.width)
-      projected = block.output.apply(attended)
+      values = void
+      if attended is void then values = nn._attend(qkv, qkv[i], projector.heads, projector.width div projector.heads, projector.width)
+      else values = attended[i] end if
+      projected = block.output.apply(values)
       cpu.addResidual(states[i], projected)
       normalized = block.norm2.apply(states[i])
       feed = block.up.apply(normalized)
@@ -348,7 +614,12 @@ function _read(file, compute, output)
   up = nn._linear(file, compute, "mm.a.mlp.1", width, width)
   down = nn._linear(file, compute, "mm.a.mlp.2", width, output)
   dft = _dft(compute)
-  return Projector(dft, _filters(), convolutions, convProjection, positions, blocks, post, up, down, width, heads)
+  frontend = try(_frontendGraph(compute, convolutions, convProjection))
+  if typeof(frontend) == "error" then frontend = void end if
+  projector = Projector(dft, _filters(), convolutions, convProjection, positions, blocks, post, up, down, width, heads, frontend, void)
+  encoder = try(_encoderGraph(compute, projector, ffn))
+  if typeof(encoder) != "error" then projector.encoder = encoder end if
+  return projector
 end function
 
 function open(path, compute, decoderWidth)

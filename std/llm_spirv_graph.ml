@@ -38,6 +38,10 @@ const QKV_DOT = 1126
 const CANDIDATE_CUTOFF = 1127
 const CANDIDATE_GATHER = 1128
 const RESIDUAL_NORM = 1129
+const AUDIO_CONV_F32 = 1130
+const AUDIO_CONV_F16 = 1131
+const AUDIO_LAYER_NORM = 1132
+const AUDIO_GELU = 1133
 const ATTENTION_TILE_SIZE = 64
 const LOGITS_TILE = 1024
 const BATCH_PROJECT = 1200
@@ -197,10 +201,11 @@ function code(operation, subgroup32)
   x = 64
   y = 1
   projection = operation >= PROJECT and operation < RMS or operation >= BATCH_PROJECT and operation < EMBEDDING
-  if projection or operation == EXPERT_PROJECT or operation == EXPERT_DOT then x = 32 y = 4 end if
+  audioConv = operation == AUDIO_CONV_F32 or operation == AUDIO_CONV_F16
+  if projection or audioConv or operation == EXPERT_PROJECT or operation == EXPERT_DOT then x = 32 y = 4 end if
   if operation == QUANT_INPUT then x = 32 end if
   if operation == NORM_PACKED then x = 32 y = 8 end if
-  subgroup = projection and subgroup32 or operation == QUANT_INPUT or operation == EXPERT_DOT or operation == NORM_PACKED
+  subgroup = (projection or audioConv) and subgroup32 or operation == QUANT_INPUT or operation == EXPERT_DOT or operation == NORM_PACKED
   packed = operation >= DOT_PROJECT and operation < EMBEDDING or operation == EXPERT_DOT
   _header(shader, x, y, subgroup, packed)
   if operation >= EMBEDDING then
@@ -227,6 +232,14 @@ function code(operation, subgroup32)
     _elementwise(shader, operation)
   else if operation == CONVOLUTION then
     _convolution(shader)
+  else if audioConv then
+    kind = gguf.TYPE_F32
+    if operation == AUDIO_CONV_F16 then kind = gguf.TYPE_F16 end if
+    _audioConvolution(shader, kind, subgroup)
+  else if operation == AUDIO_LAYER_NORM then
+    _audioLayerNorm(shader)
+  else if operation == AUDIO_GELU then
+    _audioActivation(shader)
   else if operation == DELTA then
     _delta(shader)
   else if operation == BEST_TOKEN or operation == BEST_TOKEN_PART then
@@ -249,6 +262,108 @@ function code(operation, subgroup32)
   shader.emit(253, [])
   shader.emit(56, [])
   return baseSpv._serialize(kernel)
+end function
+
+// Each 32-lane reduction computes one output channel at one spatial position.
+// The tap table points into the arena, including its zero-padding vector.
+function _audioConvolution(s, kind, subgroup)
+  lane = s.mod(s.coordinate(0), baseSpv._uint(32))
+  row = s.coordinate(1)
+  if subgroup then
+    lane = s.loadU(402)
+    row = s.add(s.mul(s.coordinateOf(400, 1), baseSpv._uint(4)), s.loadU(401))
+  end if
+  cell = s.divu(s.coordinate(0), baseSpv._uint(32))
+  width = s.param(2)
+  taps = s.add(s.param(0), s.mul(cell, baseSpv._uint(9)))
+  valid = s.less(row, s.param(3))
+  s.emit(62, [28, 24])
+  active = s.beginIf(valid)
+  weights = s.mul(row, width)
+  columns = s.loopFrom(27, lane, width, baseSpv._uint(32))
+  column = columns[3]
+  tap = s.mod(column, baseSpv._uint(9))
+  channel = s.divu(column, baseSpv._uint(9))
+  pixel = s.asUint(s.get(s.add(taps, tap)))
+  value = s.get(s.add(pixel, channel))
+  weight = s.kernel.decoded(kind, s.add(weights, column), void)
+  s.emit(62, [28, s.ext(50, [weight, value, s.loadF(28)])])
+  s.endLoop(columns)
+  s.endIf(active)
+  sum = s.loadF(28)
+  if subgroup then
+    sum = s.kernel.value(350, 6, [baseSpv._uint(3), 0, sum])
+  else
+    scratch = s.mul(s.mod(row, baseSpv._uint(4)), baseSpv._uint(32))
+    s.reduce(sum, lane, s.add(scratch, lane), 32)
+    sum = s.loadF(s.shared(scratch))
+  end if
+  leader = s.beginIf(s.kernel.value(167, 19, [valid, s.equal(lane, 22)]))
+  value = s.plus(sum, s.get(s.add(s.param(4), row)))
+  simple = s.add(s.mul(cell, s.param(3)), row)
+  frames = s.param(5)
+  frequencies = s.param(6)
+  // The final layer writes [time][channel][frequency] for conv_out.
+  packed = s.add(s.mul(s.add(s.mul(s.mod(cell, frames), s.param(3)), row), frequencies), s.divu(cell, frames))
+  index = s.selectU(s.equal(frequencies, 22), simple, packed)
+  s.set(s.add(s.param(1), index), _audioGelu(s, value))
+  s.endIf(leader)
+end function
+
+function _audioGelu(s, value)
+  argument = s.times(value, s.asFloat(s.param(7)))
+  magnitude = s.ext(4, [argument]) // abs
+  t = s.divide(45, s.plus(45, s.times(s.asFloat(s.param(9)), magnitude)))
+  polynomial = s.asFloat(s.param(10))
+  for i = 11 to 14
+    polynomial = s.plus(s.times(polynomial, t), s.asFloat(s.param(i)))
+  end for
+  polynomial = s.times(polynomial, t)
+  exponent = s.minus(24, s.times(magnitude, magnitude))
+  erf = s.times(s.ext(6, [argument]), s.minus(45, s.times(polynomial, s.ext(27, [exponent]))))
+  return s.times(s.times(s.asFloat(s.param(8)), value), s.plus(45, erf))
+end function
+
+function _audioLayerNorm(s)
+  lane = s.coordinate(0)
+  token = s.coordinate(2)
+  enabled = s.beginIf(s.less(token, _tokenCount(s)))
+  width = s.param(2)
+  count = s.toFloat(width)
+  input = s.add(s.param(0), s.mul(token, width))
+  output = s.add(s.param(1), s.mul(token, width))
+  s.emit(62, [28, 24])
+  columns = s.loopFrom(27, lane, width, baseSpv._uint(64))
+  s.emit(62, [28, s.plus(s.loadF(28), s.get(s.add(input, columns[3])))])
+  s.endLoop(columns)
+  s.reduce(s.loadF(28), lane, lane, 64)
+  mean = s.divide(s.loadF(s.shared(22)), count)
+  s.barrier()
+  s.emit(62, [28, 24])
+  columns = s.loopFrom(27, lane, width, baseSpv._uint(64))
+  centered = s.minus(s.get(s.add(input, columns[3])), mean)
+  s.emit(62, [28, s.ext(50, [centered, centered, s.loadF(28)])])
+  s.endLoop(columns)
+  s.reduce(s.loadF(28), lane, lane, 64)
+  variance = s.divide(s.loadF(s.shared(22)), count)
+  inverse = s.ext(32, [s.plus(variance, s.asFloat(s.param(5)))])
+  columns = s.loopFrom(27, lane, width, baseSpv._uint(64))
+  col = columns[3]
+  centered = s.minus(s.get(s.add(input, col)), mean)
+  weighted = s.times(s.times(centered, inverse), s.get(s.add(s.param(3), col)))
+  s.set(s.add(output, col), s.plus(weighted, s.get(s.add(s.param(4), col))))
+  s.endLoop(columns)
+  s.endIf(enabled)
+end function
+
+function _audioActivation(s)
+  index = s.coordinate(0)
+  token = s.coordinate(2)
+  width = s.param(2)
+  enabled = s.beginIf(s.kernel.value(167, 19, [s.less(index, width), s.less(token, _tokenCount(s))]))
+  address = s.add(s.param(0), s.add(s.mul(token, width), index))
+  s.set(address, _audioGelu(s, s.get(address)))
+  s.endIf(enabled)
 end function
 
 function _header(s, x, y, subgroup, packed)
@@ -1081,6 +1196,8 @@ function _attention(s, operation)
   enabled = s.beginIf(s.less(token, _tokenCount(s)))
   position = s.add(_basePosition(s), token)
   count = s.add(position, baseSpv._uint(1))
+  // The audio encoder sees its whole window. Decoder attention stays causal.
+  if operation != KV_APPEND then count = s.selectU(s.equal(s.param(15), 22), count, _tokenCount(s)) end if
   width = s.param(6)
   heads = s.param(7)
   kvHeads = s.param(8)

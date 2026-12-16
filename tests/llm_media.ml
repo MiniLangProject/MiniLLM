@@ -35,13 +35,21 @@ function main(args)
   if typeof(audioChat) == "error" then return audioChat end if
   if audioChat.model.supportsVision() or not audioChat.model.supportsAudio() then return error(1785, "wrong ASR media capabilities") end if
   if audioChat.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1785, "ASR decoder did not select the GPU graph") end if
+  projector = audioChat.model.handle.projector
+  if projector.frontend is void or projector.encoder is void then return error(1785, "Qwen3-ASR audio projector did not select both GPU graphs") end if
   transcript = try(audioChat.sendMedia("Transcribe this audio.", args[5]))
   if typeof(transcript) == "error" then return transcript end if
   if not strings.contains(strings.toLowerAscii(transcript.text), "hallo welt") then return error(1785, "audio transcript missed expected phrase") end if
   audioChat.close()
 
   samples = audioInput.load(args[5])
-  dictated = transcription.transcribe(args[3], args[4], samples)
+  recognizer = transcription.Recognizer.open(args[3], args[4])
+  dictated = try(recognizer.recognize(samples, void))
+  repeated = try(recognizer.recognize(args[5], void))
+  recognizer.close()
+  if typeof(dictated) == "error" then return dictated end if
+  if typeof(repeated) == "error" then return repeated end if
+  if repeated != dictated then return error(1785, "a reused ASR session changed the transcript") end if
   if not strings.contains(strings.toLowerAscii(dictated), "hallo welt") then return error(1785, "in-memory audio transcript missed expected phrase") end if
   print "LLM MEDIA [OK]"
 end function

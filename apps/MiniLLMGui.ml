@@ -28,6 +28,7 @@ import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_capture_windows as capture
 import std.llm_transcription as transcription
+import std.llm_nemotron_windows as nemotron
 
 extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
@@ -228,6 +229,7 @@ const ID_DICTATE = 277
 const ID_VOICE_CHAT = 278
 const ID_ASR_MODEL = 279
 const ID_ASR_PROJECTOR = 280
+const ID_ASR_ENGINE = 281
 const MENU_CHAT_OPEN = 301
 const MENU_CHAT_RENAME = 302
 const MENU_CHAT_EXPORT = 303
@@ -529,12 +531,25 @@ end struct
 struct SpeechInput
   dictate
   voiceChat
+  engine
   model
   projector
+  nemotronStatus
   recorder
   worker
   stopSignal
   voiceTurn
+  draft
+  live
+  recognizer
+  nemotronModel
+  lastQwenUse
+end struct
+
+struct LiveSpeech
+  input
+  partials
+  failure
 end struct
 
 struct ProfileControls
@@ -1335,6 +1350,7 @@ end function
 
 function _clearChatView()
   global gApp
+  _closeNemotronModel()
   _restoreDraft()
   gApp.markdownStart = -1
   gApp.markdownText = ""
@@ -1383,6 +1399,7 @@ function _selectChatById(id)
   gWorkspace.activeChatId = id
   persisted = try(gWorkspace.save())
   if typeof(persisted) == "error" then gWorkspace.activeChatId = former return persisted end if
+  _closeNemotronModel()
   _restoreDraft()
   _showHistory()
   _setBusy(_chatTurn(id) is not void)
@@ -1826,9 +1843,14 @@ function _buildControls(hwnd)
   gReadDuring = _control("BUTTON", "Schon ab dem ersten Satz", WS_TABSTOP | 0x3, 378, 297, 288, 30, ID_READ_DURING)
   _control("STATIC", "Die Stimme gilt für Chats und Sprachdateien.", 0, 360, 334, 306, 42, 0)
   _syncSpeechSettings()
-  _control("STATIC", "Spracheingabe · Qwen3 ASR", 0, 360, 380, 294, 23, 0)
-  gSpeechInput.model = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 410, 294, 32, ID_ASR_MODEL)
-  gSpeechInput.projector = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 454, 294, 32, ID_ASR_PROJECTOR)
+  _control("STATIC", "Spracheingabe", 0, 360, 380, 294, 23, 0)
+  gSpeechInput.engine = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 360, 410, 294, 125, ID_ASR_ENGINE)
+  for each label in ["Qwen3-ASR · Nach der Aufnahme", "Nemotron 3.5 · Live"]
+    SendMessageTextW(gSpeechInput.engine, CB_ADDSTRING, 0, label)
+  end for
+  gSpeechInput.model = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 454, 294, 32, ID_ASR_MODEL)
+  gSpeechInput.projector = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 494, 294, 32, ID_ASR_PROJECTOR)
+  gSpeechInput.nemotronStatus = _control("STATIC", "", 0, 360, 458, 294, 57, 0)
   _syncSpeechInputSettings()
 
   gLayout.buildingPage = 9
@@ -2125,7 +2147,7 @@ function _layout()
 end function
 
 function _showDrawerItems()
-  global gLayout, gApp, gNav, gProfileUi, gCatalog, gHub
+  global gLayout, gApp, gNav, gProfileUi, gCatalog, gHub, gSpeechInput, gWorkspace
   remoteMode = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
@@ -2133,6 +2155,8 @@ function _showDrawerItems()
     profilesPage = page == 1 or page == 2
     toolsPage = page == 6 or page == 7
     show = item.page == page or item.page == 0 or (item.page == 9 and profilesPage) or (item.page == 10 and toolsPage)
+    if item.hwnd == gSpeechInput.model or item.hwnd == gSpeechInput.projector then show = show and gWorkspace.asrEngine != "nemotron" end if
+    if item.hwnd == gSpeechInput.nemotronStatus then show = show and gWorkspace.asrEngine == "nemotron" end if
     if page == 3 and (item.hwnd == gHub.previewEdit or item.hwnd == gHub.downloadButton) then show = true end if
     if page == 8 and (item.hwnd == gCatalog.catalogTab or item.hwnd == gCatalog.modelScopeTab or item.hwnd == gCatalog.localTab) then show = true end if
     if show and profilesPage then
@@ -3274,6 +3298,7 @@ function _loadModel()
   if gApp.settings.remoteEndpoint == "" and not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
   _status("Modell wird geladen ...")
   UpdateWindow(gApp.hwnd)
+  _closeQwenSpeechModel()
   gInference.images.close()
   if gApp.conversation is not void then gApp.conversation.close() end if
   gApp.conversation = void
@@ -3352,6 +3377,7 @@ end function
 
 function _prepareRuntime(settings)
   global gApp, gInference
+  _closeQwenSpeechModel()
   key = _runtimeKey(settings)
   if gApp.conversation is void or gInference.modelKey != key then
     _closeChatRuntime()
@@ -3470,6 +3496,7 @@ function _worker(request)
   if turn.generator is not void or turn.readParts is not void then
     // Chat turns are already saved by _poll. Free their GPU allocations first.
     _closeChatRuntime()
+    _closeQwenSpeechModel()
     if turn.readParts is not void then return _readWorker(turn, events) end if
     audio = void
     if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
@@ -3639,7 +3666,13 @@ function _speechPaths()
 end function
 
 function _syncSpeechInputSettings()
-  global gSpeechInput
+  global gSpeechInput, gWorkspace
+  selection = 0
+  if gWorkspace.asrEngine == "nemotron" then selection = 1 end if
+  SendMessageW(gSpeechInput.engine, CB_SETCURSEL, selection, 0)
+  status = "Nemotron einrichten mit\nscripts/windows/install-nemotron.ps1"
+  if nemotron.installed(nemotron.directory(gWorkspace.root)) then status = "Bereit · Lokale Live-Transkription" end if
+  SetWindowTextW(gSpeechInput.nemotronStatus, status)
   modelPaths = _speechPaths()
   model = "ASR-Modell auswählen …"
   projector = "Audioprojektor auswählen …"
@@ -3649,6 +3682,23 @@ function _syncSpeechInputSettings()
   SetWindowTextW(gSpeechInput.projector, projector)
   InvalidateRect(gSpeechInput.model, 0, true)
   InvalidateRect(gSpeechInput.projector, 0, true)
+end function
+
+function _chooseSpeechEngine()
+  global gSpeechInput, gWorkspace
+  engine = "qwen3asr"
+  if SendMessageW(gSpeechInput.engine, CB_GETCURSEL, 0, 0) == 1 then engine = "nemotron" end if
+  previous = gWorkspace.asrEngine
+  if engine == previous then return true end if
+  gWorkspace.asrEngine = engine
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then gWorkspace.asrEngine = previous end if
+  _syncSpeechInputSettings()
+  _showDrawerItems()
+  if typeof(saved) == "error" then return saved end if
+  _closeSpeechModel()
+  _settingsStatus("Spracheingabe gespeichert.")
+  return true
 end function
 
 function _chooseSpeechInput(id)
@@ -3669,6 +3719,7 @@ function _chooseSpeechInput(id)
     return saved
   end if
   _syncSpeechInputSettings()
+  _closeQwenSpeechModel()
   _settingsStatus("Spracheingabe gespeichert.")
   return true
 end function
@@ -3685,16 +3736,23 @@ function _setSpeechLock(active)
 end function
 
 function _startSpeech(voiceTurn)
-  global gApp, gLayout, gSpeechInput, gInference
+  global gApp, gLayout, gSpeechInput, gInference, gWorkspace
   if gApp.closing or gLayout.drawerOpen or _selectedGenerator() is not void then return end if
   if gApp.worker is not void or gInference.pending.len() > 0 then return error(1785, "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.") end if
-  if backends.availableGpu() == "" then return error(1785, "Spracheingabe benötigt einen GPU-Build.") end if
   modelPaths = _speechPaths()
-  if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
-    return error(1785, "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen.")
+  live = gWorkspace.asrEngine == "nemotron"
+  folder = nemotron.directory(gWorkspace.root)
+  if live then
+    if not nemotron.installed(folder) then return error(1785, "Nemotron fehlt. Führe scripts/windows/install-nemotron.ps1 aus.") end if
+  else
+    if backends.availableGpu() == "" then return error(1785, "Qwen3-ASR benötigt einen GPU-Build.") end if
+    if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
+      return error(1785, "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen.")
+    end if
   end if
+  draft = _readText(gApp.inputEdit)
   if voiceTurn then
-    if strings.trim(_readText(gApp.inputEdit)) != "" or gApp.mediaPath != "" or gApp.filePath != "" then
+    if strings.trim(draft) != "" or gApp.mediaPath != "" or gApp.filePath != "" then
       return error(1785, "Bitte den aktuellen Entwurf zuerst abschließen. Diktieren kann ihn ergänzen.")
     end if
     settings = _activeModelSettings()
@@ -3702,26 +3760,138 @@ function _startSpeech(voiceTurn)
     if generation.find("drama3").missing(generation.directory()) != "" then return error(1785, "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.") end if
   end if
   _autosaveChat()
-  recorder = capture.Recorder.start()
+  recorder = capture.Recorder.start(live)
+  if live then
+    started = try(_startLiveSpeech(folder))
+    if typeof(started) == "error" then
+      closed = try(recorder.finish(false))
+      return started
+    end if
+  end if
   gSpeechInput.recorder = recorder
   gSpeechInput.voiceTurn = voiceTurn
+  gSpeechInput.draft = draft
   _setSpeechLock(true)
-  _status("Mikrofon aktiv · bis zu 30 Sekunden · mit „Fertig“ bestätigen")
+  if live then _status("Live-Transkription · bis zu 30 Sekunden · mit „Fertig“ bestätigen")
+  else _status("Mikrofon aktiv · bis zu 30 Sekunden · mit „Fertig“ bestätigen") end if
+end function
+
+function _disposeSpeechChannel(channel)
+  channel.close()
+  while channel.tryReceive().received
+  end while
+  channel.dispose()
+end function
+
+function _startLiveSpeech(folder)
+  global gSpeechInput
+  signal = threads.Event.new(true, false)
+  input = try(channels.Channel.new(capture.LIVE_BLOCKS + 1))
+  if typeof(input) == "error" then signal.close() return input end if
+  partials = try(channels.Channel.new(capture.LIVE_BLOCKS + 1))
+  if typeof(partials) == "error" then _disposeSpeechChannel(input) signal.close() return partials end if
+  live = LiveSpeech(input, partials, void)
+  worker = Thread(_liveSpeechWorker, "MiniLLMGui-Nemotron")
+  if not worker.Start([folder, live, signal]) then
+    worker.Close()
+    _disposeSpeechChannel(input)
+    _disposeSpeechChannel(partials)
+    signal.close()
+    return error(1785, "Live-Transkription konnte nicht starten.")
+  end if
+  gSpeechInput.live = live
+  gSpeechInput.worker = worker
+  gSpeechInput.stopSignal = signal
+  return true
+end function
+
+function _decodeLiveSpeech(stream, live, signal)
+  previous = ""
+  while not signal.tryWait()
+    item = live.input.receive()
+    if signal.tryWait() then return "" end if
+    if not item.received then return stream.finish() end if
+    text = stream.accept(capture.pcmSamples(item.value))
+    if text != previous then
+      live.partials.trySend(text)
+      previous = text
+    end if
+  end while
+  return ""
+end function
+
+function _liveSpeechWorker(request)
+  global gSpeechInput
+  signal = request[2]
+  if signal.tryWait() then return "" end if
+  if gSpeechInput.nemotronModel is void then gSpeechInput.nemotronModel = nemotron.Recognizer.open(request[0]) end if
+  if signal.tryWait() then return "" end if
+  stream = gSpeechInput.nemotronModel.stream()
+  result = try(_decodeLiveSpeech(stream, request[1], signal))
+  closed = try(stream.close())
+  if typeof(result) == "error" then return result end if
+  if typeof(closed) == "error" then return closed end if
+  return result
 end function
 
 function _speechWorker(request)
-  global gInference
+  global gInference, gSpeechInput
   samples = capture.samples(request[0])
   if request[3].tryWait() then return "" end if
   gInference.images.close()
   _closeChatRuntime()
-  return transcription.transcribe(request[1], request[2], samples, "auto", request[3])
+  recognizer = gSpeechInput.recognizer
+  if recognizer is not void and (recognizer.modelPath != request[1] or recognizer.projectorPath != request[2]) then
+    _closeQwenSpeechModel()
+    recognizer = void
+  end if
+  if recognizer is void then
+    recognizer = transcription.Recognizer.open(request[1], request[2])
+    gSpeechInput.recognizer = recognizer
+  end if
+  result = try(recognizer.recognize(samples, request[3]))
+  if typeof(result) == "error" then _closeQwenSpeechModel()
+  else gSpeechInput.lastQwenUse = clock.ticks() end if
+  return result
+end function
+
+function _closeQwenSpeechModel()
+  global gSpeechInput
+  if gSpeechInput.recognizer is not void then
+    gSpeechInput.recognizer.close()
+    gSpeechInput.recognizer = void
+  end if
+end function
+
+function _closeNemotronModel()
+  global gSpeechInput
+  if gSpeechInput.nemotronModel is not void then
+    gSpeechInput.nemotronModel.close()
+    gSpeechInput.nemotronModel = void
+  end if
+end function
+
+function _closeSpeechModel()
+  _closeQwenSpeechModel()
+  _closeNemotronModel()
 end function
 
 function _finishSpeech(keep)
   global gSpeechInput
   pcm = try(gSpeechInput.recorder.finish(keep))
   gSpeechInput.recorder = void
+  if gSpeechInput.live is not void then
+    live = gSpeechInput.live
+    if typeof(pcm) == "error" then live.failure = pcm end if
+    if keep and typeof(pcm) != "error" and len(pcm) > 0 and not live.input.trySend(pcm) then
+      live.failure = error(1785, "Der letzte Audioblock konnte nicht übergeben werden.")
+    end if
+    if not keep or live.failure is not void then gSpeechInput.stopSignal.set() end if
+    live.input.close()
+    _syncComposer()
+    _status("Live-Transkription wird abgeschlossen …")
+    return
+  end if
   if not keep or typeof(pcm) == "error" then
     _setSpeechLock(false)
     if typeof(pcm) == "error" then return pcm end if
@@ -3751,8 +3921,40 @@ function _cancelSpeech()
   _status("Spracherkennung wird abgebrochen …")
 end function
 
+function _showSpeechDraft(text)
+  global gSpeechInput, gApp
+  draft = gSpeechInput.draft
+  if text != "" then
+    if strings.trim(draft) != "" then draft = draft + " " + text
+    else draft = text end if
+  end if
+  SetWindowTextW(gApp.inputEdit, draft)
+  _selectTextEnd(gApp.inputEdit)
+end function
+
+function _pollLiveSpeech()
+  global gSpeechInput
+  live = gSpeechInput.live
+  if gSpeechInput.recorder is not void and gSpeechInput.worker.IsAlive() then
+    pcm = try(gSpeechInput.recorder.read())
+    if typeof(pcm) == "error" then live.failure = pcm
+    else if len(pcm) > 0 and not live.input.trySend(pcm) then live.failure = error(1785, "Audioblock konnte nicht übergeben werden.") end if
+    if live.failure is not void then _finishSpeech(false) end if
+  end if
+  if not gSpeechInput.stopSignal.tryWait() then
+    partial = void
+    while true
+      item = live.partials.tryReceive()
+      if not item.received then break end if
+      partial = item.value
+    end while
+    if partial is not void then _showSpeechDraft(partial) end if
+  end if
+end function
+
 function _pollSpeech()
   global gSpeechInput, gApp, gHub
+  if gSpeechInput.live is not void then _pollLiveSpeech() end if
   if gSpeechInput.recorder is not void and gSpeechInput.recorder.full() then
     result = try(_finishSpeech(true))
     if typeof(result) == "error" then _status(result.message) end if
@@ -3766,6 +3968,18 @@ function _pollSpeech()
   gSpeechInput.stopSignal.close()
   gSpeechInput.worker = void
   gSpeechInput.stopSignal = void
+  if gSpeechInput.live is not void then
+    live = gSpeechInput.live
+    if gSpeechInput.recorder is not void then
+      closed = try(gSpeechInput.recorder.finish(false))
+      gSpeechInput.recorder = void
+    end if
+    _disposeSpeechChannel(live.input)
+    _disposeSpeechChannel(live.partials)
+    gSpeechInput.live = void
+    if live.failure is not void then result = live.failure cancelled = false end if
+  end if
+  _showSpeechDraft("")
   _setSpeechLock(false)
   if gApp.closing then
     if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
@@ -3774,10 +3988,7 @@ function _pollSpeech()
   if cancelled then _status("Spracherkennung abgebrochen.") return end if
   if typeof(result) == "error" then _status(result.message) return end if
   if typeof(result) != "string" or result == "" then _status("Keine Sprache erkannt.") return end if
-  draft = _readText(gApp.inputEdit)
-  if strings.trim(draft) != "" then result = draft + " " + result end if
-  SetWindowTextW(gApp.inputEdit, result)
-  _selectTextEnd(gApp.inputEdit)
+  _showSpeechDraft(result)
   SetFocus(gApp.inputEdit)
   if gSpeechInput.voiceTurn then _send(true)
   else _status("Diktat eingefügt.") end if
@@ -4123,9 +4334,12 @@ function _receiveTurnEvent(turn, event)
 end function
 
 function _poll()
-  global gApp, gHub, gInference, gWorkspace
+  global gApp, gHub, gInference, gWorkspace, gSpeechInput
   if gApp.worker is void then
-    if not _speechActive() then gInference.images.releaseIdle() end if
+    if not _speechActive() then
+      gInference.images.releaseIdle()
+      if gSpeechInput.recognizer is not void and clock.ticks() - gSpeechInput.lastQwenUse >= 60000 then _closeQwenSpeechModel() end if
+    end if
     return
   end if
   turn = gInference.running
@@ -4433,6 +4647,7 @@ function _openChat(path)
     _refreshSidebar()
     return copied
   end if
+  _closeNemotronModel()
   _restoreDraft()
   _showHistory()
   _refreshSidebar()
@@ -4496,6 +4711,11 @@ function _command(id)
       result = try(_cancelSpeech())
       if typeof(result) == "error" then _status(result.message) end if
     end if
+    return
+  end if
+  if id == ID_ASR_ENGINE then
+    result = try(_chooseSpeechEngine())
+    if typeof(result) == "error" then _settingsStatus(result.message) end if
     return
   end if
   if id == ID_ASR_MODEL or id == ID_ASR_PROJECTOR then
@@ -4783,7 +5003,7 @@ function _wndproc(hwnd, message, wParam, lParam)
       if notification == EN_CHANGE then _invalidateHubPreview() end if
     else if id == ID_CHAT_FILTER then
       if notification == EN_CHANGE then _refreshSidebar() end if
-    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
+    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
       if notification == 1 then _command(id) end if
     else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
       if notification == 1 then _command(id) end if
@@ -4818,6 +5038,7 @@ function _wndproc(hwnd, message, wParam, lParam)
   end if
   if message == WM_DESTROY then
     KillTimer(hwnd, 1)
+    _closeSpeechModel()
     gInference.images.close()
     if gApp.conversation is not void then gApp.conversation.close() end if
     if gGdiToken != 0 then GdiplusShutdown(gGdiToken) end if
@@ -4970,7 +5191,7 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
-  gSpeechInput = SpeechInput(0, 0, 0, 0, void, void, void, false)
+  gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0)
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "")
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)

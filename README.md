@@ -221,9 +221,20 @@ GGUF file.
 The Windows app uses **Qwen3-ASR** for local microphone transcription. In
 **Einstellungen → Allgemein → Spracheingabe**, select the ASR GGUF and its
 matching audio projector. The app also finds the Qwen3-ASR 0.6B Q8_0 pair
-downloaded from the built-in Hugging Face model preset. Speech recognition
-requires a GPU build.
+downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a GPU build.
 
+For live text as you speak, run `scripts/windows/install-nemotron.ps1` once,
+then select **Nemotron 3.5 · Live** under **Einstellungen → Allgemein →
+Spracheingabe**. This installs the multilingual INT8 160 ms model and the
+sherpa-onnx runtime in `%APPDATA%\MiniLLM\Speech\Nemotron`. Nemotron runs
+locally on the CPU and detects the spoken language automatically, including
+German and English.
+
+- After its first use, Nemotron stays in system memory while the current chat
+  is open, including during idle time. Switching chats or speech engines and
+  closing the app release it.
+- Qwen3-ASR stays ready for up to 60 seconds of idle time. A chat or generation
+  job releases its GPU memory.
 - **Diktieren** records from the Windows default microphone. Click **Fertig**
   to append the transcript to your draft, where you can edit it before sending.
 - **Sprachchat** uses the selected text model. Start with an empty composer,
@@ -232,6 +243,9 @@ requires a GPU build.
 - **Stop** cancels the recording or active turn. Each recording ends after
   at most 30 seconds. Audio is held in memory. An online chat profile
   receives the transcribed text.
+
+With Nemotron, the composer shows partial text during both kinds of recording.
+**Fertig** finalizes the text and **Stop** restores the original draft.
 
 The Windows and Linux GPU CLIs can transcribe a file with the same model and
 projector.

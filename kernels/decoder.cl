@@ -233,6 +233,78 @@ DEVICE float sum32(float value, uint lane, uint row,
 #endif
 }
 
+// Strided Conv2D over mel frames. Each output warp reads the same nine
+// source-pixel offsets. Padding addresses a permanent zero vector.
+#define AUDIO_CONV(NAME, KIND) \
+KERNEL NAME(ARGS) { \
+    uint cell = GROUP_X, row = GROUP_Y * 4 + LOCAL_ROW, lane = LANE; \
+    float sum = 0.0f; \
+    LOCAL float scratch[128]; \
+    if (row < P(3)) { \
+        uint taps = P(0) + cell * 9, weights = row * P(2); \
+        for (uint col = lane; col < P(2); col += 32) { \
+            uint pixel = arena[taps + col % 9]; \
+            sum = FMA(decoded(backing, KIND, weights + col), A[pixel + col / 9], sum); \
+        } \
+    } \
+    sum = sum32(sum, lane, LOCAL_ROW, scratch); \
+    if (lane == 0 && row < P(3)) { \
+        float value = sum + A[P(4) + row]; \
+        uint index = cell * P(3) + row; \
+        if (P(6)) index = (cell % P(5) * P(3) + row) * P(6) + cell / P(5); \
+        A[P(1) + index] = audio_gelu_value(value, params); \
+    } \
+}
+
+DEVICE float audio_gelu_value(float value, Params params) {
+    float x = value * F32(P(7)), magnitude = fabs(x);
+    float t = 1.0f / (1.0f + F32(P(9)) * magnitude);
+    float polynomial = F32(P(10)) * t + F32(P(11));
+    polynomial = polynomial * t + F32(P(12));
+    polynomial = polynomial * t + F32(P(13));
+    polynomial = polynomial * t + F32(P(14));
+    float errorFunction = copysign(1.0f - polynomial * t * EXP(-magnitude * magnitude), x);
+    return F32(P(8)) * value * (1.0f + errorFunction);
+}
+AUDIO_CONV(audio_conv_f32, 0)
+AUDIO_CONV(audio_conv_f16, 1)
+
+KERNEL audio_gelu(ARGS) {
+    if (X >= P(2)) return;
+    uint address = P(0) + TOKEN * P(2) + X;
+    A[address] = audio_gelu_value(A[address], params);
+}
+
+KERNEL audio_layer_norm(ARGS) {
+    LOCAL float scratch[64];
+    uint lane = LANE, width = P(2);
+    uint input = P(0) + TOKEN * width, output = P(1) + TOKEN * width;
+    float sum = 0.0f;
+    for (uint col = lane; col < width; col += 64) sum += A[input + col];
+    scratch[lane] = sum;
+    BARRIER();
+    for (uint shift = 32; shift; shift >>= 1) {
+        if (lane < shift) scratch[lane] += scratch[lane + shift];
+        BARRIER();
+    }
+    float mean = scratch[0] / (float)width;
+    BARRIER();
+    float square = 0.0f;
+    for (uint col = lane; col < width; col += 64) {
+        float centered = A[input + col] - mean;
+        square = FMA(centered, centered, square);
+    }
+    scratch[lane] = square;
+    BARRIER();
+    for (uint shift = 32; shift; shift >>= 1) {
+        if (lane < shift) scratch[lane] += scratch[lane + shift];
+        BARRIER();
+    }
+    float inverse = RSQRT(scratch[0] / (float)width + F32(P(5)));
+    for (uint col = lane; col < width; col += 64)
+        A[output + col] = (A[input + col] - mean) * inverse * A[P(3) + col] + A[P(4) + col];
+}
+
 // Four output rows per group. Prompt tiles reuse each weight for four tokens.
 #define ACCUMULATE(TILE, COLUMN, WEIGHT) \
     for (uint t = 0; t < TILE; ++t) { \
@@ -655,7 +727,7 @@ KERNEL kv_append(ARGS) {
 }
 
 KERNEL attention_scores(ARGS) {
-    uint count = arena[0] + TOKEN + 1;
+    uint count = P(15) ? arena[1] : arena[0] + TOKEN + 1;
     uint first = P(11) && P(11) < count ? count - P(11) : 0;
     if (X >= count || X < first) return;
     uint head = GROUP_Y, width = P(6), heads = P(7), kvHeads = P(8);
@@ -664,13 +736,13 @@ KERNEL attention_scores(ARGS) {
     uint key = (X * kvHeads * 2 + kvHead) * width;
     float sum = 0.0f;
     for (uint col = 0; col < width; ++col) sum = FMA(A[query + col], S[key + col], sum);
-    float temperature = P(13) ? 1.0f + F32(P(14)) * LOG(1.0f + (float)((count - 1) / P(13))) : 1.0f;
+    float temperature = P(13) ? 1.0f + F32(P(14)) * LOG(1.0f + (float)((arena[0] + TOKEN) / P(13))) : 1.0f;
     A[P(3) + (TOKEN * heads + head) * (P(9) + 1) + X] = sum * (F32(P(10)) * temperature);
 }
 
 KERNEL attention_softmax(ARGS) {
     LOCAL float reduction[64];
-    uint count = arena[0] + TOKEN + 1;
+    uint count = P(15) ? arena[1] : arena[0] + TOKEN + 1;
     uint first = P(11) && P(11) < count ? count - P(11) : 0;
     uint base = P(3) + (TOKEN * P(7) + GROUP_X) * (P(9) + 1);
     float sink = P(12) ? A[P(12) + GROUP_X] : NEG;
@@ -706,7 +778,7 @@ KERNEL attention_values(ARGS) {
     uint value = kvWidth + kvHead * width + channel;
     uint src = P(3) + (TOKEN * heads + head) * (P(9) + 1);
     float sum = 0.0f;
-    uint count = arena[0] + TOKEN + 1;
+    uint count = P(15) ? arena[1] : arena[0] + TOKEN + 1;
     uint first = P(11) && P(11) < count ? count - P(11) : 0;
     for (uint past = first; past < count; ++past)
         sum = FMA(S[past * kvWidth * 2 + value], A[src + past], sum);

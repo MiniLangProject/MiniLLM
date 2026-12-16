@@ -349,6 +349,13 @@ function _compileSteps(graph, dispatches)
       if dispatch.perToken and graph.plan.batch > 1 then batchName = "batch" + kind end if
       localX = 32
       localY = 4
+    else if operation == ops.AUDIO_CONV_F32 or operation == ops.AUDIO_CONV_F16 then
+      name = "audio_conv_f32"
+      if operation == ops.AUDIO_CONV_F16 then name = "audio_conv_f16" end if
+      localX = 32
+      localY = 4
+    else if operation == ops.AUDIO_LAYER_NORM then name = "audio_layer_norm"
+    else if operation == ops.AUDIO_GELU then name = "audio_gelu"
     else
       names = ["rms_norm", "l2_norm", "rotary", "residual", "feed_gate", "convolution", "recurrent_delta", "delta_gate", "kv_append", "attention_scores", "attention_softmax", "attention_values", "best_token", "quant_input", "best_part", "expert_project", "bias", "expert_route", "expert_gate", "expert_mix", "expert_dot", "expert_gate_dot", "rotary_kv_half", "attention_tile", "attention_merge", "norm_packed", "qkv_dot", "candidate_cutoff", "candidate_gather", "residual_norm"]
       name = names[operation - ops.RMS]
