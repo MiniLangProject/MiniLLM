@@ -124,17 +124,22 @@ function _publish(path, job)
 end function
 
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-function _infer(g, job, root, seed, sink, pixelsOnly = false)
+function _infer(g, job, root, seed, sink, pixelsOnly = false, progress = void)
   if job.model.key == "drama3" then
+    if progress is not void then progress.update(5, "Audiomodell vorbereiten") end if
     if g.model is void then g.load(paths.join(root, job.model.weights[0])) end if
-    return drama.synthesize(g, job.prompt, seed, job.cpuExpertLayers, 960, sink, job.voice, job.reservedBytes)
+    if progress is not void then progress.update(15, "Audio erzeugen (Schätzung)") end if
+    return drama.synthesize(g, job.prompt, seed, job.cpuExpertLayers, 960, sink, job.voice, job.reservedBytes, progress)
   end if
   latents = 0
-  if job.model.isFlux() then latents = flux.sample(g, job, root, seed)
-  else latents = sd.sample(g, job, root, seed) end if
+  if progress is not void then progress.update(5, "Bildmodell vorbereiten") end if
+  if job.model.isFlux() then latents = flux.sample(g, job, root, seed, progress)
+  else latents = sd.sample(g, job, root, seed, progress) end if
   data = void
+  if progress is not void then progress.update(92, "Bild dekodieren") end if
   if pixelsOnly then data = vae.decodePixels(g, job, latents)
   else data = vae.decode(g, job, latents) end if
+  if progress is not void then progress.update(98, "Bild fertigstellen") end if
   if job.model.isFlux() and g.cache is not void then g.swapModel() end if
   return data
 end function
@@ -195,7 +200,7 @@ struct ImageSession
   end function
 end struct
 
-function _generate(job, root, target, session, sink, stopSignal, pixelsOnly = false)
+function _generate(job, root, target, session, sink, stopSignal, pixelsOnly = false, progress = void)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
   started = clock.ticks()
   capacity = 128000000
@@ -233,7 +238,7 @@ function _generate(job, root, target, session, sink, stopSignal, pixelsOnly = fa
   g.timeout = job.timeoutMs
   g.started = started
   g.stopSignal = stopSignal
-  data = try(_infer(g, job, root, seed, sink, pixelsOnly))
+  data = try(_infer(g, job, root, seed, sink, pixelsOnly, progress))
   if session is void or session.graph is void then g.close()
   else session.lastUse = clock.ticks() end if
   if typeof(data) == "error" then return data end if
@@ -339,7 +344,7 @@ function _generateMosaic(job, root, session, stopSignal, progress)
   baseJob.timeoutMs = job.timeoutMs
   baseJob.backend = job.backend
   if progress is not void then progress.tile(-1, total) end if
-  basePixels = try(_generate(baseJob, root, "", session, void, stopSignal, true))
+  basePixels = try(_generate(baseJob, root, "", session, void, stopSignal, true, progress))
   if typeof(basePixels) == "error" then return basePixels end if
   base = try(_upscaleMosaicBase(basePixels, job.width, job.height, width, height))
   if typeof(base) == "error" then return base end if
@@ -354,7 +359,7 @@ function _generateMosaic(job, root, session, stopSignal, progress)
       tile.seed = (seed + row * job.mosaicColumns + column) & 0x7FFFFFFF
       tile.timeoutMs = job.timeoutMs
       tile.backend = job.backend
-      pixels = try(_generate(tile, root, "", session, void, stopSignal, true))
+      pixels = try(_generate(tile, root, "", session, void, stopSignal, true, progress))
       if typeof(pixels) == "error" then return pixels end if
       merged = try(_blendMosaicTile(canvas, weights, base, width, pixels, job.width, job.height, column, row, job.mosaicColumns, job.mosaicRows, job.mosaicOverlap))
       if typeof(merged) == "error" then return merged end if
@@ -454,8 +459,9 @@ struct Request
     missing = this.model.missing(root)
     if missing != "" then return _bad("Missing generator file: " + missing) end if
     if listenOnly then
-      result = try(_generate(this, root, "", session, sink, stopSignal))
+      result = try(_generate(this, root, "", session, sink, stopSignal, false, progress))
       if typeof(result) == "error" and session is not void then session.close() end if
+      if typeof(result) != "error" and progress is not void then progress.finish() end if
       return result
     end if
     // Stage under a unique name and publish only a complete file.
@@ -466,7 +472,7 @@ struct Request
       pixels = try(_generateMosaic(this, root, session, stopSignal, progress))
       if typeof(pixels) == "error" then result = pixels
       else result = try(generatedMedia.save(target, pixels)) end if
-    else result = try(_generate(this, root, target, session, sink, stopSignal)) end if
+    else result = try(_generate(this, root, target, session, sink, stopSignal, false, progress)) end if
     if typeof(result) != "error" and stopSignal is not void and stopSignal.tryWait() then result = error(1802, "Generation cancelled") end if
     if typeof(result) != "error" then result = try(_publish(target, this)) end if
     if typeof(result) == "error" then
@@ -474,6 +480,7 @@ struct Request
       if fs.isFile(target) then fs.delete(target) end if
       return result
     end if
+    if progress is not void then progress.finish() end if
     return this.output
   end function
 end struct

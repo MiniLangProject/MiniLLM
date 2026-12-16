@@ -114,7 +114,7 @@ function _predict(g, patches, n, encoding, t)
   return mark
 end function
 
-function sample(g, job, root, seed)
+function sample(g, job, root, seed, progress = void)
   names = job.model.weights
   n = job.width * job.height div 256
   latents = g.alloc(n * 64)
@@ -126,6 +126,7 @@ function sample(g, job, root, seed)
     negative = g.cache.conditioning[1]
     g.top = g.cache.top
   else
+    if progress is not void then progress.update(8, "Textencoder laden") end if
     g.load(paths.join(root, names[0]))
     merges = paths.join(root, names[1])
     tokenizer = paths.join(root, names[2])
@@ -142,6 +143,7 @@ function sample(g, job, root, seed)
   end if
   mark = g.top
   t = 1.0
+  if progress is not void then progress.update(20, "Bild · Schritt 0/" + str(job.steps)) end if
   for i = 1 to job.steps
     u = (job.steps - i) / job.steps
     target = 3.0 * u / (1.0 + 2.0 * u)
@@ -154,6 +156,10 @@ function sample(g, job, root, seed)
     // Euler flow matching with classifier-free guidance 4.5.
     op.point(g, op.AXPY, latents, n * 64, cond, 0, 1, op.bits(4.5 * (target - t)))
     op.point(g, op.AXPY, latents, n * 64, uncond, 0, 1, op.bits(-3.5 * (target - t)))
+    if progress is not void then
+      g.driver.finish()
+      progress.update(20 + i * 70 div job.steps, "Bild · Schritt " + str(i) + "/" + str(job.steps))
+    end if
     t = target
     g.top = mark
   end for

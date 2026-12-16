@@ -653,7 +653,7 @@ struct LiveSpeech
   end function
 end struct
 
-function _frames(g, state, ids, limit, live)
+function _frames(g, state, ids, limit, live, progress = void, estimate = 0)
   prefix = len(state.template[0])
   if state.prefixState != 0 then
     g.driver.transfer(state.prefixState, g.arena, state.top * 4)
@@ -682,6 +682,9 @@ function _frames(g, state, ids, limit, live)
       if next is void then break end if
       frame = next
       frames = frames + [frame]
+      if progress is not void and len(frames) % 8 == 0 then
+        progress.update(math.min(94, 20 + len(frames) * 70 div estimate), "Audio erzeugen · " + str(len(frames) * 4096 div 88200) + " sek (Schätzung)")
+      end if
     end if
     state.pos = state.pos + 1
     g.top = mark
@@ -712,7 +715,7 @@ function _frames(g, state, ids, limit, live)
   return frames
 end function
 
-function synthesize(g, prompt, seed, offload, limit, sink = void, voice = "random", reservedBytes = -1)
+function synthesize(g, prompt, seed, offload, limit, sink = void, voice = "random", reservedBytes = -1, progress = void)
   state = g.speech
   if state is void then
     template = _template(prepare(g.model), voice)
@@ -754,15 +757,17 @@ function synthesize(g, prompt, seed, offload, limit, sink = void, voice = "rando
   encoder.merges.cache = map.HashMap.new()
   ids = state.template[0] + encoder.tokenize(" " + prompt, false) + state.template[1]
   if len(ids) >= MAX_ROWS - 32 then return op.fail("Speech prompt too long") end if
+  estimate = math.max(48, math.min(limit, len(prompt)))
   // Unconditioned voices can stay silent. Restore the initial state and
   // retry with a deterministic next seed if the preview is silent.
   for attempt = 0 to 2
+    if progress is not void then progress.update(20, "Audio erzeugen (Schätzung)") end if
     g.top = state.top
     state.pos = 0
     state.seed = seed + attempt
     live = void
     if sink is not void then live = LiveSpeech(sink, bytes(limit * 4096), 0, 0) end if
-    frames = _frames(g, state, ids, limit, live)
+    frames = _frames(g, state, ids, limit, live, progress, estimate)
     if len(frames) > 0 and live is not void then
       live.emit(g, frames)
       if live.sent > 0 then return generatedMedia.wav(44100, slice(live.pcm, 0, live.sent * 4096)) end if

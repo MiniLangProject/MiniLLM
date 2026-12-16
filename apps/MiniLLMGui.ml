@@ -633,14 +633,42 @@ struct LoadProgress
   end function
 end struct
 
-struct MosaicProgress
+struct GeneratorProgress
   events
+  passes
+  index
+  lastPercent
+  lastSent
+  kind
+
+  function _send(percent, label)
+    now = clock.ticks()
+    if percent < this.lastPercent then percent = this.lastPercent end if
+    if percent == this.lastPercent and now - this.lastSent < 150 then return end if
+    this.lastPercent = percent
+    this.lastSent = now
+    this.events.Send(chat.AgentEvent("generator-progress", label, void, void, percent))
+  end function
+
+  function update(percent, label)
+    overall = 1 + (this.index * 97 + percent * 97 div 100) div this.passes
+    this._send(math.min(98, overall), label)
+  end function
 
   function tile(done, total)
     label = "Mosaik · Kachel " + str(done + 1) + "/" + str(total) + " wird erzeugt"
     if done < 0 then label = "Mosaik · Basisbild wird erzeugt" end if
     if done == total then label = "Mosaik · alle Kacheln fertig" end if
-    this.events.Send(chat.AgentEvent("mosaic-progress", label, void, void, done))
+    this.index = math.min(this.passes - 1, done + 1)
+    if done == total then this._send(98, label)
+    else this.update(0, label) end if
+  end function
+
+  function finish()
+    label = "Bild gespeichert"
+    if this.kind == "drama3" then label = "Audio gespeichert" end if
+    if this.passes > 1 then label = "Mosaik · alle Kacheln fertig" end if
+    this._send(100, label)
   end function
 end struct
 
@@ -4146,8 +4174,9 @@ function _worker(request)
     if turn.readParts is not void then return _readWorker(turn, events) end if
     audio = void
     if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
-    progress = void
-    if turn.generator.mosaicColumns > 1 or turn.generator.mosaicRows > 1 then progress = MosaicProgress(events) end if
+    passes = 1
+    if turn.generator.mosaicColumns > 1 or turn.generator.mosaicRows > 1 then passes = 1 + turn.generator.mosaicColumns * turn.generator.mosaicRows end if
+    progress = GeneratorProgress(events, passes, 0, 0, 0, turn.generator.model.key)
     result = try(turn.generator.runWithProgress(gInference.images, audio, turn.stopSignal, progress))
     finishedAt = clock.ticks()
     warning = ""
@@ -4975,7 +5004,11 @@ function _startNextTurn()
       if turn.generator is void and turn.readParts is void then
         loadingModel = gApp.conversation is void or gInference.modelKey != _runtimeKey(turn.settings)
       end if
-      if loadingModel then
+      if turn.generator is not void then
+        gLoad = LoadState(void, void, true, 0, "Vorbereitung", turn.generator.model.name, clock.ticks(), 0, void)
+        _layout()
+        InvalidateRect(gApp.hwnd, 0, false)
+      else if loadingModel then
         name = paths.fileName(turn.settings.modelPath)
         if turn.settings.remoteEndpoint != "" then name = turn.settings.remoteModel end if
         gLoad = LoadState(void, void, true, 0, "Vorbereitung", name, clock.ticks(), 0, void)
@@ -4991,7 +5024,7 @@ function _startNextTurn()
       end if
       events.Dispose()
       gInference.running = void
-      if loadingModel then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
+      if turn.generator is not void or loadingModel then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
     end if
     if turn.stopSignal is not void then turn.stopSignal.close() end if
     _restoreTurnDraft(turn)
@@ -5041,8 +5074,13 @@ end function
 
 function _receiveTurnEvent(turn, event)
   global gWorkspace, gInference, gLayout, gLoad, gApp
-  if event.kind == "mosaic-progress" then
+  if event.kind == "generator-progress" then
     turn.audioStatus = event.text
+    if gLoad.active and gLoad.worker is void then
+      gLoad.percent = event.response
+      gLoad.label = event.text
+      InvalidateRect(gApp.hwnd, 0, false)
+    end if
     if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _status(event.text) end if
     return
   end if
@@ -5058,7 +5096,7 @@ function _receiveTurnEvent(turn, event)
     if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
     return
   end if
-  if event.kind == "error" or event.kind == "cancelled" then
+  if event.kind == "error" or event.kind == "cancelled" or (event.kind == "generated" and turn.generator is not void) then
     if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
   end if
   if event.kind == "narrated" then
@@ -5131,7 +5169,6 @@ function _poll()
   end for
   if gApp.worker.IsAlive() then return end if
   gApp.worker.Join()
-  if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
   workerStatus = gApp.worker.Status()
   gApp.worker.Close()
   if turn.stopSignal is not void then turn.stopSignal.close() end if
@@ -5140,6 +5177,7 @@ function _poll()
     if not received.received then break end if
     _receiveTurnEvent(turn, received.value)
   end while
+  if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
   if workerStatus == "Stopped" and gApp.agent is not void then gApp.agent.cancelStream() end if
   if gInference.outcomes.get(turn.chatId) is void then
     if workerStatus == "Stopped" then _receiveTurnEvent(turn, chat.AgentEvent("cancelled", "", void, void, void))
@@ -5235,7 +5273,7 @@ function _poll()
   if gApp.smokeOutput != "" then
     if gApp.smokeMode == "--smoke-generate-mosaic" then
       result = "mosaic gui failed"
-      if tail is not void and tail.kind == "generated" and turn.generator.mosaicColumns == 2 and turn.generator.mosaicRows == 2 and turn.audioStatus == "Mosaik · alle Kacheln fertig" then
+      if tail is not void and tail.kind == "generated" and turn.generator.mosaicColumns == 2 and turn.generator.mosaicRows == 2 and turn.audioStatus == "Mosaik · alle Kacheln fertig" and gLoad.percent == 100 then
         data = try(fs.readAllBytes(tail.text))
         if typeof(data) != "error" then
           if len(data) > 24 and rawbytes.readU32BE(data, 16) == 448 and rawbytes.readU32BE(data, 20) == 448 then result = "mosaic gui ok" end if
