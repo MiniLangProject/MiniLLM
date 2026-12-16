@@ -224,6 +224,9 @@ struct ModelFile
   tensors
   dataOffset
   fileSize
+  progress
+  readBytes
+  readTotal
 
   function scalar(key, fallback = void)
     entry = this.metadata.get(key)
@@ -269,6 +272,8 @@ struct ModelFile
     offset = this.tensorOffset(tensor)
     data = bytes(tensor.byteCount)
     files.readExactAt(this.file, offset, data, 0, tensor.byteCount)
+    this.readBytes = this.readBytes + tensor.byteCount
+    if this.progress is not void then this.progress.read(this.readBytes, this.readTotal) end if
     return data
   end function
 
@@ -367,15 +372,22 @@ function inspectIndex(index, size, file = void)
       end if
     end for
   end if
-  return ModelFile(file, slice(index, 0, cursor.position), metadata, tensors, dataOffset, size)
+  return ModelFile(file, slice(index, 0, cursor.position), metadata, tensors, dataOffset, size, void, 0, 0)
 end function
 
-function open(path)
+function open(path, progress = void)
   file = files.openRead(path)
   model = try(_readIndex(file))
   if typeof(model) == "error" then
     files.close(file)
     return model
+  end if
+  model.progress = progress
+  if progress is not void then
+    for each name in model.tensors.keysArray()
+      model.readTotal = model.readTotal + model.tensors.get(name).byteCount
+    end for
+    progress.read(0, model.readTotal)
   end if
   return model
 end function

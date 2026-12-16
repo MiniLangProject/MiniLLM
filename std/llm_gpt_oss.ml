@@ -57,16 +57,22 @@ struct Model
   activeExperts
   ffn
 
-  function upload(compute, gpuLayers)
+  function upload(compute, gpuLayers, progress = void)
     if gpuLayers > 0 and gpuLayers < len(this.layers) then
       return error(MODEL_ERROR, "gpt-oss currently requires full GPU offload or the CPU backend")
     end if
-    for each layer in this.layers
+    total = len(this.layers) + 1
+    if progress is not void then progress.upload(0, total) end if
+    for i = 0 to len(this.layers) - 1
+      layer = this.layers[i]
       for each weights in layer.projections()
         uploaded = weights.upload(compute, false)
       end for
+      if progress is not void then progress.upload(i + 1, total) end if
     end for
-    return this.output.upload(compute, false)
+    result = this.output.upload(compute, false)
+    if progress is not void then progress.upload(total, total) end if
+    return result
   end function
 
   function newSession(context)

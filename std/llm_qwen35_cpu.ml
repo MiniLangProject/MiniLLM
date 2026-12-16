@@ -83,9 +83,11 @@ struct QwenModel
   finalNorm
   output
 
-  function upload(compute, gpuLayers)
+  function upload(compute, gpuLayers, progress = void)
     start = len(this.layers) - gpuLayers
     if gpuLayers < 0 or start < 0 then start = 0 end if
+    total = len(this.layers) - start + 1
+    if progress is not void then progress.upload(0, total) end if
     for i = start to len(this.layers) - 1
       layer = this.layers[i]
       if layer.linear then
@@ -95,10 +97,12 @@ struct QwenModel
       for each weights in layer.projections()
         uploaded = weights.upload(compute, false)
       end for
+      if progress is not void then progress.upload(i - start + 1, total) end if
     end for
     if start == 0 then
       uploaded = this.output.upload(compute, true)
     end if
+    if progress is not void then progress.upload(total, total) end if
     return true
   end function
 

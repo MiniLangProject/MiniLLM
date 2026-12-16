@@ -53,7 +53,7 @@ function verifyRepetition()
   end for
   if guard.observe(7) != engine.REPEAT_STOP then return error(1, "a repeated sequence survived the ring-buffer wrap") end if
 
-  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false, 0, 0, 0, 0)
   generation = engine.newGeneration(fixture, 128, 1, 1)
   session = llm.Session(generation, void, false)
   session.setRepetitionStop(true)
@@ -77,7 +77,7 @@ function verifyOutputLimit()
   defaults = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\"}")
   saved = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\",\"maxTokens\":256}")
   if defaults.maxTokens != 0 or saved.maxTokens != 256 then return error(1, "output limit defaults changed an explicit profile limit") end if
-  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false, 0, 0, 0, 0)
   session = llm.Session(engine.newGeneration(fixture, 128, 1, 1), void, false)
   output = session.generate("test", 0)
   if len(output) != 127 or session.stats().finishReason != "context_limit" then return error(1, "uncapped generation did not use the remaining context") end if

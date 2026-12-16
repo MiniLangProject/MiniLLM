@@ -74,7 +74,7 @@ function _safeIndex(file)
     if count != stop - start then return fail("Mismatched tensor length: " + key) end if
     index.set(key, gguf.Tensor(key, dims, kind, start, count))
   end for
-  return gguf.ModelFile(file, bytes(0), map.HashMap.new(), index, n + 8, size)
+  return gguf.ModelFile(file, bytes(0), map.HashMap.new(), index, n + 8, size, void, 0, 0)
 end function
 
 function openWeights(path)

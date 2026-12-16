@@ -689,7 +689,7 @@ struct Chat
   summary
   closed
 
-  static function open(settings)
+  static function open(settings, progress = void)
     if settings is not cfg.Settings then return _bad("expected LLM Settings") end if
     checked = try(settings.validate())
     if typeof(checked) == "error" then return checked end if
@@ -704,7 +704,7 @@ struct Chat
       return _bad("remote inference is available on Windows")
 #endif
     end if
-    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend))
+    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend, progress))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
     if profile == "auto" then
@@ -723,9 +723,12 @@ struct Chat
     end if
     if not supportsReasoning(profile, settings.reasoningMode) then model.close() return _bad("reasoning mode is incompatible with " + profile) end if
     if len(settings.projectorPath) > 0 then
+      if progress is not void then progress.projector(0, 1) end if
       attached = try(model.attachProjector(settings.projectorPath))
       if typeof(attached) == "error" then model.close() return attached end if
+      if progress is not void then progress.projector(1, 1) end if
     end if
+    if progress is not void then progress.session(0, 1) end if
     session = try(model.newSessionWithOptions(settings.contextTokens, settings.batchTokens, settings.threads))
     if typeof(session) == "error" then
       model.close()
@@ -733,6 +736,7 @@ struct Chat
     end if
     configured = try(session.configure(settings.timeoutMs, settings.stopSequences))
     if typeof(configured) == "error" then session.close() model.close() return configured end if
+    if progress is not void then progress.session(1, 1) end if
     return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, "", false)
   end function
 

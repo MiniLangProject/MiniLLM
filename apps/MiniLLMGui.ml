@@ -29,6 +29,7 @@ import std.llm_narration as narration
 import std.llm_capture_windows as capture
 import std.llm_transcription as transcription
 import std.llm_nemotron_windows as nemotron
+import std.llm_resources_windows as resources
 
 extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
@@ -239,6 +240,7 @@ const ID_VOICE_CHAT = 278
 const ID_ASR_MODEL = 279
 const ID_ASR_PROJECTOR = 280
 const ID_ASR_ENGINE = 281
+const ID_RESOURCES_TAB = 282
 const MENU_CHAT_OPEN = 301
 const MENU_CHAT_RENAME = 302
 const MENU_CHAT_EXPORT = 303
@@ -561,7 +563,78 @@ struct SpeechInput
   nemotronModel
   lastQwenUse
   questionEndedAt
+  nemotronBytes
 end struct
+
+struct LoadEvent
+  kind
+  percent
+  label
+  conversation
+end struct
+
+struct LoadState
+  worker
+  events
+  active
+  percent
+  label
+  name
+  started
+  lastPaint
+  result
+end struct
+
+struct LoadProgress
+  events
+  lastPercent
+  lastSent
+  kind
+
+  function _send(percent, label)
+    now = clock.ticks()
+    if percent < this.lastPercent then percent = this.lastPercent end if
+    if percent == this.lastPercent and now - this.lastSent < 150 then return end if
+    this.lastPercent = percent
+    this.lastSent = now
+    if this.kind == "turn" then this.events.Send(chat.AgentEvent("model-load", label, void, void, percent))
+    else this.events.Send(LoadEvent("progress", percent, label, void)) end if
+  end function
+
+  function read(done, total)
+    percent = 0
+    if total > 0 then percent = math.min(50, done * 50 div total) end if
+    this._send(percent, "GGUF lesen")
+  end function
+
+  function upload(done, total)
+    percent = 50
+    if total > 0 then percent = 50 + math.min(40, done * 40 div total) end if
+    this._send(percent, "Gewichte auf GPU übertragen")
+  end function
+
+  function cpuReady()
+    this._send(90, "CPU-Modell bereit")
+  end function
+
+  function projector(done, total)
+    this._send(90 + done * 6 div total, "Projektor laden")
+  end function
+
+  function session(done, total)
+    this._send(96 + done * 4 div total, "Kontext vorbereiten")
+  end function
+end struct
+
+struct ResourceControls
+  navButton
+  summary
+  details
+  lastRefresh
+end struct
+
+gLoad = void
+gResources = void
 
 struct LiveSpeech
   input
@@ -735,7 +808,7 @@ function _freeSkin()
 end function
 
 function _paint()
-  global gApp, gSkin, gLayout, gPalette, gWorkspace
+  global gApp, gSkin, gLayout, gPalette, gWorkspace, gLoad
   paint = bytes(72, 0)
   target = BeginPaint(gApp.hwnd, paint)
   if target == 0 then return end if
@@ -752,7 +825,9 @@ function _paint()
   else
     FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
     FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
-    FillRect(hdc, _rect(247, 91, width, 92), gSkin.borderBrush)
+    headerBottom = 91
+    if gLoad is not void and gLoad.active then headerBottom = 130 end if
+    FillRect(hdc, _rect(247, headerBottom, width, headerBottom + 1), gSkin.borderBrush)
     SelectObject(hdc, gSkin.accentBrush)
     SelectObject(hdc, GetStockObject(8))
     brandTop = 23
@@ -804,6 +879,18 @@ function _paint()
     SelectObject(hdc, gSkin.inputBrush)
     RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
   end if
+  if gLoad is not void and gLoad.active then
+    text = gLoad.name + " · " + gLoad.label + " · " + str(gLoad.percent) + " %"
+    elapsed = clock.ticks() - gLoad.started
+    if gLoad.percent >= 5 and gLoad.percent < 100 and elapsed >= 1000 then
+      remaining = elapsed * (100 - gLoad.percent) div gLoad.percent
+      text = text + " · ca. " + _remainingLabel(remaining)
+    end if
+    _drawText(hdc, text, 278, 89, width - 25, 110, gSkin.smallFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+    FillRect(hdc, _rect(278, 115, width - 25, 123), gSkin.borderBrush)
+    length = (width - 303) * gLoad.percent div 100
+    if length > 0 then FillRect(hdc, _rect(278, 115, 278 + length, 123), gSkin.accentBrush) end if
+  end if
   BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
   SelectObject(memoryDC, oldBitmap)
   DeleteObject(bitmap)
@@ -817,8 +904,8 @@ function _paintSettings(hdc, width, height)
   FillRect(hdc, _rect(247, 0, 248, height), gSkin.borderBrush)
   FillRect(hdc, _rect(248, 83, width, 84), gSkin.borderBrush)
   _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload"]
-  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen."]
+  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload", "Ressourcen"]
+  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen.", "Geladene Modelle und freier CPU- und GPU-Speicher."]
   index = gLayout.drawerPage - 1
   _drawText(hdc, titles[index], 279, 22, width - 24, 55, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
   _drawText(hdc, hints[index], 280, 56, width - 24, 79, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
@@ -836,7 +923,7 @@ function _drawButton(pointer)
   top = rawbytes.readU32LE(item, 44)
   right = rawbytes.readU32LE(item, 48)
   bottom = rawbytes.readU32LE(item, 52)
-  primaryNav = id == ID_GENERAL_TAB or id == ID_MODEL_TAB or id == ID_HUB_TAB or id == ID_RIGHTS_TAB
+  primaryNav = id == ID_GENERAL_TAB or id == ID_MODEL_TAB or id == ID_HUB_TAB or id == ID_RIGHTS_TAB or id == ID_RESOURCES_TAB
   backgroundBrush = gSkin.canvasBrush
   if primaryNav then backgroundBrush = gSkin.sidebarBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
@@ -845,7 +932,7 @@ function _drawButton(pointer)
   if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE then brush = gSkin.inputBrush textColor = gPalette.muted end if
   page = gLayout.drawerPage
-  selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7))
+  selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7)) or (id == ID_RESOURCES_TAB and page == 9)
   selected = selected or (id == ID_PROFILE_BASIC and page == 1) or (id == ID_TUNING_TAB and page == 2) or (id == ID_TOOL_RULES_TAB and page == 6) or (id == ID_MODULES_TAB and page == 7)
   selected = selected or (id == ID_CATALOG_TAB and page == 3 and gCatalog.source == hub.HUGGING_FACE) or (id == ID_MODELSCOPE_TAB and page == 3 and gCatalog.source == hub.MODEL_SCOPE) or (id == ID_LOCAL_MODELS_TAB and page == 8)
   if selected then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
@@ -1391,6 +1478,93 @@ function _durationLabel(milliseconds)
   if milliseconds < 1000 then return str(milliseconds) + " ms" end if
   tenths = (milliseconds + 50) div 100
   return str(tenths div 10) + "," + str(tenths % 10) + " s"
+end function
+
+function _remainingLabel(milliseconds)
+  seconds = math.max(1, (milliseconds + 999) div 1000)
+  hours = seconds div 3600
+  minutes = (seconds % 3600) div 60
+  seconds = seconds % 60
+  label = ""
+  if hours > 0 then label = str(hours) + " h" end if
+  if minutes > 0 then
+    if label != "" then label = label + " " end if
+    label = label + str(minutes) + " min"
+  end if
+  if seconds > 0 or label == "" then
+    if label != "" then label = label + " " end if
+    label = label + str(seconds) + " sek"
+  end if
+  return label
+end function
+
+function _memoryLabel(value)
+  if value <= 0 then return "0 MiB" end if
+  unit = 1048576
+  suffix = " MiB"
+  if value >= 1073741824 then unit = 1073741824 suffix = " GiB" end if
+  tenths = (value * 10 + unit div 2) div unit
+  return str(tenths div 10) + "," + str(tenths % 10) + suffix
+end function
+
+function _resourceModel(name, model, projectorPath)
+  handle = model.handle
+  gpu = math.max(0, handle.gpuBytes - handle.projectorGpuBytes)
+  result = name + "\r\n  GPU: " + _memoryLabel(gpu) + " · CPU: ca. " + _memoryLabel(handle.cpuBytes) + "\r\n"
+  if projectorPath != "" and handle.projectorGpuBytes > 0 then
+    result = result + "  Projektor " + paths.fileName(projectorPath) + "\r\n    GPU: " + _memoryLabel(handle.projectorGpuBytes) + " · CPU: ca. " + _memoryLabel(handle.projectorCpuBytes) + "\r\n"
+  end if
+  return result + "\r\n"
+end function
+
+function _refreshResources()
+  global gResources, gLayout, gApp, gSpeechInput, gInference, gWorkspace, gLoad
+  if gResources is void or gResources.summary == 0 or not gLayout.drawerOpen or gLayout.drawerPage != 9 then return end if
+  snapshot = try(resources.snapshot())
+  if typeof(snapshot) == "error" then SetWindowTextW(gResources.summary, snapshot.message) return end if
+  summary = "CPU-RAM: " + _memoryLabel(snapshot.freeRam) + " frei / " + _memoryLabel(snapshot.totalRam) + " gesamt\r\n"
+  summary = summary + "MiniLLM-Prozess: " + _memoryLabel(snapshot.processRam) + " RAM belegt\r\n"
+  if snapshot.totalGpu > 0 then summary = summary + "GPU-VRAM (NVIDIA): " + _memoryLabel(snapshot.freeGpu) + " frei / " + _memoryLabel(snapshot.totalGpu) + " gesamt"
+  else summary = summary + "GPU-VRAM: Treiberwert nicht verfügbar" end if
+  SetWindowTextW(gResources.summary, summary)
+  detail = "AKTUELL GELADENE MODELLE\r\n\r\n"
+  found = false
+  if gLoad.active then
+    detail = detail + gLoad.name + " · wird geladen (" + str(gLoad.percent) + " %)\r\n\r\n"
+    found = true
+  end if
+  if gApp.conversation is not void and not (gLoad.active and gLoad.worker is void) and gApp.conversation.profile != "remote" then
+    detail = detail + _resourceModel(paths.fileName(gApp.conversation.settings.modelPath), gApp.conversation.model, gApp.conversation.settings.projectorPath)
+    found = true
+  end if
+  if gSpeechInput.recognizer is not void then
+    recognizer = gSpeechInput.recognizer
+    detail = detail + _resourceModel(paths.fileName(recognizer.modelPath), recognizer.model, recognizer.projectorPath)
+    found = true
+  end if
+  if gSpeechInput.nemotronModel is not void then
+    path = paths.join(nemotron.directory(gWorkspace.root), "encoder.int8.onnx")
+    size = try(fs.fileSize(path))
+    detail = detail + "Nemotron · CPU\r\n"
+    if gSpeechInput.nemotronBytes > 0 then detail = detail + "  RAM: ca. " + _memoryLabel(gSpeechInput.nemotronBytes) + "\r\n" end if
+    if typeof(size) == "int" then detail = detail + "  Encoder-Datei: " + _memoryLabel(size) + "\r\n" end if
+    detail = detail + "\r\n"
+    found = true
+  end if
+  if gInference.running is not void and gInference.running.generator is not void then
+    detail = detail + gInference.running.generator.model.name + " · Generierung läuft\r\n"
+    detail = detail + "  GPU-/CPU-Aufteilung während der Arbeit nicht separat messbar\r\n\r\n"
+    found = true
+  end if
+  if gInference.running is void and gInference.images.graph is not void then
+    detail = detail + gInference.images.key + " · im GPU-Zwischenspeicher\r\n"
+    detail = detail + "  GPU-/CPU-Aufteilung nicht separat messbar\r\n\r\n"
+    found = true
+  end if
+  if not found then detail = detail + "Kein lokales Modell geladen.\r\n\r\n" end if
+  detail = detail + "Modellanteile sind Schätzungen aus geladenen Tensoren und GPU-Puffern. Der freie Speicher oben stammt vom Systemtreiber und berücksichtigt auch andere Programme."
+  SetWindowTextW(gResources.details, detail)
+  gResources.lastRefresh = clock.ticks()
 end function
 
 function _updateSpeedLabel(now = -1)
@@ -1975,7 +2149,7 @@ end function
 function _buildControls(hwnd)
   global gVoice, gReadReplies, gReadDuring, gSpeechInput
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast
-  global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
+  global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gResources, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
   gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
@@ -2020,7 +2194,11 @@ function _buildControls(hwnd)
   gLayout.modelTab = _control("BUTTON", "Modellprofile", WS_TABSTOP | BS_OWNERDRAW, 20, 142, 210, 40, ID_MODEL_TAB)
   gLayout.hubTab = _control("BUTTON", "Modellkatalog", WS_TABSTOP | BS_OWNERDRAW, 20, 188, 210, 40, ID_HUB_TAB)
   gAccess.rightsTab = _control("BUTTON", "Werkzeuge und Rechte", WS_TABSTOP | BS_OWNERDRAW, 20, 234, 210, 40, ID_RIGHTS_TAB)
+  gResources.navButton = _control("BUTTON", "Ressourcen", WS_TABSTOP | BS_OWNERDRAW, 20, 280, 210, 40, ID_RESOURCES_TAB)
   gProfileUi.pageStatus = _control("STATIC", "", 0, 0, 0, 480, 40, 0)
+  gLayout.buildingPage = 9
+  gResources.summary = _control("STATIC", "", 0, 22, 185, 650, 105, 0)
+  gResources.details = _control("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 22, 305, 650, 390, 0)
   gLayout.buildingPage = 5
   _control("STATIC", "Darstellung", 0, 22, 193, 340, 23, 0)
   gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 221, 280, 36, ID_THEME)
@@ -2234,7 +2412,7 @@ end function
 
 function _layout()
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
-  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog
+  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog, gLoad, gResources
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
@@ -2258,7 +2436,9 @@ function _layout()
   transcript = gApp.transcriptEdit
   anchor = void
   if IsWindowVisible(transcript) then anchor = _scrollAnchor(transcript) end if
-  MoveWindow(transcript, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108, true)
+  transcriptTop = 108
+  if gLoad is not void and gLoad.active then transcriptTop = 140 end if
+  MoveWindow(transcript, contentLeft + 8, transcriptTop, contentWidth - 16, transcriptBottom - transcriptTop, true)
   if anchor is not void then _restoreScroll(transcript, anchor) end if
   if gPendingPreview != 0 then
     if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
@@ -2298,6 +2478,10 @@ function _layout()
     y = item.y - 82
     fieldWidth = item.width
     fieldHeight = item.height
+    if item.page == 9 then
+      fieldWidth = width - gLayout.drawerX - 44
+      if item.hwnd == gResources.details then fieldHeight = height - y - 32 end if
+    end if
     if item.page == 0 then
       x = item.x
       y = item.y
@@ -2379,7 +2563,7 @@ end function
 
 function _toggleDrawer()
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
-  global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
+  global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace, gResources
   if not gLayout.drawerOpen then gApp.drawerTranscriptView = _transcriptView() end if
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
@@ -2406,6 +2590,7 @@ function _toggleDrawer()
     else if gLayout.drawerPage == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
     else if gLayout.drawerPage == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
     else if gLayout.drawerPage == 3 then SetFocus(gCatalog.query)
+    else if gLayout.drawerPage == 9 then _refreshResources() SetFocus(gResources.details)
     else SetFocus(gHub.installedCombo) end if
   else
     _showHistory(gApp.drawerTranscriptView)
@@ -2417,7 +2602,7 @@ function _toggleDrawer()
 end function
 
 function _selectDrawerPage(page)
-  global gLayout, gApp, gHub, gCatalog, gNav, gWorkspace, gProfileUi, gAccess
+  global gLayout, gApp, gHub, gCatalog, gNav, gWorkspace, gProfileUi, gAccess, gResources
   previous = gLayout.drawerPage
   gLayout.drawerPage = page
   if previous != page then _settingsStatus("") end if
@@ -2441,6 +2626,7 @@ function _selectDrawerPage(page)
   else if page == 3 then
     SetFocus(gCatalog.query)
     if not gCatalog.searched and not gHub.downloading and gApp.smokeMode == "" then _startCatalogSearch() end if
+  else if page == 9 then _refreshResources() SetFocus(gResources.details)
   else _refreshInstalled() SetFocus(gHub.installedCombo) end if
   _syncHubControls()
 end function
@@ -3494,9 +3680,90 @@ function _appendGenerated(path)
   _append(path + "\r\n\r\n")
 end function
 
+function _loadModelWorker(request)
+  progress = LoadProgress(request[1], -1, 0, "direct")
+  opened = try(chat.Chat.open(request[0], progress))
+  if typeof(opened) == "error" then request[1].Send(LoadEvent("error", 0, opened.message, void))
+  else request[1].Send(LoadEvent("done", 100, "Bereit", opened)) end if
+  return true
+end function
+
+function _finishModelLoad(opened)
+  global gApp, gInference, gLayout
+  gApp.conversation = opened
+  gInference.boundChatId = ""
+  gInference.modelKey = _runtimeKey(gApp.settings)
+  _showHistory()
+  _status("Geladen: " + opened.model.device + " / " + opened.profile)
+  saved = try(_persistAppSettings())
+  if gLayout.drawerOpen then _toggleDrawer() end if
+  SetFocus(gApp.inputEdit)
+end function
+
+function _pollModelLoad()
+  global gLoad, gApp, gLayout, gResources
+  if not gLoad.active then return end if
+  if gLoad.worker is void then
+    now = clock.ticks()
+    if now - gLoad.lastPaint >= 1000 then gLoad.lastPaint = now InvalidateRect(gApp.hwnd, 0, false) end if
+    return
+  end if
+  for i = 0 to 99
+    received = gLoad.events.TryReceive()
+    if not received.received then break end if
+    event = received.value
+    if event.kind == "progress" then
+      gLoad.percent = event.percent
+      gLoad.label = event.label
+      InvalidateRect(gApp.hwnd, 0, false)
+    else gLoad.result = event end if
+  end for
+  now = clock.ticks()
+  if now - gLoad.lastPaint >= 1000 then gLoad.lastPaint = now InvalidateRect(gApp.hwnd, 0, false) end if
+  if gLoad.worker.IsAlive() then return end if
+  gLoad.worker.Join()
+  gLoad.worker.Close()
+  while true
+    received = gLoad.events.TryReceive()
+    if not received.received then break end if
+    event = received.value
+    if event.kind != "progress" then gLoad.result = event end if
+  end while
+  result = gLoad.result
+  gLoad.events.Dispose()
+  gLoad.events = void
+  gLoad.worker = void
+  gLoad.active = false
+  EnableWindow(gApp.modelLoad, true)
+  EnableWindow(gApp.sendButton, true)
+  _layout()
+  InvalidateRect(gApp.hwnd, 0, false)
+  if result is void then result = LoadEvent("error", 0, "Modell-Ladethread ohne Ergebnis beendet.", void) end if
+  if gApp.closing then
+    if result.conversation is not void then result.conversation.close() end if
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if gApp.smokeMode == "--smoke-load" then
+    outcome = result.label
+    if result.kind != "error" then
+      _finishModelLoad(result.conversation)
+      _toggleDrawer()
+      _selectDrawerPage(9)
+      outcome = "load resources failed"
+      if gLoad.percent > 0 and IsWindowVisible(gResources.details) and strings.contains(_readText(gResources.summary), "CPU-RAM") and strings.contains(_readText(gResources.summary), "GPU-VRAM") and strings.contains(_readText(gResources.details), paths.fileName(gApp.settings.modelPath)) and _remainingLabel(32000) == "32 sek" and _remainingLabel(3720000) == "1 h 2 min" then outcome = "load resources ok" end if
+    end if
+    fs.writeAllText(gApp.smokeOutput, outcome)
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if result.kind == "error" then _error(result.label)
+  else _finishModelLoad(result.conversation) end if
+end function
+
 function _loadModel()
-  global gApp, gLayout, gHub, gWorkspace, gPrompt, gInference
-  if gApp.worker is not void then return end if
+  global gApp, gLayout, gHub, gWorkspace, gPrompt, gInference, gLoad
+  if gApp.worker is not void or gLoad.active then return end if
   if gHub.downloading then _error("Bitte Download abwarten.") return end if
   savedPrevious = try(_autosaveChat())
   if typeof(savedPrevious) == "error" then _error(savedPrevious.message) return end if
@@ -3511,16 +3778,28 @@ function _loadModel()
   if gApp.conversation is not void then gApp.conversation.close() end if
   gApp.conversation = void
   gApp.agent = void
-  opened = try(chat.Chat.open(gApp.settings))
-  if typeof(opened) == "error" then _error(opened.message) return end if
-  gApp.conversation = opened
-  gInference.boundChatId = ""
-  gInference.modelKey = _runtimeKey(gApp.settings)
-  _showHistory()
-  _status("Geladen: " + opened.model.device + " / " + opened.profile)
-  saved = try(_persistAppSettings())
-  if gLayout.drawerOpen then _toggleDrawer() end if
-  SetFocus(gApp.inputEdit)
+  if gApp.smokeMode != "" and gApp.smokeMode != "--smoke-load" then
+    opened = try(chat.Chat.open(gApp.settings))
+    if typeof(opened) == "error" then _error(opened.message) return end if
+    _finishModelLoad(opened)
+    return
+  end if
+  events = try(channels.Channel.new(128))
+  if typeof(events) == "error" then _error(events.message) return end if
+  worker = Thread(_loadModelWorker, "MiniLLMGui-model-load")
+  gLoad = LoadState(worker, events, true, 0, "Vorbereitung", paths.fileName(gApp.settings.modelPath), clock.ticks(), 0, void)
+  if gApp.settings.remoteEndpoint != "" then gLoad.name = gApp.settings.remoteModel end if
+  if not worker.Start([gApp.settings, events]) then
+    events.Dispose()
+    gLoad.active = false
+    gLoad.worker = void
+    _error("Modell-Ladethread konnte nicht starten.")
+    return
+  end if
+  EnableWindow(gApp.modelLoad, false)
+  EnableWindow(gApp.sendButton, false)
+  _layout()
+  InvalidateRect(gApp.hwnd, 0, false)
 end function
 
 function _attachMedia(kind, path)
@@ -3583,14 +3862,17 @@ function _runtimeKey(settings)
   return json.stringify(json.array([json.string(settings.modelPath), json.string(settings.projectorPath), json.string(settings.backend), json.number(settings.gpuLayers), json.bool(settings.requireGpu), json.number(settings.contextTokens), json.number(settings.batchTokens), json.number(settings.threads), json.string(settings.chatProfile), json.string(settings.reasoningMode)]))
 end function
 
-function _prepareRuntime(settings)
+function _prepareRuntime(settings, events = void)
   global gApp, gInference
   _closeQwenSpeechModel()
   key = _runtimeKey(settings)
   if gApp.conversation is void or gInference.modelKey != key then
     _closeChatRuntime()
-    opened = try(chat.Chat.open(settings))
+    progress = void
+    if events is not void then progress = LoadProgress(events, -1, 0, "turn") end if
+    opened = try(chat.Chat.open(settings, progress))
     if typeof(opened) == "error" then return opened end if
+    if events is not void then events.Send(chat.AgentEvent("model-ready", "", void, void, 100)) end if
     gApp.conversation = opened
     gInference.modelKey = key
   end if
@@ -3606,10 +3888,10 @@ function _closeChatRuntime()
   gInference.modelKey = ""
 end function
 
-function _prepareTurn(turn)
+function _prepareTurn(turn, events)
   global gApp, gInference, gWorkspace
   settings = turn.settings
-  conversation = try(_prepareRuntime(settings))
+  conversation = try(_prepareRuntime(settings, events))
   if typeof(conversation) == "error" then return conversation end if
   conversation.settings = settings
   configured = try(conversation.session.configure(settings.timeoutMs, settings.stopSequences))
@@ -3725,7 +4007,7 @@ function _worker(request)
   end if
   // A warm speaker can stay resident for another turn of the same model.
   if not turn.readDuring or gInference.images.reservedBytes < 0 or gInference.modelKey != _runtimeKey(turn.settings) then gInference.images.close() end if
-  agent = try(_prepareTurn(turn))
+  agent = try(_prepareTurn(turn, events))
   if typeof(agent) == "error" then events.Send(chat.AgentEvent("error", agent.message, void, void, void)) return agent end if
   if _chatStopped(turn) then events.Send(chat.AgentEvent("cancelled", "", void, void, void)) return true end if
   if not turn.readDuring then return _chatLoop(turn, events, agent, void) end if
@@ -3785,8 +4067,8 @@ function _chatLoop(turn, events, agent, reader)
 end function
 
 function _send(questionEndedAt = -1)
-  global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech
-  if gApp.busy or gApp.closing then return end if
+  global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech, gLoad
+  if gApp.busy or gApp.closing or gLoad.active then return end if
   text = strings.trim(_readText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
   generator = _selectedGenerator()
@@ -3948,8 +4230,8 @@ function _setSpeechLock(active)
 end function
 
 function _startSpeech(voiceTurn)
-  global gApp, gLayout, gSpeechInput, gInference, gWorkspace
-  if gApp.closing or gLayout.drawerOpen or _selectedGenerator() is not void then return end if
+  global gApp, gLayout, gSpeechInput, gInference, gWorkspace, gLoad
+  if gApp.closing or gLayout.drawerOpen or gLoad.active or _selectedGenerator() is not void then return end if
   if gApp.worker is not void or gInference.pending.len() > 0 then return error(1785, "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.") end if
   modelPaths = _speechPaths()
   live = gWorkspace.asrEngine == "nemotron"
@@ -4037,7 +4319,11 @@ function _liveSpeechWorker(request)
   global gSpeechInput
   signal = request[2]
   if signal.tryWait() then return "" end if
-  if gSpeechInput.nemotronModel is void then gSpeechInput.nemotronModel = nemotron.Recognizer.open(request[0]) end if
+  if gSpeechInput.nemotronModel is void then
+    before = resources.processBytes()
+    gSpeechInput.nemotronModel = try(nemotron.Recognizer.open(request[0]))
+    gSpeechInput.nemotronBytes = math.max(0, resources.processBytes() - before)
+  end if
   if signal.tryWait() then return "" end if
   stream = gSpeechInput.nemotronModel.stream()
   result = try(_decodeLiveSpeech(stream, request[1], signal))
@@ -4081,6 +4367,7 @@ function _closeNemotronModel()
   if gSpeechInput.nemotronModel is not void then
     gSpeechInput.nemotronModel.close()
     gSpeechInput.nemotronModel = void
+    gSpeechInput.nemotronBytes = 0
   end if
 end function
 
@@ -4452,8 +4739,8 @@ function _showTurnStatus(id)
 end function
 
 function _startNextTurn()
-  global gApp, gInference, gWorkspace
-  if gApp.worker is not void or gApp.closing or _speechActive() then return end if
+  global gApp, gInference, gWorkspace, gLoad
+  if gApp.worker is not void or gApp.closing or _speechActive() or gLoad.active then return end if
   while gInference.pending.len() > 0
     turn = gInference.pending.removeAt(0)
     if turn.generator is not void or turn.readParts is not void or turn.readDuring then
@@ -4471,6 +4758,17 @@ function _startNextTurn()
       worker = Thread(_worker, "MiniLLMGui-inference")
       gInference.running = turn
       turn.startedAt = clock.ticks()
+      loadingModel = false
+      if turn.generator is void and turn.readParts is void then
+        loadingModel = gApp.conversation is void or gInference.modelKey != _runtimeKey(turn.settings)
+      end if
+      if loadingModel then
+        name = paths.fileName(turn.settings.modelPath)
+        if turn.settings.remoteEndpoint != "" then name = turn.settings.remoteModel end if
+        gLoad = LoadState(void, void, true, 0, "Vorbereitung", name, clock.ticks(), 0, void)
+        _layout()
+        InvalidateRect(gApp.hwnd, 0, false)
+      end if
       if worker.Start([turn, events]) then
         gApp.events = events
         gApp.worker = worker
@@ -4480,6 +4778,7 @@ function _startNextTurn()
       end if
       events.Dispose()
       gInference.running = void
+      if loadingModel then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
     end if
     if turn.stopSignal is not void then turn.stopSignal.close() end if
     _restoreTurnDraft(turn)
@@ -4528,7 +4827,22 @@ function _stopSelectedTurn()
 end function
 
 function _receiveTurnEvent(turn, event)
-  global gWorkspace, gInference, gLayout
+  global gWorkspace, gInference, gLayout, gLoad, gApp
+  if event.kind == "model-load" then
+    if gLoad.active and gLoad.worker is void then
+      gLoad.percent = event.response
+      gLoad.label = event.text
+      InvalidateRect(gApp.hwnd, 0, false)
+    end if
+    return
+  end if
+  if event.kind == "model-ready" then
+    if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
+    return
+  end if
+  if event.kind == "error" or event.kind == "cancelled" then
+    if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
+  end if
   if event.kind == "narrated" then
     if event.result == "retry" then turn.readDuring = false
     else gInference.outcomes.set(turn.chatId, event.text) end if
@@ -4583,7 +4897,7 @@ function _receiveTurnEvent(turn, event)
 end function
 
 function _poll()
-  global gApp, gHub, gInference, gWorkspace, gSpeechInput, gSpeedLabel
+  global gApp, gHub, gInference, gWorkspace, gSpeechInput, gSpeedLabel, gLoad
   if gApp.worker is void then
     if not _speechActive() then
       gInference.images.releaseIdle()
@@ -4599,6 +4913,7 @@ function _poll()
   end for
   if gApp.worker.IsAlive() then return end if
   gApp.worker.Join()
+  if gLoad.active and gLoad.worker is void then gLoad.active = false _layout() InvalidateRect(gApp.hwnd, 0, false) end if
   workerStatus = gApp.worker.Status()
   gApp.worker.Close()
   if turn.stopSignal is not void then turn.stopSignal.close() end if
@@ -4656,6 +4971,13 @@ function _poll()
     else if turn.readDuring and status == "Antwort vorgelesen" and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
       fs.writeAllText(gApp.smokeOutput, "live read ok")
     else fs.writeAllText(gApp.smokeOutput, "live read failed · " + str(status)) end if
+    DestroyWindow(gApp.hwnd)
+    return
+  end if
+  if gApp.smokeMode == "--smoke-turn-load" then
+    result = "turn load failed"
+    if gApp.conversation is not void and gLoad.percent > 0 and not gLoad.active and strings.contains(_readText(gApp.transcriptEdit), "OK") then result = "turn load ok" end if
+    fs.writeAllText(gApp.smokeOutput, result)
     DestroyWindow(gApp.hwnd)
     return
   end if
@@ -4958,8 +5280,9 @@ end function
 
 function _command(id)
   global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
-  global gSpeechInput
+  global gSpeechInput, gLoad
   if id == 0 then return end if
+  if gLoad.active and not (id == ID_STOP and gLoad.worker is void) and id != ID_DRAWER and id != ID_DRAWER_CLOSE and id != ID_RESOURCES_TAB and id != ID_GENERAL_TAB and id != ID_MODEL_TAB and id != ID_TUNING_TAB and id != ID_HUB_TAB and id != ID_RIGHTS_TAB then return end if
   if id == ID_DICTATE or id == ID_VOICE_CHAT then
     result = void
     if not _speechActive() then result = try(_startSpeech(id == ID_VOICE_CHAT))
@@ -5052,6 +5375,7 @@ function _command(id)
   if id == ID_MODEL_TAB or id == ID_PROFILE_BASIC then _selectDrawerPage(1) return end if
   if id == ID_TUNING_TAB then _selectDrawerPage(2) return end if
   if id == ID_GENERAL_TAB then _selectDrawerPage(5) return end if
+  if id == ID_RESOURCES_TAB then _selectDrawerPage(9) return end if
   if id == ID_RIGHTS_TAB or id == ID_TOOL_RULES_TAB then _selectDrawerPage(6) return end if
   if id == ID_MODULES_TAB then _selectDrawerPage(7) return end if
   if id == ID_HUB_TAB then _selectDrawerPage(3) return end if
@@ -5274,16 +5598,21 @@ function _wndproc(hwnd, message, wParam, lParam)
     return 0
   end if
   if message == WM_TIMER then
+    _pollModelLoad()
     _pollHub()
     if not gApp.closing or gApp.worker is not void then _poll() end if
     if _speechActive() then _pollSpeech() end if
     if gInference.running is not void or gApp.spinnerFrame >= 0 then _updateGenerationUi(clock.ticks()) end if
+    if gLayout.drawerOpen and gLayout.drawerPage == 9 and clock.ticks() - gResources.lastRefresh >= 1000 then _refreshResources() end if
     return 0
   end if
   if message == WM_CLOSE then
     gInference.pending.clear()
     if gSpeechInput.recorder is not void then result = try(_cancelSpeech()) end if
-    if gApp.worker is not void then
+    if gLoad.active then
+      gApp.closing = true
+      _status("Beenden nach Modell-Laden ...")
+    else if gApp.worker is not void then
       gApp.closing = true
       _cancelRunning()
       if gHub.downloading then gHub.worker.Stop() end if
@@ -5331,7 +5660,7 @@ function _profileForLaunch(settings)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring
+  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring, gLoad, gResources
   global gSpeechInput
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
@@ -5374,6 +5703,11 @@ function main(args)
     else if args[0] == "--smoke-appdata" then
       if len(args) != 3 then return 2 end if
       smokeMode = "--smoke-appdata"
+      settings.modelPath = args[1]
+      smokeOutput = args[2]
+    else if args[0] == "--smoke-load" or args[0] == "--smoke-turn-load" then
+      if len(args) != 3 then return 2 end if
+      smokeMode = args[0]
       settings.modelPath = args[1]
       smokeOutput = args[2]
     else if args[0] == "--smoke-layout" then
@@ -5423,6 +5757,8 @@ function main(args)
   gLayout = UiLayout(false, false, 930, [], 0, 5, 0, 0, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "", 0, "", "", "", false, void, void)
   gCatalog = CatalogControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], [], void, false, hub.HUGGING_FACE)
+  gLoad = LoadState(void, void, false, 0, "", "", 0, 0, void)
+  gResources = ResourceControls(0, 0, 0, 0)
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gPrompt = PromptControls(0, 0)
   gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [], 0)
@@ -5455,7 +5791,7 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
-  gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0, -1)
+  gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0, -1, 0)
   gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1, void)
   name = _wideAscii("MiniLLMGuiWindow")
   definition = bytes(72, 0)
@@ -5608,7 +5944,14 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
-    if smokeMode == "--smoke-generate" then
+    if smokeMode == "--smoke-turn-load" then
+      SetWindowTextW(gApp.inputEdit, "Antworte nur mit OK.")
+      _send()
+      if gApp.worker is void then fs.writeAllText(smokeOutput, "turn did not start") DestroyWindow(hwnd) return 1 end if
+    else if smokeMode == "--smoke-load" then
+      _loadModel()
+      if not gLoad.active then fs.writeAllText(smokeOutput, "load did not start") DestroyWindow(hwnd) return 1 end if
+    else if smokeMode == "--smoke-generate" then
       index = len(gProfiles.entries)
       for each model in generation.catalog()
         if model.key == smokeMediaPath then break end if
