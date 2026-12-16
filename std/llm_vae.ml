@@ -194,12 +194,12 @@ function _pixels(g, w, h, latents, flux)
   return g.read(x, size * 3 + height)
 end function
 
-function decode(g, job, latents)
+function decodePixels(g, job, latents)
   width = job.width
   height = job.height
   flux = job.model.isFlux()
   if width * height <= 1048576 then
-    return generatedMedia.png(width, height, _pixels(g, width, height, latents, flux))
+    return _pixels(g, width, height, latents, flux)
   end if
   // Decode larger canvases in overlapping tiles. Discard a 128-pixel
   // border at interior edges so convolutions see the neighbouring patches.
@@ -229,5 +229,11 @@ function decode(g, job, latents)
     end while
     y = y + 768
   end while
-  return generatedMedia.png(width, height, pixels)
+  return pixels
+end function
+
+function decode(g, job, latents)
+  pixels = try(decodePixels(g, job, latents))
+  if typeof(pixels) == "error" then return pixels end if
+  return generatedMedia.png(job.width, job.height, pixels)
 end function

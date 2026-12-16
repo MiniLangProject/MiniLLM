@@ -28,7 +28,8 @@ function _usage()
   print "       MiniLLCli --check-generators"
   print "       MiniLLCli --generate sd35|sd35-int8|flux3|flux3-int8|drama3 --prompt TEXT --output FILE.png|FILE.wav"
   print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
-  print "       Images: [--width N] [--height N] [--steps N] [--count N]  Speech: [--cpu-expert-layers N] [--prompt MORE_TEXT]..."
+  print "       Images: [--width N] [--height N] [--steps N] [--mosaic-columns 1..4] [--mosaic-rows 1..4] [--count N]"
+  print "       Speech: [--cpu-expert-layers N] [--prompt MORE_TEXT]..."
   print "       Add --play for live speech playback. Voices: --voice 1|2|3|random"
   print "       MiniLLCli --transcribe FILE --model ASR.gguf --projector AUDIO.gguf [--backend auto|vulkan|cuda|opencl]"
   print "       MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
@@ -94,6 +95,8 @@ function _generate(args)
     else if image and option == "--width" then job.width = toNumber(value)
     else if image and option == "--height" then job.height = toNumber(value)
     else if image and option == "--steps" then job.steps = toNumber(value)
+    else if image and option == "--mosaic-columns" then job.mosaicColumns = toNumber(value)
+    else if image and option == "--mosaic-rows" then job.mosaicRows = toNumber(value)
     else if image and option == "--count" then count = toNumber(value)
     else if not image and option == "--voice" then job.voice = value
     else if not image and option == "--cpu-expert-layers" then job.cpuExpertLayers = toNumber(value)

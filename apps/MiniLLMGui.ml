@@ -6,6 +6,8 @@ import std.llm_model_profiles as profiles
 import std.llm_remote as remote
 import std.uuid as uuid
 import std.llm_backend as backends
+import std.llm_gguf as gguf
+import std.llm_loaders as loaders
 import std.concurrent.channel as channels
 import std.threading as threads
 import std.ds.list as list
@@ -241,6 +243,11 @@ const ID_ASR_MODEL = 279
 const ID_ASR_PROJECTOR = 280
 const ID_ASR_ENGINE = 281
 const ID_RESOURCES_TAB = 282
+const ID_IMAGE_WIDTH = 283
+const ID_IMAGE_HEIGHT = 284
+const ID_MOSAIC = 285
+const ID_MOSAIC_COLUMNS = 286
+const ID_MOSAIC_ROWS = 287
 const MENU_CHAT_OPEN = 301
 const MENU_CHAT_RENAME = 302
 const MENU_CHAT_EXPORT = 303
@@ -626,6 +633,17 @@ struct LoadProgress
   end function
 end struct
 
+struct MosaicProgress
+  events
+
+  function tile(done, total)
+    label = "Mosaik · Kachel " + str(done + 1) + "/" + str(total) + " wird erzeugt"
+    if done < 0 then label = "Mosaik · Basisbild wird erzeugt" end if
+    if done == total then label = "Mosaik · alle Kacheln fertig" end if
+    this.events.Send(chat.AgentEvent("mosaic-progress", label, void, void, done))
+  end function
+end struct
+
 struct ResourceControls
   navButton
   summary
@@ -675,6 +693,22 @@ gInference = void
 gOpenResult = 0
 gOutputFolder = 0
 gLiveSpeech = 0
+gImageWidthLabel = 0
+gImageHeightLabel = 0
+gImageWidthEdit = 0
+gImageHeightEdit = 0
+gMosaicCheck = 0
+gMosaicColumnsLabel = 0
+gMosaicRowsLabel = 0
+gMosaicColumnsEdit = 0
+gMosaicRowsEdit = 0
+gMosaicSummary = 0
+gImageKey = ""
+gImageSizes = void
+gChatModelIds = []
+gGeneratorChecked = false
+gGeneratorReady = false
+gGeneratorInt8 = false
 gReadLast = 0
 gVoice = 0
 gReadReplies = 0
@@ -877,7 +911,9 @@ function _paint()
     chatWidth = mainRight - 247 - 56
     chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
     SelectObject(hdc, gSkin.inputBrush)
-    RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
+    composerOffset = COMPOSER_TOP_OFFSET
+    if generator is not void and generator.extension == ".png" then composerOffset = 220 end if
+    RoundRect(hdc, chatLeft, height - composerOffset, chatLeft + chatWidth, height - 55, 22, 22)
   end if
   if gLoad is not void and gLoad.active then
     text = gLoad.name + " · " + gLoad.label + " · " + str(gLoad.percent) + " %"
@@ -1714,6 +1750,7 @@ function _newChat()
   gWorkspace.activeChatId = ""
   persisted = try(gWorkspace.save())
   if typeof(persisted) == "error" then gWorkspace.activeChatId = previous return persisted end if
+  _refreshProfiles()
   return _clearChatView()
 end function
 
@@ -2148,7 +2185,8 @@ end function
 
 function _buildControls(hwnd)
   global gVoice, gReadReplies, gReadDuring, gSpeechInput
-  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit
+  global gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary
   global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gResources, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
   gApp.hwnd = hwnd
   gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
@@ -2178,6 +2216,22 @@ function _buildControls(hwnd)
   gLiveSpeech = _control("BUTTON", "Live vorlesen", WS_TABSTOP | 0x3, 578, 710, 156, 30, 0)
   SendMessageW(gLiveSpeech, BM_SETCHECK, 1, 0)
   ShowWindow(gLiveSpeech, 0)
+  gImageWidthLabel = _control("STATIC", "Breite", 0, 578, 717, 45, 20, 0)
+  gImageWidthEdit = _control("EDIT", "", WS_TABSTOP | WS_BORDER | 0x2000, 624, 710, 60, 30, ID_IMAGE_WIDTH)
+  gImageHeightLabel = _control("STATIC", "Höhe", 0, 691, 717, 42, 20, 0)
+  gImageHeightEdit = _control("EDIT", "", WS_TABSTOP | WS_BORDER | 0x2000, 736, 710, 60, 30, ID_IMAGE_HEIGHT)
+  for each control in [gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit]
+    ShowWindow(control, 0)
+  end for
+  gMosaicCheck = _control("BUTTON", "Mosaik", WS_TABSTOP | 0x3, 300, 674, 98, 28, ID_MOSAIC)
+  gMosaicColumnsLabel = _control("STATIC", "Spalten", 0, 406, 680, 54, 20, 0)
+  gMosaicColumnsEdit = _control("EDIT", "2", WS_TABSTOP | WS_BORDER | 0x2000, 462, 674, 46, 28, ID_MOSAIC_COLUMNS)
+  gMosaicRowsLabel = _control("STATIC", "Zeilen", 0, 520, 680, 50, 20, 0)
+  gMosaicRowsEdit = _control("EDIT", "2", WS_TABSTOP | WS_BORDER | 0x2000, 572, 674, 46, 28, ID_MOSAIC_ROWS)
+  gMosaicSummary = _control("STATIC", "", 0, 636, 680, 220, 20, 0)
+  for each control in [gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary]
+    ShowWindow(control, 0)
+  end for
   gReadLast = _control("BUTTON", "Vorlesen", WS_TABSTOP | BS_OWNERDRAW, 578, 710, 106, 30, ID_READ_LAST)
   gSpeechInput.dictate = _control("BUTTON", "Diktieren", WS_TABSTOP | BS_OWNERDRAW, 617, 710, 85, 30, ID_DICTATE)
   gSpeechInput.voiceChat = _control("BUTTON", "Sprachchat", WS_TABSTOP | BS_OWNERDRAW, 710, 710, 96, 30, ID_VOICE_CHAT)
@@ -2411,7 +2465,8 @@ function _buildControls(hwnd)
 end function
 
 function _layout()
-  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit
+  global gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary
   global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog, gLoad, gResources
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
@@ -2423,7 +2478,10 @@ function _layout()
   mainRight = width
   contentWidth = mainRight - 247 - 56
   contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
-  composerTop = height - COMPOSER_TOP_OFFSET
+  composerOffset = COMPOSER_TOP_OFFSET
+  generator = _selectedGenerator()
+  if generator is not void and generator.extension == ".png" then composerOffset = 220 end if
+  composerTop = height - composerOffset
   transcriptBottom = composerTop - 16
   attached = not gLayout.drawerOpen and (gApp.mediaPath != "" or gApp.filePath != "")
   if attached then
@@ -2451,6 +2509,16 @@ function _layout()
   MoveWindow(gOpenResult, contentLeft + 16, height - 91, 162, 30, true)
   MoveWindow(gOutputFolder, contentLeft + 186, height - 91, 96, 30, true)
   MoveWindow(gLiveSpeech, contentLeft + 298, height - 91, 156, 30, true)
+  MoveWindow(gImageWidthLabel, contentLeft + 298, height - 84, 45, 20, true)
+  MoveWindow(gImageWidthEdit, contentLeft + 344, height - 91, 60, 30, true)
+  MoveWindow(gImageHeightLabel, contentLeft + 411, height - 84, 42, 20, true)
+  MoveWindow(gImageHeightEdit, contentLeft + 456, height - 91, 60, 30, true)
+  MoveWindow(gMosaicCheck, contentLeft + 16, height - 128, 98, 28, true)
+  MoveWindow(gMosaicColumnsLabel, contentLeft + 122, height - 122, 54, 20, true)
+  MoveWindow(gMosaicColumnsEdit, contentLeft + 178, height - 128, 46, 28, true)
+  MoveWindow(gMosaicRowsLabel, contentLeft + 236, height - 122, 50, 20, true)
+  MoveWindow(gMosaicRowsEdit, contentLeft + 288, height - 128, 46, 28, true)
+  MoveWindow(gMosaicSummary, contentLeft + 352, height - 122, 220, 20, true)
   MoveWindow(gReadLast, contentLeft + 242, height - 91, 75, 30, true)
   MoveWindow(gSpeechInput.dictate, contentLeft + 325, height - 91, 85, 30, true)
   MoveWindow(gSpeechInput.voiceChat, contentLeft + 418, height - 91, 96, 30, true)
@@ -2562,13 +2630,14 @@ function _showDrawerItems()
 end function
 
 function _toggleDrawer()
-  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
+  global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit
+  global gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary
   global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace, gResources
   if not gLayout.drawerOpen then gApp.drawerTranscriptView = _transcriptView() end if
   gLayout.drawerOpen = not gLayout.drawerOpen
   showChat = 5
   if gLayout.drawerOpen then showChat = 0 end if
-  for each control in [gNav.newProjectButton, gNav.projectList, gNav.chatList, gNav.memoryButton, gApp.clearButton, gApp.openButton, gApp.saveButton, gApp.transcriptEdit, gApp.inputEdit, gApp.imageButton, gApp.audioButton, gApp.fileButton, gApp.statusLabel, gSpeedLabel, gApp.sendButton, gApp.stopButton, gProfileUi.chatCombo, gProfileUi.filterEdit]
+  for each control in [gNav.newProjectButton, gNav.projectList, gNav.chatList, gNav.memoryButton, gApp.clearButton, gApp.openButton, gApp.saveButton, gApp.transcriptEdit, gApp.inputEdit, gApp.imageButton, gApp.audioButton, gApp.fileButton, gApp.statusLabel, gSpeedLabel, gApp.sendButton, gApp.stopButton, gProfileUi.chatCombo, gProfileUi.filterEdit, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit, gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary]
     ShowWindow(control, showChat)
   end for
   SetWindowTextW(gLayout.drawerButton, "Einstellungen")
@@ -3168,6 +3237,7 @@ function _handleHubEvent(event)
     projector = event.message
     if event.kind == "partial" then projector = "" end if
     _refreshInstalled()
+    _refreshProfiles()
     profileOpened = gApp.smokeMode == "--smoke-hub" or (gLayout.drawerOpen and (gLayout.drawerPage == 3 or gLayout.drawerPage == 8))
     if profileOpened then _fillLocalProfile(event.path, projector) end if
     if event.kind == "partial" then _settingsStatus("Modell geladen; Projektor fehlgeschlagen: " + event.message)
@@ -3560,6 +3630,78 @@ function _selectedGenerator()
   return _generatorById(gProfileUi.chosenId)
 end function
 
+function _validImageDimension(value)
+  return typeof(value) == "int" and value >= 256 and value <= 2048 and value % 16 == 0
+end function
+
+function _rememberImageSize()
+  global gImageKey, gImageSizes, gImageWidthEdit, gImageHeightEdit, gMosaicCheck, gMosaicColumnsEdit, gMosaicRowsEdit
+  if gImageKey == "" then return end if
+  width = toNumber(strings.trim(_readText(gImageWidthEdit)))
+  height = toNumber(strings.trim(_readText(gImageHeightEdit)))
+  columns = toNumber(strings.trim(_readText(gMosaicColumnsEdit)))
+  rows = toNumber(strings.trim(_readText(gMosaicRowsEdit)))
+  enabled = SendMessageW(gMosaicCheck, BM_GETCHECK, 0, 0) == 1
+  if _validImageDimension(width) and _validImageDimension(height) and typeof(columns) == "int" and columns >= 1 and columns <= 4 and typeof(rows) == "int" and rows >= 1 and rows <= 4 then
+    gImageSizes.set(gImageKey, [width, height, columns, rows, enabled])
+  end if
+end function
+
+function _updateMosaicSummary()
+  global gMosaicCheck, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary, gImageWidthEdit, gImageHeightEdit, gApp
+  if gMosaicSummary == 0 or gImageWidthEdit == 0 or gImageHeightEdit == 0 then return end if
+  enabled = SendMessageW(gMosaicCheck, BM_GETCHECK, 0, 0) == 1
+  EnableWindow(gMosaicColumnsEdit, enabled and not gApp.busy)
+  EnableWindow(gMosaicRowsEdit, enabled and not gApp.busy)
+  if not enabled then SetWindowTextW(gMosaicSummary, "Einzelbild") return end if
+  width = toNumber(strings.trim(_readText(gImageWidthEdit)))
+  height = toNumber(strings.trim(_readText(gImageHeightEdit)))
+  columns = toNumber(strings.trim(_readText(gMosaicColumnsEdit)))
+  rows = toNumber(strings.trim(_readText(gMosaicRowsEdit)))
+  if not _validImageDimension(width) or not _validImageDimension(height) or typeof(columns) != "int" or typeof(rows) != "int" or columns < 1 or columns > 4 or rows < 1 or rows > 4 then
+    SetWindowTextW(gMosaicSummary, "Größe oder Kachelzahl ungültig")
+    return
+  end if
+  finalWidth = width * columns - (columns - 1) * 64
+  finalHeight = height * rows - (rows - 1) * 64
+  if finalWidth * finalHeight > 24000000 then SetWindowTextW(gMosaicSummary, "Mosaik zu groß")
+  else SetWindowTextW(gMosaicSummary, "Gesamt: " + str(finalWidth) + " × " + str(finalHeight)) end if
+end function
+
+function _syncImageControls(generator)
+  global gApp, gImageKey, gImageSizes, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit
+  global gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary
+  show = generator is not void and generator.extension == ".png"
+  if show and generator.key != gImageKey then
+    _rememberImageSize()
+    size = gImageSizes.get(generator.key)
+    if size is void then
+      size = [1024, 1024, 2, 2, false]
+      if generator.key == "flux3" then size = [512, 512, 2, 2, false] end if
+    end if
+    SetWindowTextW(gImageWidthEdit, str(size[0]))
+    SetWindowTextW(gImageHeightEdit, str(size[1]))
+    SetWindowTextW(gMosaicColumnsEdit, str(size[2]))
+    SetWindowTextW(gMosaicRowsEdit, str(size[3]))
+    checked = 0
+    if size[4] then checked = 1 end if
+    SendMessageW(gMosaicCheck, BM_SETCHECK, checked, 0)
+    gImageKey = generator.key
+  else if not show then
+    _rememberImageSize()
+    gImageKey = ""
+  end if
+  visible = 0
+  if show then visible = 5 end if
+  for each control in [gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit, gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary]
+    ShowWindow(control, visible)
+  end for
+  EnableWindow(gImageWidthEdit, not gApp.busy)
+  EnableWindow(gImageHeightEdit, not gApp.busy)
+  EnableWindow(gMosaicCheck, not gApp.busy)
+  if show then _updateMosaicSummary() end if
+end function
+
 function _syncComposer()
   global gApp, gLayout, gWorkspace, gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   if gLayout.drawerOpen or gOpenResult == 0 then return end if
@@ -3592,6 +3734,7 @@ function _syncComposer()
   EnableWindow(gSpeechInput.voiceChat, not gApp.busy or (recording and gSpeechInput.voiceTurn))
   ShowWindow(gOpenResult, resultsVisible)
   ShowWindow(gOutputFolder, resultsVisible)
+  _syncImageControls(generator)
   if generator is not void and generator.key == "drama3" then
     EnableWindow(gLiveSpeech, not gApp.busy)
     ShowWindow(gLiveSpeech, 5)
@@ -3607,7 +3750,7 @@ function _generatedDirectory()
 end function
 
 function _generatorJob(generator, text)
-  global gApp, gWorkspace
+  global gApp, gWorkspace, gImageWidthEdit, gImageHeightEdit, gImageSizes, gMosaicCheck, gMosaicColumnsEdit, gMosaicRowsEdit
   if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, "Bitte wähle für Anhänge ein Chatmodell.") end if
   missing = generator.missing(generation.directory())
   if missing != "" then return error(1785, "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing) end if
@@ -3616,10 +3759,22 @@ function _generatorJob(generator, text)
   name = generator.key + "-" + uuid.v4() + generator.extension
   job = generation.Request.create(generator.key, text, paths.join(folder, name))
   if generator.key == "drama3" then job.voice = gWorkspace.speechVoice end if
-  if generator.key == "flux3" then
-    job.width = 512
-    job.height = 512
-    job.steps = 8
+  if generator.extension == ".png" then
+    width = toNumber(strings.trim(_readText(gImageWidthEdit)))
+    height = toNumber(strings.trim(_readText(gImageHeightEdit)))
+    if not _validImageDimension(width) or not _validImageDimension(height) then return error(1785, "Bildgröße: Breite und Höhe müssen Vielfache von 16 zwischen 256 und 2048 sein.") end if
+    job.width = width
+    job.height = height
+    enabled = SendMessageW(gMosaicCheck, BM_GETCHECK, 0, 0) == 1
+    columns = toNumber(strings.trim(_readText(gMosaicColumnsEdit)))
+    rows = toNumber(strings.trim(_readText(gMosaicRowsEdit)))
+    if enabled then
+      if typeof(columns) != "int" or typeof(rows) != "int" or columns < 1 or columns > 4 or rows < 1 or rows > 4 then return error(1785, "Mosaik: Spalten und Zeilen müssen zwischen 1 und 4 liegen.") end if
+      job.mosaicColumns = columns
+      job.mosaicRows = rows
+    end if
+    if typeof(columns) == "int" and typeof(rows) == "int" then gImageSizes.set(generator.key, [width, height, columns, rows, enabled]) end if
+    if generator.key == "flux3" then job.steps = 8 end if
   end if
   if gApp.smokeMode == "--smoke-generate" then
     job.seed = 23
@@ -3629,6 +3784,7 @@ function _generatorJob(generator, text)
       job.steps = 8
     end if
   end if
+  if gApp.smokeMode == "--smoke-generate-mosaic" then job.seed = 23 job.steps = 4 end if
   valid = try(job.validate())
   if typeof(valid) == "error" then return valid end if
   return job
@@ -3990,7 +4146,9 @@ function _worker(request)
     if turn.readParts is not void then return _readWorker(turn, events) end if
     audio = void
     if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
-    result = try(turn.generator.runWithOutput(gInference.images, audio, turn.stopSignal))
+    progress = void
+    if turn.generator.mosaicColumns > 1 or turn.generator.mosaicRows > 1 then progress = MosaicProgress(events) end if
+    result = try(turn.generator.runWithProgress(gInference.images, audio, turn.stopSignal, progress))
     finishedAt = clock.ticks()
     warning = ""
     if audio is not void then
@@ -4498,10 +4656,11 @@ function _pollSpeech()
 end function
 
 function _defaultModelId()
-  global gProfiles, gProfileUi
-  if _generatorById(gProfileUi.chosenId) is not void then return gProfileUi.chosenId end if
-  if gProfiles.find(gProfileUi.chosenId) is not void then return gProfileUi.chosenId end if
-  return gProfiles.defaultId
+  global gProfiles, gProfileUi, gChatModelIds
+  if _chatOptionIndex(gProfileUi.chosenId) >= 0 then return gProfileUi.chosenId end if
+  if _chatOptionIndex(gProfiles.defaultId) >= 0 then return gProfiles.defaultId end if
+  if len(gChatModelIds) > 0 then return gChatModelIds[0] end if
+  return ""
 end function
 
 function _chatModel(id)
@@ -4523,33 +4682,81 @@ function _chatModel(id)
 end function
 
 function _syncChatModel()
-  global gProfiles, gProfileUi, gWorkspace
+  global gProfileUi, gWorkspace
   if gProfileUi.chatCombo == 0 then return end if
   record = gWorkspace.findChat(gWorkspace.activeChatId)
-  selected = _chatModel(gWorkspace.activeChatId)
-  index = -1
-  if selected is not void and len(gProfiles.entries) > 0 then
-    for i = 0 to len(gProfiles.entries) - 1
-      if gProfiles.entries[i].id == selected.id then index = i break end if
-    end for
+  selectedId = _defaultModelId()
+  if record is not void then
+    selectedId = record.modelId
+    if selectedId == "" then
+      selected = _chatModel(gWorkspace.activeChatId)
+      if selected is not void then selectedId = selected.id end if
+    end if
   end if
-  generator = _selectedGenerator()
-  if generator is not void then
-    index = len(gProfiles.entries)
-    for each model in generation.catalog()
-      if model.key == generator.key then break end if
-      index += 1
-    end for
-  end if
+  index = _chatOptionIndex(selectedId)
   SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
   EnableWindow(gProfileUi.chatCombo, record is void)
   _syncComposer()
+  _layout()
+end function
+
+function _chatOptionIndex(id)
+  global gChatModelIds
+  if len(gChatModelIds) > 0 then
+    for i = 0 to len(gChatModelIds) - 1
+      if gChatModelIds[i] == id then return i end if
+    end for
+  end if
+  return -1
+end function
+
+function _ggufReady(path, requireModel = false)
+  if not fs.isFile(path) then return false end if
+  file = try(gguf.open(path))
+  if typeof(file) == "error" then return false end if
+  supported = true
+  if requireModel then
+    loader = try(loaders.find(file))
+    supported = typeof(loader) != "error" and loader is not void
+  end if
+  closed = try(file.close())
+  return supported and typeof(closed) != "error"
+end function
+
+function _profileSelectable(profile)
+  settings = profile.settings
+  if settings.remoteEndpoint != "" then
+    endpoint = try(remote.endpoint(settings.remoteEndpoint))
+    return typeof(endpoint) != "error" and settings.remoteModel != ""
+  end if
+  if not _ggufReady(settings.modelPath, true) then return false end if
+  if settings.projectorPath != "" and not _ggufReady(settings.projectorPath) then return false end if
+  gpu = backends.availableGpu()
+  if settings.backend != "auto" and settings.backend != "cpu" and settings.backend != gpu then return false end if
+  if settings.backend == "auto" and gpu == "" and (settings.requireGpu or settings.gpuLayers > 0) then return false end if
+  if settings.projectorPath != "" and (gpu == "" or settings.backend == "cpu" or settings.gpuLayers == 0) then return false end if
+  return true
+end function
+
+function _generatorSelectable(model)
+  global gGeneratorChecked, gGeneratorReady, gGeneratorInt8
+  if not generation.available() then return false end if
+  if not gGeneratorChecked then
+    gGeneratorChecked = true
+    result = try(generation.checkDevice())
+    gGeneratorReady = typeof(result) == "string"
+    gGeneratorInt8 = false
+    if gGeneratorReady then gGeneratorInt8 = strings.contains(result, "NVIDIA Tensor Cores") end if
+  end if
+  if not gGeneratorReady or (model.usesInt8() and not gGeneratorInt8) then return false end if
+  return model.missing(generation.directory()) == ""
 end function
 
 function _refreshProfiles()
-  global gProfiles, gProfileUi
+  global gProfiles, gProfileUi, gChatModelIds
   SendMessageW(gProfileUi.listBox, LB_RESETCONTENT, 0, 0)
   SendMessageW(gProfileUi.chatCombo, CB_RESETCONTENT, 0, 0)
+  gChatModelIds = []
   selected = -1
   index = 0
   for each profile in gProfiles.entries
@@ -4558,17 +4765,22 @@ function _refreshProfiles()
     label = profile.name + suffix
     if profile.id == gProfiles.defaultId then label = "★ " + label end if
     SendMessageTextW(gProfileUi.listBox, LB_ADDSTRING, 0, label)
-    SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, profile.name)
+    if _profileSelectable(profile) then
+      SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, profile.name)
+      gChatModelIds = gChatModelIds + [profile.id]
+    end if
     if profile.id == gProfileUi.editingId then selected = index end if
     index += 1
   end for
   for each model in generation.catalog()
-    if not generation.available() then break end if
+    if not _generatorSelectable(model) then continue end if
     label = model.name
     if model.key == "sd35" then label = "Stable Diffusion 3.5" end if
     if model.key == "sd35-int8" then label = "SD 3.5 Medium INT8" end if
     SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, label)
+    gChatModelIds = gChatModelIds + ["generator:" + model.key]
   end for
+  if _chatOptionIndex(gProfileUi.chosenId) < 0 then gProfileUi.chosenId = _defaultModelId() end if
   SendMessageW(gProfileUi.listBox, LB_SETCURSEL, selected, 0)
   _syncChatModel()
 end function
@@ -4674,6 +4886,7 @@ function _activeModelSettings()
   global gWorkspace
   profile = _chatModel(gWorkspace.activeChatId)
   if profile is void then return error(1784, "Für diesen Chat fehlt ein passendes Modellprofil. Lege es in den Einstellungen an.") end if
+  if not _profileSelectable(profile) then return error(1784, "Dieses Modellprofil ist derzeit nicht ausführbar. Prüfe Modell, Projektor und Backend in den Einstellungen.") end if
   return cfg.Settings.fromJson(profile.settings.toJson())
 end function
 
@@ -4828,6 +5041,11 @@ end function
 
 function _receiveTurnEvent(turn, event)
   global gWorkspace, gInference, gLayout, gLoad, gApp
+  if event.kind == "mosaic-progress" then
+    turn.audioStatus = event.text
+    if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then _status(event.text) end if
+    return
+  end if
   if event.kind == "model-load" then
     if gLoad.active and gLoad.worker is void then
       gLoad.percent = event.response
@@ -5015,6 +5233,18 @@ function _poll()
     return
   end if
   if gApp.smokeOutput != "" then
+    if gApp.smokeMode == "--smoke-generate-mosaic" then
+      result = "mosaic gui failed"
+      if tail is not void and tail.kind == "generated" and turn.generator.mosaicColumns == 2 and turn.generator.mosaicRows == 2 and turn.audioStatus == "Mosaik · alle Kacheln fertig" then
+        data = try(fs.readAllBytes(tail.text))
+        if typeof(data) != "error" then
+          if len(data) > 24 and rawbytes.readU32BE(data, 16) == 448 and rawbytes.readU32BE(data, 20) == 448 then result = "mosaic gui ok" end if
+        end if
+      end if
+      fs.writeAllText(gApp.smokeOutput, result)
+      DestroyWindow(gApp.hwnd)
+      return
+    end if
     if gApp.smokeMode == "--smoke-generate" and tail is not void and tail.kind == "generated" then
       _showHistory()
       if not strings.contains(gApp.transcript, tail.text) then gApp.transcript = "Generator history failed" end if
@@ -5280,7 +5510,7 @@ end function
 
 function _command(id)
   global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
-  global gSpeechInput, gLoad
+  global gSpeechInput, gLoad, gChatModelIds
   if id == 0 then return end if
   if gLoad.active and not (id == ID_STOP and gLoad.worker is void) and id != ID_DRAWER and id != ID_DRAWER_CLOSE and id != ID_RESOURCES_TAB and id != ID_GENERAL_TAB and id != ID_MODEL_TAB and id != ID_TUNING_TAB and id != ID_HUB_TAB and id != ID_RIGHTS_TAB then return end if
   if id == ID_DICTATE or id == ID_VOICE_CHAT then
@@ -5459,14 +5689,16 @@ function _command(id)
   end if
   if id == ID_CHAT_MODEL then
     index = SendMessageW(gProfileUi.chatCombo, CB_GETCURSEL, 0, 0)
-    if index < 0 or gWorkspace.activeChatId != "" then return end if
-    if index < len(gProfiles.entries) then
-      gProfileUi.chosenId = gProfiles.entries[index].id
+    if index < 0 or index >= len(gChatModelIds) or gWorkspace.activeChatId != "" then return end if
+    choice = gChatModelIds[index]
+    generator = _generatorById(choice)
+    if generator is void then
+      profile = gProfiles.find(choice)
+      if profile is void or not _profileSelectable(profile) then _refreshProfiles() return end if
+      gProfileUi.chosenId = choice
       _status("Chat bereit")
     else
-      models = generation.catalog()
-      index -= len(gProfiles.entries)
-      if index >= len(models) then return end if
+      if not _generatorSelectable(generator) then _refreshProfiles() return end if
       if gApp.mediaPath != "" or gApp.filePath != "" then
         if MessageBoxW(gApp.hwnd, "Dieser Generator nutzt nur Text. Anhang aus dem Entwurf entfernen?", "Generator auswählen", 0x124) != 6 then
           _syncChatModel()
@@ -5476,15 +5708,15 @@ function _command(id)
         gApp.filePath = ""
         _updatePendingLabel()
       end if
-      generator = models[index]
-      gProfileUi.chosenId = "generator:" + generator.key
-      if generator.missing(generation.directory()) == "" then _status(generator.name + " · Lokal bereit")
-      else _status("Einrichten mit scripts/windows/setup-generators.ps1 -Model " + generator.key) end if
+      gProfileUi.chosenId = choice
+      _status(generator.name + " · Lokal bereit")
     end if
     _syncComposer()
+    _layout()
     InvalidateRect(gApp.hwnd, 0, false)
     return
   end if
+  if id == ID_MOSAIC then _updateMosaicSummary() return end if
   if id == ID_OPEN_RESULT or id == ID_OUTPUT_FOLDER then _openGenerated(id == ID_OPEN_RESULT) return end if
   if id == ID_LOAD_MODEL then
     standard = SendMessageW(gProfileUi.defaultCheck, BM_GETCHECK, 0, 0) == 1 and gProfileUi.editingId != gProfiles.defaultId
@@ -5588,9 +5820,14 @@ function _wndproc(hwnd, message, wParam, lParam)
     notification = (wParam >> 16) & 0xFFFF
     if id == ID_HUB_REPO or id == ID_HUB_FILE or id == ID_HUB_PROJECTOR then
       if notification == EN_CHANGE then _invalidateHubPreview() end if
+    else if id == ID_IMAGE_WIDTH or id == ID_IMAGE_HEIGHT or id == ID_MOSAIC_COLUMNS or id == ID_MOSAIC_ROWS then
+      if notification == EN_CHANGE then _updateMosaicSummary() end if
     else if id == ID_CHAT_FILTER then
       if notification == EN_CHANGE then _refreshSidebar() end if
-    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
+    else if id == ID_CHAT_MODEL then
+      if notification == 7 then _refreshProfiles()
+      else if notification == 1 then _command(id) end if
+    else if id == ID_PROFILE_KIND or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
       if notification == 1 then _command(id) end if
     else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
       if notification == 1 then _command(id) end if
@@ -5661,7 +5898,7 @@ end function
 
 function main(args)
   global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring, gLoad, gResources
-  global gSpeechInput
+  global gSpeechInput, gChatModelIds, gGeneratorChecked, gGeneratorReady, gGeneratorInt8, gImageSizes, gImageKey
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -5681,7 +5918,7 @@ function main(args)
       if len(args) != 2 then return 2 end if
       smokeMode = args[0]
       smokeOutput = args[1]
-    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" then
+    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" or args[0] == "--smoke-generate-mosaic" then
       if len(args) != 3 and not (len(args) == 4 and args[0] == "--smoke-generate" and args[1] == "drama3" and args[3] == "--play") then return 2 end if
       smokeMode = args[0]
       smokeMediaPath = args[1]
@@ -5706,6 +5943,11 @@ function main(args)
       settings.modelPath = args[1]
       smokeOutput = args[2]
     else if args[0] == "--smoke-load" or args[0] == "--smoke-turn-load" then
+      if len(args) != 3 then return 2 end if
+      smokeMode = args[0]
+      settings.modelPath = args[1]
+      smokeOutput = args[2]
+    else if args[0] == "--smoke-generator-options" then
       if len(args) != 3 then return 2 end if
       smokeMode = args[0]
       settings.modelPath = args[1]
@@ -5759,6 +6001,12 @@ function main(args)
   gCatalog = CatalogControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], [], void, false, hub.HUGGING_FACE)
   gLoad = LoadState(void, void, false, 0, "", "", 0, 0, void)
   gResources = ResourceControls(0, 0, 0, 0)
+  gChatModelIds = []
+  gGeneratorChecked = false
+  gGeneratorReady = false
+  gGeneratorInt8 = false
+  gImageSizes = map.HashMap.new()
+  gImageKey = ""
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
   gPrompt = PromptControls(0, 0)
   gAccess = AccessControls(0, 0, [], 0, 0, 0, 0, 0, 0, 0, 0, [], 0)
@@ -5944,6 +6192,40 @@ function main(args)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
     end if
+    if smokeMode == "--smoke-generator-options" then
+      missing = cfg.Settings.defaults(paths.join(gWorkspace.root, "missing.gguf"))
+      gProfiles.entries = gProfiles.entries + [profiles.ModelProfile("missing", "Fehlendes Modell", missing)]
+      _refreshProfiles()
+      filtered = _chatOptionIndex("legacy") >= 0 and _chatOptionIndex("missing") < 0 and _chatOptionIndex("generator:flux3") >= 0 and _chatOptionIndex("generator:sd35") < 0
+      index = _chatOptionIndex("generator:flux3")
+      if index >= 0 then SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0) _command(ID_CHAT_MODEL) end if
+      visible = IsWindowVisible(gImageWidthEdit) and IsWindowVisible(gImageHeightEdit) and _readText(gImageWidthEdit) == "512" and _readText(gImageHeightEdit) == "512"
+      SetWindowTextW(gImageWidthEdit, "768")
+      SetWindowTextW(gImageHeightEdit, "512")
+      job = try(_generatorJob(generation.find("flux3"), "A red fox"))
+      valid = false
+      if typeof(job) != "error" then valid = job.width == 768 and job.height == 512 end if
+      index = _chatOptionIndex("legacy")
+      if index >= 0 then SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0) _command(ID_CHAT_MODEL) end if
+      index = _chatOptionIndex("generator:flux3")
+      if index >= 0 then SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0) _command(ID_CHAT_MODEL) end if
+      remembered = _readText(gImageWidthEdit) == "768" and _readText(gImageHeightEdit) == "512"
+      SetWindowTextW(gImageWidthEdit, "256")
+      SetWindowTextW(gImageHeightEdit, "256")
+      SendMessageW(gMosaicCheck, BM_SETCHECK, 1, 0)
+      _command(ID_MOSAIC)
+      mosaic = try(_generatorJob(generation.find("flux3"), "A red fox"))
+      mosaicValid = false
+      if typeof(mosaic) != "error" then mosaicValid = mosaic.mosaicColumns == 2 and mosaic.mosaicRows == 2 and _readText(gMosaicSummary) == "Gesamt: 448 × 448" end if
+      SetWindowTextW(gImageWidthEdit, "513")
+      invalid = try(_generatorJob(generation.find("flux3"), "A red fox"))
+      rejected = typeof(invalid) == "error"
+      result = "generator options failed"
+      if filtered and visible and valid and remembered and mosaicValid and rejected then result = "generator options ok" end if
+      fs.writeAllText(smokeOutput, result)
+      DestroyWindow(hwnd)
+      if result == "generator options ok" then return 0 else return 1 end if
+    end if
     if smokeMode == "--smoke-turn-load" then
       SetWindowTextW(gApp.inputEdit, "Antworte nur mit OK.")
       _send()
@@ -5951,13 +6233,9 @@ function main(args)
     else if smokeMode == "--smoke-load" then
       _loadModel()
       if not gLoad.active then fs.writeAllText(smokeOutput, "load did not start") DestroyWindow(hwnd) return 1 end if
-    else if smokeMode == "--smoke-generate" then
-      index = len(gProfiles.entries)
-      for each model in generation.catalog()
-        if model.key == smokeMediaPath then break end if
-        index += 1
-      end for
+    else if smokeMode == "--smoke-generate" or smokeMode == "--smoke-generate-mosaic" then
       _newChat()
+      index = _chatOptionIndex("generator:" + smokeMediaPath)
       SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
       _command(ID_CHAT_MODEL)
       if _selectedGenerator() is void or not IsWindowVisible(gOutputFolder) or IsWindowVisible(gApp.imageButton) then DestroyWindow(hwnd) return 1 end if
@@ -5968,6 +6246,12 @@ function main(args)
       end if
       if smokeMediaPath == "drama3" and len(args) == 4 then SetWindowTextW(gApp.inputEdit, "Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.")
       else SetWindowTextW(gApp.inputEdit, "A little red fox in the snow.") end if
+      if smokeMode == "--smoke-generate-mosaic" then
+        SetWindowTextW(gImageWidthEdit, "256")
+        SetWindowTextW(gImageHeightEdit, "256")
+        SendMessageW(gMosaicCheck, BM_SETCHECK, 1, 0)
+        _command(ID_MOSAIC)
+      end if
       _send()
       if gApp.worker is void then DestroyWindow(hwnd) return 1 end if
     else if smokeMode == "--smoke-remote" then
