@@ -63,6 +63,7 @@ end function
 
 function open(path)
   opened = try(_openModel(path))
+  if typeof(opened) == "error" then return opened end if
   return opened[0]
 end function
 
@@ -136,6 +137,7 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", prog
     return error(1793, "requested backend " + requestedBackend + " is unavailable in this build (" + supported + ")")
   end if
   opened = try(_openModel(path, progress))
+  if typeof(opened) == "error" then return opened end if
   model = opened[0]
   loader = opened[1]
   loadedBytes = opened[2]

@@ -19,7 +19,7 @@ $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
-$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '48g')
 if ($CpuOnly) { $Backend = 'CPU' }
 switch ($Backend) {
   'CPU' {

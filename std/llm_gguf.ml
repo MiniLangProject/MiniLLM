@@ -8,7 +8,8 @@ import std.io.file as files
 const GGUF_ERROR = 1790
 const MAX_INDEX_BYTES = 67108864
 // Qwen3.5-9B and Qwen3-14B have vocabulary matrices larger than 512 MiB.
-const MAX_TENSOR_BYTES = 1073741824
+// Qwen3.8-27B has a 248320-token embedding; its Q8_0 matrix is about 1.35 GiB.
+const MAX_TENSOR_BYTES = 4294967296
 const INCOMPLETE_INDEX = "truncated GGUF index or index exceeds 64 MiB"
 
 const TYPE_F32 = 0

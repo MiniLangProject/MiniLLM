@@ -36,6 +36,7 @@ struct Model
     if not backends.valid(backend) then return _error("invalid execution backend") end if
     if backend == "auto" and requireGpu and gpuLayers == 0 then return _error("GPU requested with no GPU layers") end if
     handle = try(engine.openEngine(path, requireGpu, gpuLayers, backend, progress))
+    if typeof(handle) == "error" then return handle end if
     return std.llm.Model(handle, handle.device, handle.gpuBytes, 0, false)
   end function
 
