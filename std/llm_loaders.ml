@@ -6,6 +6,8 @@ import std.llm_gguf as gguf
 import std.ds.hashmap as map
 import std.llm_llama_cpu as llama
 import std.llm_qwen35_cpu as qwen
+import std.llm_lfm2_cpu as lfm2
+import std.llm_llama4_cpu as llama4
 import std.llm_gpt_oss as oss
 import std.llm_tokenizer as tokenizer
 import std.math as math
@@ -51,6 +53,22 @@ function _readAsr(file)
   return qwen.readDenseModel(file, "qwen3vl", true)
 end function
 
+function _readQwen3VlMoe(file)
+  return qwen.readDenseModel(file, "qwen3vlmoe", false)
+end function
+
+function _readQwen3Next(file)
+  return qwen.readModel(file, "qwen3next")
+end function
+
+function _readLfm2(file)
+  return lfm2.readModel(file)
+end function
+
+function _readLlama4(file)
+  return llama4.readModel(file)
+end function
+
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
 function _openImage(path, compute, model)
   if len(model.ropeSections) < 3 then return error(1796, "Qwen model lacks image position metadata") end if
@@ -80,7 +98,11 @@ function registered()
     Loader("qwen3", "Qwen3", void, _readQwen3, graph, false, "", "", "", "", "", void),
     Loader("gpt-oss", "OpenAI gpt-oss", void, oss.readModel, graph, false, "", "", "", "", "", void),
     Loader("qwen35", "Qwen3.5", void, qwen.readModel, graph, true, "image", "clip.projector_type", "clip.has_vision_encoder", "qwen3vl_merger", "clip.vision.projection_dim", image),
-    Loader("qwen3vl", "Qwen3 ASR", _isAsr, _readAsr, graph, false, "audio", "clip.audio.projector_type", "clip.has_audio_encoder", "qwen3a", "clip.audio.projection_dim", audio)
+    Loader("qwen3vl", "Qwen3 ASR", _isAsr, _readAsr, graph, false, "audio", "clip.audio.projector_type", "clip.has_audio_encoder", "qwen3a", "clip.audio.projection_dim", audio),
+    Loader("qwen3vlmoe", "Qwen3-VL MoE", void, _readQwen3VlMoe, void, false, "", "", "", "", "", void),
+    Loader("qwen3next", "Qwen3 Next", void, _readQwen3Next, void, true, "", "", "", "", "", void),
+    Loader("lfm2", "LFM2", void, _readLfm2, void, true, "", "", "", "", "", void),
+    Loader("llama4", "Llama 4", void, _readLlama4, void, false, "", "", "", "", "", void)
   ]
 end function
 

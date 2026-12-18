@@ -176,9 +176,9 @@ function main(args)
 
   headNorm = [1.0, 1.0]
   dense = qwen.DenseAttention(true, matrix(4, 8), matrix(4, 2), matrix(4, 2), headNorm, headNorm, matrix(4, 4))
-  delta = qwen.DeltaAttention(3, 1, 2, 2, matrix(4, 8), matrix(4, 4), matrix(4, 2), matrix(4, 2), [0.0, 0.0], [-0.5, -0.6], array(24, 0.12), headNorm, matrix(4, 4), void)
-  qwenLayers = [qwen.Layer(true, norm, delta, norm, gate, up, down), qwen.Layer(false, norm, dense, norm, gate, up, down)]
-  qwenModel = qwen.QwenModel(false, true, void, "", 4, 2, 2, 1, 64, 0.00001, rope, [], qwenLayers, tokenTable, norm, tokenTable)
+  delta = qwen.DeltaAttention(3, 1, 2, 2, matrix(4, 8), matrix(4, 4), matrix(4, 2), matrix(4, 2), [0.0, 0.0], [-0.5, -0.6], array(24, 0.12), headNorm, matrix(4, 4), void, void, true)
+  qwenLayers = [qwen.Layer(true, norm, delta, norm, gate, up, down, void, void, void, void, void, void, void, void), qwen.Layer(false, norm, dense, norm, gate, up, down, void, void, void, void, void, void, void, void)]
+  qwenModel = qwen.QwenModel(false, true, void, "", 4, 2, 2, 1, 64, 0.00001, rope, [], qwenLayers, tokenTable, norm, tokenTable, false, 0, 0, 0)
   checked = verifyDecoder(qwenModel, pool)
   if not pool.close() then return 1 end if
   print "CPU batch and workers [OK]"

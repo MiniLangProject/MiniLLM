@@ -280,7 +280,7 @@ struct Tokenizer
 end struct
 
 function _supports(kind, pre)
-  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken")
+  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken" or pre == "lfm2")
 end function
 
 function supports(model)
