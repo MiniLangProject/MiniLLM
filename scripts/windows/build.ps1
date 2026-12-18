@@ -21,7 +21,7 @@ $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 if ($App -in @('All', 'Gui')) { $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot }
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
-$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
 if ($CpuOnly) { $Backend = 'CPU' }
 switch ($Backend) {
   'CPU' {

@@ -8,7 +8,8 @@ import std.io.file as files
 const GGUF_ERROR = 1790
 const MAX_INDEX_BYTES = 67108864
 // Qwen3.5-9B and Qwen3-14B have vocabulary matrices larger than 512 MiB.
-const MAX_TENSOR_BYTES = 1073741824
+// Qwen3.8-27B has a 248320-token embedding; its Q8_0 matrix is about 1.35 GiB.
+const MAX_TENSOR_BYTES = 4294967296
 const INCOMPLETE_INDEX = "truncated GGUF index or index exceeds 64 MiB"
 
 const TYPE_F32 = 0
@@ -224,6 +225,9 @@ struct ModelFile
   tensors
   dataOffset
   fileSize
+  progress
+  readBytes
+  readTotal
 
   function scalar(key, fallback = void)
     entry = this.metadata.get(key)
@@ -269,6 +273,8 @@ struct ModelFile
     offset = this.tensorOffset(tensor)
     data = bytes(tensor.byteCount)
     files.readExactAt(this.file, offset, data, 0, tensor.byteCount)
+    this.readBytes = this.readBytes + tensor.byteCount
+    if this.progress is not void then this.progress.read(this.readBytes, this.readTotal) end if
     return data
   end function
 
@@ -367,15 +373,22 @@ function inspectIndex(index, size, file = void)
       end if
     end for
   end if
-  return ModelFile(file, slice(index, 0, cursor.position), metadata, tensors, dataOffset, size)
+  return ModelFile(file, slice(index, 0, cursor.position), metadata, tensors, dataOffset, size, void, 0, 0)
 end function
 
-function open(path)
+function open(path, progress = void)
   file = files.openRead(path)
   model = try(_readIndex(file))
   if typeof(model) == "error" then
     files.close(file)
     return model
+  end if
+  model.progress = progress
+  if progress is not void then
+    for each name in model.tensors.keysArray()
+      model.readTotal = model.readTotal + model.tensors.get(name).byteCount
+    end for
+    progress.read(0, model.readTotal)
   end if
   return model
 end function

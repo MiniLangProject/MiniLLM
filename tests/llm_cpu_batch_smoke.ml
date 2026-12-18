@@ -53,7 +53,7 @@ function verifyRepetition()
   end for
   if guard.observe(7) != engine.REPEAT_STOP then return error(1, "a repeated sequence survived the ring-buffer wrap") end if
 
-  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false, 0, 0, 0, 0)
   generation = engine.newGeneration(fixture, 128, 1, 1)
   session = llm.Session(generation, void, false)
   session.setRepetitionStop(true)
@@ -77,7 +77,7 @@ function verifyOutputLimit()
   defaults = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\"}")
   saved = cfg.Settings.fromJson("{\"modelPath\":\"fixture.gguf\",\"maxTokens\":256}")
   if defaults.maxTokens != 0 or saved.maxTokens != 256 then return error(1, "output limit defaults changed an explicit profile limit") end if
-  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false)
+  fixture = engine.Engine(LoopModel(16, LoopVocabulary(-1), -1), void, "CPU", 0, void, "", void, "cpu", false, 0, 0, 0, 0)
   session = llm.Session(engine.newGeneration(fixture, 128, 1, 1), void, false)
   output = session.generate("test", 0)
   if len(output) != 127 or session.stats().finishReason != "context_limit" then return error(1, "uncapped generation did not use the remaining context") end if
@@ -176,9 +176,9 @@ function main(args)
 
   headNorm = [1.0, 1.0]
   dense = qwen.DenseAttention(true, matrix(4, 8), matrix(4, 2), matrix(4, 2), headNorm, headNorm, matrix(4, 4))
-  delta = qwen.DeltaAttention(3, 1, 2, 2, matrix(4, 8), matrix(4, 4), matrix(4, 2), matrix(4, 2), [0.0, 0.0], [-0.5, -0.6], array(24, 0.12), headNorm, matrix(4, 4), void)
-  qwenLayers = [qwen.Layer(true, norm, delta, norm, gate, up, down), qwen.Layer(false, norm, dense, norm, gate, up, down)]
-  qwenModel = qwen.QwenModel(false, true, void, "", 4, 2, 2, 1, 64, 0.00001, rope, [], qwenLayers, tokenTable, norm, tokenTable)
+  delta = qwen.DeltaAttention(3, 1, 2, 2, matrix(4, 8), matrix(4, 4), matrix(4, 2), matrix(4, 2), [0.0, 0.0], [-0.5, -0.6], array(24, 0.12), headNorm, matrix(4, 4), void, void, true)
+  qwenLayers = [qwen.Layer(true, norm, delta, norm, gate, up, down, void, void, void, void, void, void, void, void), qwen.Layer(false, norm, dense, norm, gate, up, down, void, void, void, void, void, void, void, void)]
+  qwenModel = qwen.QwenModel(false, true, void, "", 4, 2, 2, 1, 64, 0.00001, rope, [], qwenLayers, tokenTable, norm, tokenTable, false, 0, 0, 0)
   checked = verifyDecoder(qwenModel, pool)
   if not pool.close() then return 1 end if
   print "CPU batch and workers [OK]"

@@ -1,12 +1,13 @@
 # Package the Windows GUI and CLI. GGUF weights are separate.
 [CmdletBinding()]
-param()
+param([string]$GuiPath = '')
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $root = Join-Path $repo 'build'
 $bin = Join-Path $root 'windows-x64'
+if (-not $GuiPath) { $GuiPath = Join-Path $bin 'MiniLLMGui.exe' }
 if (-not (Test-Path -LiteralPath (Join-Path $bin 'MiniLLCli.exe')) -or
-    -not (Test-Path -LiteralPath (Join-Path $bin 'MiniLLMGui.exe'))) {
+    -not (Test-Path -LiteralPath $GuiPath)) {
   throw 'Build MiniLLCli and MiniLLMGui with scripts/windows/build.ps1 before packaging.'
 }
 $packages = Join-Path $root 'packages'
@@ -16,7 +17,7 @@ $target = Join-Path $stage 'MiniLLM-windows-x64'
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 try {
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLCli.exe') -Destination $target
-  Copy-Item -LiteralPath (Join-Path $bin 'MiniLLMGui.exe') -Destination $target
+  Copy-Item -LiteralPath $GuiPath -Destination (Join-Path $target 'MiniLLMGui.exe')
   Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $target 'MINILLM_LICENSE')
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/generators.csv') -Destination (Join-Path $target 'scripts')

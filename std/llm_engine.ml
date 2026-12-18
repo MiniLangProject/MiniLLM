@@ -16,6 +16,7 @@ import std.random as random
 import std.string as strings
 import std.time as clock
 import std.llm_backend as backends
+import std.fs as fs
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_qwen_gpu as gpuDecoder
 #endif
@@ -37,8 +38,8 @@ function _cpuWorkers()
   return math.max(1, math.min(8, available))
 end function
 
-function _openModel(path)
-  file = gguf.open(path)
+function _openModel(path, progress = void)
+  file = try(gguf.open(path, progress))
   loader = try(loaders.find(file))
   if typeof(loader) == "error" then
     file.close()
@@ -51,16 +52,31 @@ function _openModel(path)
     return error(1793, "unsupported MiniLang architecture or variant: " + architecture)
   end if
   readDecoder = loader.readDecoder
+  separateOutput = file.tensors.has("output.weight")
   model = try(readDecoder(file))
+  loadedBytes = file.readBytes
   closed = try(file.close())
   if typeof(model) == "error" then return model end if
   if typeof(closed) == "error" then return closed end if
-  return [model, loader]
+  return [model, loader, loadedBytes, separateOutput]
 end function
 
 function open(path)
-  opened = _openModel(path)
+  opened = try(_openModel(path))
+  if typeof(opened) == "error" then return opened end if
   return opened[0]
+end function
+
+function _cpuResident(model, separateOutput)
+  total = 0
+  if model.embedding.data is not void then total = total + len(model.embedding.data) end if
+  if separateOutput and model.output.data is not void then total = total + len(model.output.data) end if
+  for each layer in model.layers
+    for each weights in layer.projections()
+      if weights.data is not void then total = total + len(weights.data) end if
+    end for
+  end for
+  return total
 end function
 
 struct Engine
@@ -73,6 +89,10 @@ struct Engine
   loader
   backend
   splitMemory
+  cpuBytes
+  modelBytes
+  projectorGpuBytes
+  projectorCpuBytes
 
   function attachProjector(path)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
@@ -81,9 +101,13 @@ struct Engine
       return error(1796, "media inference requires a compatible model and GPU")
     end if
     if this.projector is not void then return error(1796, "reopen the model before replacing its projector") end if
-    this.projector = openProjector(path, this.compute, this.model)
+    before = this.compute.residentBytes
+    this.projector = try(openProjector(path, this.compute, this.model))
     this.mediaKind = this.loader.media
     this.gpuBytes = this.compute.residentBytes
+    this.projectorGpuBytes = math.max(0, this.gpuBytes - before)
+    // The projector can retain a small host-side copy in addition to its GPU buffers.
+    this.projectorCpuBytes = math.max(0, fs.fileSize(path) - this.projectorGpuBytes)
     return true
 #else
     return error(1796, "multimodal inference requires a GPU build")
@@ -98,7 +122,7 @@ struct Engine
   end function
 end struct
 
-function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto")
+function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", progress = void)
   available = backends.availableGpu()
   selected = "cpu"
   if requestedBackend == "auto" then
@@ -112,12 +136,15 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto")
     if available != "" then supported = supported + " and " + backends.label(available) end if
     return error(1793, "requested backend " + requestedBackend + " is unavailable in this build (" + supported + ")")
   end if
-  opened = _openModel(path)
+  opened = try(_openModel(path, progress))
+  if typeof(opened) == "error" then return opened end if
   model = opened[0]
   loader = opened[1]
+  loadedBytes = opened[2]
+  separateOutput = opened[3]
   if selected != "cpu" then
-    compute = backends.open()
-    uploaded = try(model.upload(compute, gpuLayers))
+    compute = try(backends.open())
+    uploaded = try(model.upload(compute, gpuLayers, progress))
     if typeof(uploaded) == "error" then
       compute.close()
       return uploaded
@@ -128,9 +155,11 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto")
       splitMemory = gpuDecoder.prepareSplitWeights(model, compute)
     end if
 #endif
-    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected, splitMemory)
+    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected, splitMemory,
+      _cpuResident(model, separateOutput), loadedBytes, 0, 0)
   end if
-  return Engine(model, void, "CPU", 0, void, "", loader, selected, false)
+  if progress is not void then progress.cpuReady() end if
+  return Engine(model, void, "CPU", 0, void, "", loader, selected, false, _cpuResident(model, separateOutput), loadedBytes, 0, 0)
 end function
 
 struct MediaPrompt

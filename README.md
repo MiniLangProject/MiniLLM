@@ -370,10 +370,27 @@ Desktop results live in `%APPDATA%\MiniLLM\Generated`. Images appear inline.
 player. **Ordner** shows all results. Chats and exports store paths to these
 files. Keep the originals when moving or backing up chats.
 
+The model picker at the lower left lists local profiles with readable GGUF
+files and compatible backends, configured remote profiles, and generators
+whose weights and OpenCL device are available. Reopen the picker after
+installing files to refresh it. A remote server can still be offline, and a
+model can still fail if GPU memory runs out during a request.
+
+For image generators, set **Breite** and **Höhe** beside **Erzeugen**. Enable
+**Mosaik** and choose 1–4 columns and 1–4 rows to render a larger image from
+text. MiniLLM first generates one base image for the whole composition, then
+adds details from independently generated tiles. Each tile uses the selected
+size. Adjacent tiles overlap by 64 pixels; MiniLLM blends their details and
+saves one PNG. For example, four 512-pixel
+tiles in a 2 × 2 layout produce a 960 × 960 image. Tiles are generated
+independently, so object placement and perspective may not align perfectly
+across their boundaries. Start with 2 × 2 and a small tile size on a 4 GB GPU.
+
 ### Command line and MiniLang
 
 ```powershell
 .\build\windows-x64\MiniLLCli.exe --generate flux3 --prompt "A timber lighthouse on a rocky Baltic island at sunset, gouache poster, deep blue sea" --output coast.png --seed 23 --count 4
+.\build\windows-x64\MiniLLCli.exe --generate flux3 --prompt "A timber lighthouse on a rocky Baltic island at sunset" --width 512 --height 512 --steps 8 --mosaic-columns 2 --mosaic-rows 2 --output coast-mosaic.png
 .\build\windows-x64\MiniLLCli.exe --generate sd35 --prompt "A fox asleep in a snowy forest" --width 1152 --height 768 --output fox.png
 .\build\windows-x64\MiniLLCli.exe --generate drama3 --prompt "Guten Morgen! [laughs] Die Sonne scheint." --output guten-morgen.wav
 ```

@@ -2,7 +2,19 @@ function Resolve-MiniLangCompilerRoot {
   param([string]$Path = '')
 
   if ($Path -eq '') { $Path = $env:MINILANG_HOME }
-  if ($Path -eq '') { $Path = Join-Path $PSScriptRoot '../../../MiniLangCompilerML' }
+  if ($Path -eq '') {
+    $candidates = @(
+      (Join-Path $PSScriptRoot '../../../MiniLangCompilerML'),
+      (Join-Path $PSScriptRoot '../../../MiniLang/MiniLangCompilerML')
+    )
+    foreach ($candidate in $candidates) {
+      if (Test-Path -LiteralPath (Join-Path $candidate 'build/mlc_win64.exe')) {
+        $Path = $candidate
+        break
+      }
+    }
+    if ($Path -eq '') { $Path = $candidates[0] }
+  }
   $resolved = [IO.Path]::GetFullPath($Path)
   if (-not (Test-Path -LiteralPath (Join-Path $resolved 'build/mlc_win64.exe')) -or
       -not (Test-Path -LiteralPath (Join-Path $resolved 'std/fs.ml'))) {

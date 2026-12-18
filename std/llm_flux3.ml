@@ -136,7 +136,7 @@ function _condition(g, path, prompt)
   return result
 end function
 
-function sample(g, job, root, seed)
+function sample(g, job, root, seed, progress = void)
   names = job.model.weights
   n = job.width * job.height div 256
   latents = g.alloc(n * 128)
@@ -146,8 +146,12 @@ function sample(g, job, root, seed)
     context = g.cache.conditioning
     g.top = g.cache.top
   else
+    if progress is not void then progress.update(8, "Textencoder laden") end if
     context = _condition(g, paths.join(root, names[1]), job.prompt)
-    if g.model is void then g.load(paths.join(root, names[0])) end if
+    if g.model is void then
+      if progress is not void then progress.update(16, "Bildmodell laden") end if
+      g.load(paths.join(root, names[0]))
+    end if
     if g.cache is not void then
       g.cache.conditioning = context
       g.cache.top = g.top
@@ -155,10 +159,15 @@ function sample(g, job, root, seed)
   end if
   t = 1.0
   mark = g.top
+  if progress is not void then progress.update(20, "Bild · Schritt 0/" + str(job.steps)) end if
   for i = 1 to job.steps
     u = (job.steps - i) / job.steps
     target = 6.93 * u / (1.0 + 5.93 * u)
     _step(g, context, latents, n, job.width div 16, t, target)
+    if progress is not void then
+      g.driver.finish()
+      progress.update(20 + i * 70 div job.steps, "Bild · Schritt " + str(i) + "/" + str(job.steps))
+    end if
     g.top = mark
     t = target
   end for
