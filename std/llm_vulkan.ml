@@ -58,9 +58,9 @@ extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size a
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "vulkan-1.dll" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "vulkan-1.dll" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
-extern function _copyTo(address as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
-extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
-extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copyTo(address as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
+extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
+extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 #else
 extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "libvulkan.so.1" symbol "vkCreateInstance" returns i32
 extern function _destroyInstance(instance as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyInstance" returns void

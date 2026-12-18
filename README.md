@@ -80,11 +80,16 @@ set the worker count explicitly.
 
 ## Desktop chat
 
-MiniLLMGui is a native Windows x64 application. It offers GGUF model and
+MiniLLMGui is a native Windows x64 application built with MiniGui. It offers GGUF model and
 projector selection, GPU and CPU modes, generation settings, image, audio,
 and file attachments, chat history, save and load, and a stop button. A
 MiniLang worker streams generated text and tool events into the window.
 Load settings from JSON or XML.
+
+The desktop build uses the MiniGui 0.3.0 or newer source in its system-only
+configuration. Clone MiniGui beside MiniLLM, set `MINIGUI_HOME` to the MiniGui
+checkout, or pass `-MiniGuiRoot` to `scripts/windows/build.ps1` or
+`scripts/windows/test.ps1`. [MiniGui](https://github.com/MiniLangProject/MiniGui)
 
 The sidebar groups chats by project and lets you search their titles. You
 can switch chats, keep separate drafts, and submit another message while a
@@ -94,6 +99,9 @@ selected chat's running or queued request.
 
 Open **Settings** at the bottom right. The sidebar gives you four sections:
 **General**, **Model profiles**, **Model catalog**, and **Tools and permissions**.
+In **General**, use **Language** to switch between **English** and **Deutsch**.
+English is the default. The interface updates immediately and remembers your
+language when you reopen the app.
 In **Model profiles**, choose a local GGUF, a remote API, or browse the catalog.
 Set the system prompt and response length on **Basics**. Use **Advanced** for
 execution backend, context size, sampling, and Qwen3.5 reasoning. The path
@@ -106,6 +114,11 @@ header shows the last response's token rate when the model provides token counts
 Use **Response display** in **General** to stream replies live or show them
 once they are complete. MiniLLM saves your choice for new requests with both
 local and remote models.
+
+To serve the desktop's local text models to other applications, open
+**Settings → General**, choose a port, and select **Start server**.
+The field below the button displays the API base URL. See [OpenAI-compatible
+server](#openai-compatible-server) for client setup.
 
 For a **Remote** profile, enter an OpenAI-compatible Chat Completions base
 URL and the provider's model ID. Use `https://api.openai.com/v1` for OpenAI
@@ -219,13 +232,13 @@ GGUF file.
 ## Dictation and voice chat
 
 The Windows app uses **Qwen3-ASR** for local microphone transcription. In
-**Einstellungen → Allgemein → Spracheingabe**, select the ASR GGUF and its
+**Settings → General → Speech input**, select the ASR GGUF and its
 matching audio projector. The app also finds the Qwen3-ASR 0.6B Q8_0 pair
 downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a GPU build.
 
 For live text as you speak, run `scripts/windows/install-nemotron.ps1` once,
-then select **Nemotron 3.5 · Live** under **Einstellungen → Allgemein →
-Spracheingabe**. This installs the multilingual INT8 160 ms model and the
+then select **Nemotron 3.5 · Live** under **Settings → General → Speech input**.
+This installs the multilingual INT8 160 ms model and the
 sherpa-onnx runtime in `%APPDATA%\MiniLLM\Speech\Nemotron`. Nemotron runs
 locally on the CPU and detects the spoken language automatically, including
 German and English.
@@ -270,15 +283,15 @@ ready. Clear the checkbox before sending to generate a WAV silently.
 **Stop** cancels generation and playback. If the file has already been
 saved, **Stop** ends playback and keeps the recording.
 
-Choose **Einstellungen → Allgemein → Sprachausgabe · Fish Audio Drama 3**
+Choose **Settings → General → Speech output · Fish Audio Drama 3**
 to set the voice for speech files and chat replies. MiniLLM remembers the
-selection across restarts. **Stimme 1 · Klar** (default), **Stimme 2 · Tief**
-and **Stimme 3 · Ruhig** each use a built-in synthetic speaker reference.
-Intonation can vary with the text. **Zufällige Stimme** skips the reference.
+selection across restarts. **Voice 1 · Clear** (default), **Voice 2 · Deep**
+and **Voice 3 · Calm** each use a built-in synthetic speaker reference.
+Intonation can vary with the text. **Random voice** skips the reference.
 
-In a text chat, click **Vorlesen** by the input field to hear the last
-assistant reply. Enable **Antworten automatisch vorlesen** to read each
-new reply once it finishes. Also check **Schon ab dem ersten Satz** to
+In a text chat, click **Read aloud** by the input field to hear the last
+assistant reply. Enable **Read replies aloud automatically** to read each
+new reply once it finishes. Also check **Start with the first sentence** to
 start speech as soon as the first sentence is complete. Both settings
 are saved and apply from the next question. The text display setting
 is independent. **Stop** interrupts the active turn and audio playback.
@@ -330,12 +343,13 @@ By default, the scripts install into `build/generators/` in a checkout or
 `generators/` beside the packaged executables. To use another directory,
 set `MINILLM_GENERATORS` before setup and when starting MiniLLM. Generation
 works offline after setup. The desktop queue releases the current chat model
-first to free VRAM. For consecutive image variants at the same size, with
-the same prompt and model, MiniLLM can retain the weights and text encoding
-on GPUs reporting at least 12 GiB. For Drama 3, GPUs reporting at least
-15 GiB can reuse the loaded model for different texts and seeds. The desktop
-releases the session after 60 seconds of inactivity, before loading a chat
-model, on an incompatible request or when closing the app.
+first to free VRAM. For consecutive image variants at the same size and
+with the same model, MiniLLM can retain the weights across prompt changes
+on GPUs reporting at least 15 GiB. With an unchanged prompt, it can reuse
+the weights and text encoding on GPUs reporting at least 12 GiB. For Drama 3,
+GPUs reporting at least 15 GiB can reuse the loaded model for different texts
+and seeds. The desktop releases the session after 60 seconds of inactivity,
+before loading a chat model, on an incompatible request or when closing the app.
 
 On a new PC, run `--check-generators` before downloading the weights. This
 compiles the image kernels and verifies a small matrix product. It reports
@@ -568,6 +582,59 @@ Available options include `--settings`, `--model`, `--projector`,
 `--seed`, `--repeat-penalty`, `--max-tool-calls`, `--system`, and `--reasoning`.
 CLI values override values in the settings file. Relative model paths in a
 settings file resolve against the current working directory.
+
+## OpenAI-compatible server
+
+The desktop and CLI provide `GET /v1/models`, `GET /v1/models/{id}`, and
+`POST /v1/chat/completions`. The chat endpoint accepts text conversations,
+including initial system or developer instructions, and supports streaming
+with `stream: true`. Use `stream_options: {"include_usage": true}` for token
+counts in the stream. Requests can set `max_completion_tokens` (or
+`max_tokens`), `temperature`, `top_p`, `seed`, and `stop`.
+
+The desktop lists saved local profiles with available GGUF files. Use the
+profile ID from `GET /v1/models`. It includes the profile name in the `name`
+field. MiniLLM reuses the loaded model when its settings
+match and switches models on demand. Desktop and API requests share the same
+inference runtime and run one at a time. API conversations use the messages
+sent by the client. The API's scope is local text chat.
+
+Start the CLI server with one or more GGUF files. Each `--model-id` names the
+preceding `--model`. By default the CLI uses the filename without `.gguf`.
+The CLI loads all configured models at startup.
+
+```powershell
+.\build\windows-x64\MiniLLCli.exe --serve --model C:\models\chat.gguf --model-id local-chat
+```
+
+```bash
+build/linux-x64/MiniLLCli --serve --cpu --model /models/chat.gguf --model-id local-chat
+```
+
+Both apps default to `http://127.0.0.1:8080/v1`. Set `MINILLM_API_KEY` in the
+environment before starting MiniLLM to require a Bearer token. The CLI
+requires a key if you use `--host` to bind outside loopback. The server uses
+HTTP. For HTTPS access, put it behind a TLS reverse proxy.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key=os.environ.get("MINILLM_API_KEY") or "local",
+)
+model = client.models.list().data[0].id
+reply = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "Erkläre mir den Begriff GGUF."}],
+    max_completion_tokens=256,
+)
+print(reply.choices[0].message.content)
+```
+
+Run `python tests/llm_server_smoke.py` against a running instance with a local
+text model to check model discovery, completions, and streaming.
 
 ## MiniLang API
 

@@ -49,6 +49,7 @@ struct Workspace
   activeProjectId
   activeChatId
   theme
+  guiLanguage
   defaultPolicy
   streamResponses
   speechVoice
@@ -63,7 +64,7 @@ struct Workspace
     if typeof(root) == "error" then return root end if
     prepared = try(_prepare(root))
     if typeof(prepared) == "error" then return prepared end if
-    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true, "1", false, false, "qwen3asr", "", "")
+    workspace = Workspace(root, [], [], "", "", "dark", "en", access.Policy.defaults(), true, "1", false, false, "qwen3asr", "", "")
     location = paths.join(root, "workspace.json")
     if not fs.isFile(location) then return workspace end if
     source = try(files.readAllText(location, 1000000))
@@ -74,6 +75,7 @@ struct Workspace
     if version is void or version.kind != "number" or version.numberValue != 1 then return _bad("Unbekannte Projektindex-Version.") end if
     theme = json.asString(json.get(document, "theme"), "dark")
     if theme == "light" then workspace.theme = "light" end if
+    if json.asString(json.get(document, "guiLanguage"), "en") == "de" then workspace.guiLanguage = "de" end if
     streamResponses = json.get(document, "streamResponses")
     if streamResponses is not void and streamResponses.kind == "bool" then workspace.streamResponses = streamResponses.boolValue end if
     voice = json.asString(json.get(document, "speechVoice"), "1")
@@ -146,7 +148,9 @@ struct Workspace
         chatValues = chatValues + [json.object(["id", "title", "projectId", "lastTokensPerSecond", "lastGenerationMs", "lastVoiceReplyMs", "policy", "modelId"], [json.string(item.id), json.string(item.title), json.string(item.projectId), json.number(item.lastTokensPerSecond), json.number(item.lastGenerationMs), json.number(item.lastVoiceReplyMs), item.policy.toJsonValue(), json.string(item.modelId)])]
       end for
     end if
-    document = json.object(["version", "theme", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses", "speechVoice", "readReplies", "readDuringReply", "asrEngine", "asrModelPath", "asrProjectorPath"], [json.number(1), json.string(this.theme), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses), json.string(this.speechVoice), json.bool(this.readReplies), json.bool(this.readDuringReply), json.string(this.asrEngine), json.string(this.asrModelPath), json.string(this.asrProjectorPath)])
+    guiLanguage = "en"
+    if this.guiLanguage == "de" then guiLanguage = "de" end if
+    document = json.object(["version", "theme", "guiLanguage", "activeProjectId", "activeChatId", "projects", "chats", "defaultPolicy", "streamResponses", "speechVoice", "readReplies", "readDuringReply", "asrEngine", "asrModelPath", "asrProjectorPath"], [json.number(1), json.string(this.theme), json.string(guiLanguage), json.string(this.activeProjectId), json.string(this.activeChatId), json.array(projectValues), json.array(chatValues), this.defaultPolicy.toJsonValue(), json.bool(this.streamResponses), json.string(this.speechVoice), json.bool(this.readReplies), json.bool(this.readDuringReply), json.string(this.asrEngine), json.string(this.asrModelPath), json.string(this.asrProjectorPath)])
     content = try(json.stringify(document))
     if typeof(content) == "error" then return content end if
     temporary = paths.join(this.root, "workspace.json.tmp")

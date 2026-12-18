@@ -15,7 +15,7 @@ extern function _mfStop() from "mfplat.dll" symbol "MFShutdown" returns i32
 extern function _mediaType(result as bytes) from "mfplat.dll" symbol "MFCreateMediaType" returns i32
 extern function _reader(path as wstr, attributes as ptr, result as bytes) from "mfreadwrite.dll" symbol "MFCreateSourceReaderFromURL" returns i32
 extern function _invoke(instance as ptr, offset as u64, convention as i32, returnType as u32, count as u32, types as bytes, arguments as bytes, result as bytes) from "oleaut32.dll" symbol "DispCallFunc" returns i32
-extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 
 const AUDIO_ERROR = 1797
 const VT_I4 = 3

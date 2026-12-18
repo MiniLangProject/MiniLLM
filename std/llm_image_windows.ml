@@ -18,7 +18,7 @@ extern function _deleteGraphics(graphics as ptr) from "gdiplus.dll" symbol "Gdip
 extern function _lock(image as ptr, rect as bytes, flags as u32, format as i32, data as bytes) from "gdiplus.dll" symbol "GdipBitmapLockBits" returns i32
 extern function _unlock(image as ptr, data as bytes) from "gdiplus.dll" symbol "GdipBitmapUnlockBits" returns i32
 extern function _dispose(image as ptr) from "gdiplus.dll" symbol "GdipDisposeImage" returns i32
-extern function _copy(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copy(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 
 const IMAGE_ERROR = 1796
 const ARGB32 = 0x26200A

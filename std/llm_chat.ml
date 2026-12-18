@@ -118,14 +118,12 @@ function _mistralCalls(raw)
   return calls.toArray()
 end function
 
-function _mistralPrompt(chat)
-  system = chat.settings.systemPrompt
-  if len(chat.summary) > 0 then system = system + "\n\nConversation summary:\n" + chat.summary end if
+function _mistralPrompt(system, messages, tools)
   if not _mistralSafe(system) then return _bad("system prompt contains a Mistral delimiter") end if
   output = sb.StringBuilder.new()
   if system != "" then output.appendString("[SYSTEM_PROMPT]" + system + "[/SYSTEM_PROMPT]") end if
   definitions = list.List.new()
-  for each tool in chat.tools.toArray()
+  for each tool in tools
     schema = _toolSchema(tool)
     if not _mistralSafe(schema) then return _bad("tool schema contains a Mistral delimiter") end if
     definitions.add(schema)
@@ -133,7 +131,7 @@ function _mistralPrompt(chat)
   if definitions.len() > 0 then
     output.appendString("[AVAILABLE_TOOLS][" + str.join(definitions.toArray(), ",") + "][/AVAILABLE_TOOLS]")
   end if
-  for each message in chat.messages.toArray()
+  for each message in messages
     content = message.content
     if message.role == "assistant" then
       calls = _mistralCalls(content)
@@ -156,17 +154,12 @@ function _harmonyType(parameter)
   return kind
 end function
 
-function _harmonyPrompt(chat)
-  tools = chat.tools.toArray()
-  settings = chat.settings
-  level = settings.reasoningMode
+function _harmonyPrompt(developer, level, messages, tools)
   if level == "auto" then level = "medium" end if
   system = "You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: " +
     str.substr(clock.datetimeToString(clock.datetime.nowLocal()), 0, 10) + "\n\nReasoning: " + level +
     "\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message."
   if len(tools) > 0 then system = system + "\nCalls to these tools must go to the commentary channel: 'functions'." end if
-  developer = settings.systemPrompt
-  if len(chat.summary) > 0 then developer = developer + "\n\nConversation summary:\n" + chat.summary end if
   if str.contains(developer, "<|") then return _bad("instructions contain a Harmony delimiter") end if
   output = sb.StringBuilder.new()
   output.appendString(HARMONY_START + "system" + HARMONY_MESSAGE + system + HARMONY_END)
@@ -198,11 +191,11 @@ function _harmonyPrompt(chat)
   end if
   lastTool = ""
   lastUser = -1
-  for i = 0 to chat.messages.len() - 1
-    if chat.messages.get(i).role == "user" then lastUser = i end if
+  for i = 0 to len(messages) - 1
+    if messages[i].role == "user" then lastUser = i end if
   end for
-  for i = 0 to chat.messages.len() - 1
-    message = chat.messages.get(i)
+  for i = 0 to len(messages) - 1
+    message = messages[i]
     content = message.content
     if message.role == "assistant" then
       call = _harmonyCall(content)
@@ -1011,12 +1004,27 @@ struct Chat
   end function
 
   function formatPrompt()
+    return this._formatPrompt(this.messages.toArray(), this.settings.systemPrompt, this.tools.toArray(), this.summary)
+  end function
+
+  /// Format API messages independently of the desktop chat's history and tools.
+  function formatTextPrompt(messages, system)
+    if this.profile == "qwen35" or this.profile == "qwen3" then
+      for each message in messages
+        if message.role == "assistant" then message.content = QWEN_NONTHINK_PREFIX + message.content end if
+      end for
+    end if
+    return this._formatPrompt(messages, system, [], "")
+  end function
+
+  function _formatPrompt(messages, system, allTools, summary)
     if this.closed then return _bad("chat is closed") end if
-    if this.profile == "harmony" then return _harmonyPrompt(this) end if
-    if this.profile == "mistral" then return _mistralPrompt(this) end if
-    allTools = this.tools.toArray()
-    system = _toolSystem(allTools, this.settings.systemPrompt, this.profile)
-    if len(this.summary) > 0 then system = system + "\n\nConversation summary:\n" + this.summary end if
+    if this.profile != "harmony" and this.profile != "mistral" then
+      system = _toolSystem(allTools, system, this.profile)
+    end if
+    if len(summary) > 0 then system = system + "\n\nConversation summary:\n" + summary end if
+    if this.profile == "harmony" then return _harmonyPrompt(system, this.settings.reasoningMode, messages, allTools) end if
+    if this.profile == "mistral" then return _mistralPrompt(system, messages, allTools) end if
     if not _safeContent(system) then return _bad("system prompt contains ChatML delimiter") end if
     output = sb.StringBuilder.new()
     if len(system) > 0 or this.profile == "qwen35" then
@@ -1027,9 +1035,7 @@ struct Chat
       else output.appendString("<|im_end|>\n") end if
     end if
     toolOpen = false
-    if this.messages.len() > 0 then
-    for i = 0 to this.messages.len() - 1
-      message = this.messages.get(i)
+    for each message in messages
       if message.role == "tool" then
         if this.profile == "qwen35" or this.profile == "qwen25" or this.profile == "qwen3" then
           if not toolOpen then output.appendString("<|im_start|>user") toolOpen = true end if
@@ -1055,7 +1061,6 @@ struct Chat
         else output.appendString("<|im_end|>\n") end if
       end if
     end for
-    end if
     if toolOpen then
       if this.profile == "qwen25" then output.appendString("\nUse the tool result above to answer the original request. Do not call a tool again for this request.") end if
       output.appendString("<|im_end|>\n")

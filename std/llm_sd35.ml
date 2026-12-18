@@ -4,6 +4,7 @@ package std.llm_sd35
 import std.llm_generation_compute as op
 import std.llm_image_int8 as i8
 import std.llm_sd_text as encoder
+import std.ds.hashmap as map
 import std.path as paths
 
 const BASE = "model.diffusion_model."
@@ -114,6 +115,25 @@ function _predict(g, patches, n, encoding, t)
   return mark
 end function
 
+function _encodePrompts(g, merges, tokenizer, prompt)
+  positive = encoder.encode(g, merges, tokenizer, prompt)
+  negative = encoder.encode(g, merges, tokenizer, "")
+  return [positive, negative]
+end function
+
+function _condition(g, merges, tokenizer, prompt)
+  weights = g.resident
+  mixed = g.mma
+  g.resident = map.HashMap.new()
+  g.mma = false
+  result = try(_encodePrompts(g, merges, tokenizer, prompt))
+  flushed = try(g.flush())
+  g.resident = weights
+  g.mma = mixed
+  if typeof(flushed) == "error" then return flushed end if
+  return result
+end function
+
 function sample(g, job, root, seed)
   names = job.model.weights
   n = job.width * job.height div 256
@@ -126,17 +146,14 @@ function sample(g, job, root, seed)
     negative = g.cache.conditioning[1]
     g.top = g.cache.top
   else
-    g.load(paths.join(root, names[0]))
+    if g.model is void then g.load(paths.join(root, names[0])) end if
     merges = paths.join(root, names[1])
     tokenizer = paths.join(root, names[2])
-    mixed = g.mma
-    g.mma = false
-    positive = encoder.encode(g, merges, tokenizer, job.prompt)
-    negative = encoder.encode(g, merges, tokenizer, "")
-    g.mma = mixed
-    g.flush()
+    conditioning = _condition(g, merges, tokenizer, job.prompt)
+    positive = conditioning[0]
+    negative = conditioning[1]
     if g.cache is not void then
-      g.cache.conditioning = [positive, negative]
+      g.cache.conditioning = conditioning
       g.cache.top = g.top
     end if
   end if

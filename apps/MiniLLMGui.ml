@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native Windows chat UI. Inference and event handling stay in MiniLang.
+// MiniGui desktop client.
+import MiniGuiLib.minigui as gui
+import std.llm_gui_strings as guiStrings
+import std.llm_gui_windows as winui
 import std.llm_chat as chat
 import std.llm_settings as cfg
 import std.llm_model_profiles as profiles
@@ -12,7 +15,6 @@ import std.ds.list as list
 import std.ds.hashmap as map
 import std.string as strings
 import std.string_builder as sb
-import std.bytes as rawbytes
 import std.fs as fs
 import std.llm_hub as hub
 import std.io.file as files
@@ -29,146 +31,11 @@ import std.llm_narration as narration
 import std.llm_capture_windows as capture
 import std.llm_transcription as transcription
 import std.llm_nemotron_windows as nemotron
+import std.llm_server as server
+import std.time as clock
+import std.llm_gui_dialogs_windows as guiDialogs
+import std.llm_gui_chat_menu_windows as chatMenu
 
-extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
-extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
-extern function GetLastError() from "kernel32.dll" returns u32
-extern function RegisterClassW(definition as bytes) from "user32.dll" returns u16
-extern function CreateWindowExW(exStyle as u32, className as wstr, title as wstr, style as u32, x as i32, y as i32, width as i32, height as i32, parent as ptr, controlId as ptr, instance as ptr, parameter as ptr) from "user32.dll" returns ptr
-extern function DefWindowProcW(hwnd as ptr, message as u32, wParam as ptr, lParam as ptr) from "user32.dll" returns ptr
-extern function GetMessageW(message as bytes, hwnd as ptr, minMessage as u32, maxMessage as u32) from "user32.dll" returns i32
-extern function TranslateMessage(message as bytes) from "user32.dll" returns bool
-extern function DispatchMessageW(message as bytes) from "user32.dll" returns ptr
-extern function ShowWindow(hwnd as ptr, command as i32) from "user32.dll" returns bool
-extern function UpdateWindow(hwnd as ptr) from "user32.dll" returns bool
-extern function DestroyWindow(hwnd as ptr) from "user32.dll" returns bool
-extern function PostQuitMessage(code as i32) from "user32.dll" returns void
-extern function GetClientRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
-extern function GetWindowRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
-extern function ScreenToClient(hwnd as ptr, point as bytes) from "user32.dll" returns bool
-extern function ClientToScreen(hwnd as ptr, point as bytes) from "user32.dll" returns bool
-extern function MoveWindow(hwnd as ptr, x as i32, y as i32, width as i32, height as i32, repaint as bool) from "user32.dll" returns bool
-extern function SetWindowTextW(hwnd as ptr, text as wstr) from "user32.dll" returns bool
-extern function GetWindowTextW(hwnd as ptr, text as bytes, capacity as i32) from "user32.dll" returns i32
-extern function GetWindowTextLengthW(hwnd as ptr) from "user32.dll" returns i32
-extern function EnableWindow(hwnd as ptr, enabled as bool) from "user32.dll" returns bool
-extern function SetFocus(hwnd as ptr) from "user32.dll" returns ptr
-extern function SendMessageW(hwnd as ptr, message as u32, wParam as ptr, lParam as ptr) from "user32.dll" returns ptr
-extern function SendMessageTextW(hwnd as ptr, message as u32, wParam as ptr, lParam as wstr) from "user32.dll" symbol "SendMessageW" returns ptr
-extern function SendMessageBufferW(hwnd as ptr, message as u32, wParam as ptr, lParam as bytes) from "user32.dll" symbol "SendMessageW" returns ptr
-extern function SetTimer(hwnd as ptr, id as ptr, interval as u32, callback as ptr) from "user32.dll" returns ptr
-extern function KillTimer(hwnd as ptr, id as ptr) from "user32.dll" returns bool
-extern function MessageBoxW(hwnd as ptr, text as wstr, caption as wstr, style as u32) from "user32.dll" returns i32
-extern function CreatePopupMenu() from "user32.dll" returns ptr
-extern function AppendMenuW(menu as ptr, flags as u32, item as ptr, text as wstr) from "user32.dll" returns bool
-extern function DestroyMenu(menu as ptr) from "user32.dll" returns bool
-extern function GetSubMenu(menu as ptr, index as i32) from "user32.dll" returns ptr
-extern function GetMenuItemID(menu as ptr, index as i32) from "user32.dll" returns u32
-extern function TrackPopupMenuEx(menu as ptr, flags as u32, x as i32, y as i32, owner as ptr, options as ptr) from "user32.dll" returns i32
-extern function DialogBoxIndirectParamW(instance as ptr, template as bytes, parent as ptr, procedure as ptr, parameter as ptr) from "user32.dll" returns i64
-extern function GetDlgItem(dialog as ptr, id as i32) from "user32.dll" returns ptr
-extern function EndDialog(dialog as ptr, result as ptr) from "user32.dll" returns bool
-extern function LoadCursorW(instance as ptr, name as ptr) from "user32.dll" returns ptr
-extern function GetStockObject(index as i32) from "gdi32.dll" returns ptr
-extern function GetOpenFileNameW(options as bytes) from "comdlg32.dll" returns bool
-extern function GetSaveFileNameW(options as bytes) from "comdlg32.dll" returns bool
-extern function BeginPaint(hwnd as ptr, paint as bytes) from "user32.dll" returns ptr
-extern function EndPaint(hwnd as ptr, paint as bytes) from "user32.dll" returns bool
-extern function FillRect(hdc as ptr, rect as bytes, brush as ptr) from "user32.dll" returns i32
-extern function DrawTextW(hdc as ptr, value as wstr, count as i32, rect as bytes, format as u32) from "user32.dll" returns i32
-extern function InvalidateRect(hwnd as ptr, rect as ptr, erase as bool) from "user32.dll" returns bool
-extern function CreateSolidBrush(color as u32) from "gdi32.dll" returns ptr
-extern function CreateFontW(height as i32, width as i32, escapement as i32, orientation as i32, weight as i32, italic as u32, underline as u32, strikeOut as u32, charSet as u32, outputPrecision as u32, clipPrecision as u32, quality as u32, pitchAndFamily as u32, face as wstr) from "gdi32.dll" returns ptr
-extern function SelectObject(hdc as ptr, object as ptr) from "gdi32.dll" returns ptr
-extern function DeleteObject(object as ptr) from "gdi32.dll" returns bool
-extern function SetTextColor(hdc as ptr, color as u32) from "gdi32.dll" returns u32
-extern function SetBkColor(hdc as ptr, color as u32) from "gdi32.dll" returns u32
-extern function SetBkMode(hdc as ptr, mode as i32) from "gdi32.dll" returns i32
-extern function RoundRect(hdc as ptr, left as i32, top as i32, right as i32, bottom as i32, width as i32, height as i32) from "gdi32.dll" returns bool
-extern function CreateCompatibleDC(hdc as ptr) from "gdi32.dll" returns ptr
-extern function CreateCompatibleBitmap(hdc as ptr, width as i32, height as i32) from "gdi32.dll" returns ptr
-extern function BitBlt(destination as ptr, x as i32, y as i32, width as i32, height as i32, source as ptr, sourceX as i32, sourceY as i32, operation as u32) from "gdi32.dll" returns bool
-extern function DeleteDC(hdc as ptr) from "gdi32.dll" returns bool
-extern function RedrawWindow(hwnd as ptr, rect as ptr, region as ptr, flags as u32) from "user32.dll" returns bool
-extern function MoveNativeBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
-extern function CopyNativeBytes(destination as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
-extern function DwmSetWindowAttribute(hwnd as ptr, attribute as u32, value as bytes, size as u32) from "dwmapi.dll" returns i32
-extern function GetFocus() from "user32.dll" returns ptr
-extern function GetKeyState(key as i32) from "user32.dll" returns i32
-extern function IsWindowVisible(hwnd as ptr) from "user32.dll" returns bool
-extern function SHBrowseForFolderW(info as bytes) from "shell32.dll" returns ptr
-extern function SHGetPathFromIDListW(pidl as ptr, path as bytes) from "shell32.dll" returns bool
-extern function CoTaskMemFree(pointer as ptr) from "ole32.dll" returns void
-extern function LoadLibraryW(name as wstr) from "kernel32.dll" returns ptr
-extern function GetTempPathW(capacity as u32, buffer as bytes) from "kernel32.dll" returns u32
-extern function GetCurrentProcessId() from "kernel32.dll" returns u32
-extern function DeleteFileW(path as wstr) from "kernel32.dll" returns bool
-extern function GetScrollInfo(hwnd as ptr, bar as i32, info as bytes) from "user32.dll" returns bool
-extern function _wideSize(codepage as u32, flags as u32, text as cstr, length as i32, output as ptr, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
-extern function _wideBytes(codepage as u32, flags as u32, text as cstr, length as i32, output as bytes, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
-extern function GdiplusStartup(token as bytes, input as bytes, output as ptr) from "gdiplus.dll" returns i32
-extern function GdiplusShutdown(token as ptr) from "gdiplus.dll" returns void
-extern function GdipLoadImageFromFile(path as wstr, image as bytes) from "gdiplus.dll" returns i32
-extern function GdipGetImageWidth(image as ptr, width as bytes) from "gdiplus.dll" returns i32
-extern function GdipGetImageHeight(image as ptr, height as bytes) from "gdiplus.dll" returns i32
-extern function GdipGetImageThumbnail(image as ptr, width as u32, height as u32, thumbnail as bytes, callback as ptr, data as ptr) from "gdiplus.dll" returns i32
-extern function GdipSaveImageToFile(image as ptr, path as wstr, encoder as bytes, parameters as ptr) from "gdiplus.dll" returns i32
-extern function GdipDisposeImage(image as ptr) from "gdiplus.dll" returns i32
-
-const WS_CHILD = 0x40000000
-const WS_VISIBLE = 0x10000000
-const WS_BORDER = 0x00800000
-const WS_TABSTOP = 0x00010000
-const WS_VSCROLL = 0x00200000
-const WS_CLIPCHILDREN = 0x02000000
-const ES_MULTILINE = 0x0004
-const ES_AUTOVSCROLL = 0x0040
-const ES_READONLY = 0x0800
-const ES_WANTRETURN = 0x1000
-const WM_CREATE = 1
-const WM_DESTROY = 2
-const WM_SIZE = 5
-const WM_CLOSE = 16
-const WM_COMMAND = 0x111
-const WM_TIMER = 0x113
-const WM_SETFONT = 0x30
-const WM_PAINT = 0x0F
-const WM_ERASEBKGND = 0x14
-const WM_DRAWITEM = 0x2B
-const WM_MEASUREITEM = 0x2C
-const WM_CONTEXTMENU = 0x7B
-const WM_INITDIALOG = 0x110
-const WM_CTLCOLOREDIT = 0x133
-const WM_CTLCOLORLISTBOX = 0x134
-const WM_CTLCOLORBTN = 0x135
-const WM_CTLCOLORSTATIC = 0x138
-const WM_KEYDOWN = 0x100
-const WM_VSCROLL = 0x115
-const EM_SETSEL = 0xB1
-const EM_LINESCROLL = 0xB6
-const EM_LINEINDEX = 0xBB
-const EM_POSFROMCHAR = 0xD6
-const EM_GETFIRSTVISIBLELINE = 0xCE
-const EM_LIMITTEXT = 0xC5
-const EM_REPLACESEL = 0xC2
-const EM_SETREADONLY = 0xCF
-const EM_SETMARGINS = 0xD3
-const EM_EXGETSEL = 0x434
-const EM_EXLINEFROMCHAR = 0x436
-const EM_EXSETSEL = 0x437
-const EM_SETTEXTEX = 0x461
-const EM_EXLIMITTEXT = 0x435
-const EM_SETBKGNDCOLOR = 0x443
-const EM_SETCHARFORMAT = 0x444
-const EM_GETCHARFORMAT = 0x43A
-const EM_FINDTEXTEXW = 0x47C
-const EM_GETTEXTLENGTHEX = 0x45F
-const GTL_NUMCHARS = 0x8
-const SB_PAGEUP = 2
-const SB_BOTTOM = 7
-const SB_VERT = 1
-const BM_GETCHECK = 0xF0
-const BM_SETCHECK = 0xF1
 const ID_BROWSE_MODEL = 101
 const ID_LOAD_MODEL = 102
 const ID_BROWSE_PROJECTOR = 103
@@ -211,7 +78,6 @@ const ID_MODULE_TOGGLE = 139
 const ID_HUB_REPO = 140
 const ID_HUB_FILE = 141
 const ID_HUB_PROJECTOR = 142
-const ID_CHAT_NAME = 201
 const ID_PROFILE_PICK = 250
 const ID_PROFILE_NEW = 251
 const ID_PROFILE_DEFAULT = 252
@@ -230,6 +96,7 @@ const ID_MODELSCOPE_TAB = 264
 const ID_PROFILE_BASIC = 265
 const ID_PROFILE_PATHS = 266
 const ID_TOOL_RULES_TAB = 267
+const ID_API_SERVER = 272
 const ID_VOICE = 273
 const ID_READ_REPLIES = 274
 const ID_READ_LAST = 275
@@ -239,82 +106,12 @@ const ID_VOICE_CHAT = 278
 const ID_ASR_MODEL = 279
 const ID_ASR_PROJECTOR = 280
 const ID_ASR_ENGINE = 281
-const MENU_CHAT_OPEN = 301
-const MENU_CHAT_RENAME = 302
-const MENU_CHAT_EXPORT = 303
-const MENU_CHAT_DELETE = 304
-const MENU_CHAT_PROJECT = 1000
-const MF_GRAYED = 1
-const MF_CHECKED = 8
-const MF_POPUP = 0x10
-const MF_SEPARATOR = 0x800
-const TPM_CHAT_MENU = 0x182
-const EN_CHANGE = 0x300
-const LBS_NOTIFY = 1
-const LBS_OWNERDRAWFIXED = 0x10
-const LBS_HASSTRINGS = 0x40
-const LB_ADDSTRING = 0x180
-const LB_RESETCONTENT = 0x184
-const LB_SETCURSEL = 0x186
-const LB_GETCURSEL = 0x188
-const LB_GETTEXT = 0x189
-const LB_GETTEXTLEN = 0x18A
-const LB_GETITEMRECT = 0x198
-const LB_ITEMFROMPOINT = 0x1A9
-const CBS_DROPDOWNLIST = 3
-const CBS_OWNERDRAWFIXED = 0x10
-const CBS_HASSTRINGS = 0x0200
-const CB_ADDSTRING = 0x143
-const CB_GETCURSEL = 0x147
-const CB_RESETCONTENT = 0x14B
-const CB_SETCURSEL = 0x14E
-const CB_GETLBTEXT = 0x148
-const CB_GETLBTEXTLEN = 0x149
-const BS_OWNERDRAW = 0x000B
-const DT_CENTER = 0x0001
-const DT_VCENTER = 0x0004
-const DT_SINGLELINE = 0x0020
-const DT_END_ELLIPSIS = 0x00008000
-const DT_NOPREFIX = 0x00000800
+const ID_GUI_LANGUAGE = 282
 const COLOR_CANVAS = 0x0023211F
-const COLOR_SIDEBAR = 0x001B1917
-const COLOR_PANEL = 0x00312D2A
-const COLOR_INPUT = 0x0036312E
-const COLOR_TEXT = 0x00F5F3F1
-const COLOR_MUTED = 0x00B4ABA3
-const COLOR_ACCENT = 0x00B9D64B
-const COLOR_BORDER = 0x0045403A
 const COMPOSER_TOP_OFFSET = 180
-const CHAT_METRICS_WIDTH = 350
-
-struct UiPalette
-  canvas
-  sidebar
-  panel
-  input
-  text
-  muted
-  accent
-  border
-  button
-end struct
-
-struct UiSkin
-  normalFont
-  smallFont
-  titleFont
-  strongFont
-  canvasBrush
-  sidebarBrush
-  panelBrush
-  inputBrush
-  accentBrush
-  buttonBrush
-  borderBrush
-end struct
 
 struct DrawerItem
-  hwnd
+  control
   x
   y
   width
@@ -322,11 +119,17 @@ struct DrawerItem
   page
 end struct
 
+struct ThemedControl
+  control
+  role
+end struct
+
 struct UiLayout
   drawerOpen
   buildingDrawer
   drawerX
   drawerItems
+  themedControls
   drawerButton
   drawerPage
   buildingPage
@@ -335,6 +138,7 @@ struct UiLayout
   hubTab
   responseDisplay
   generalTab
+  languageCombo
 end struct
 
 struct HubControls
@@ -467,7 +271,6 @@ end struct
 
 struct GuiState
   hwnd
-  instance
   modelEdit
   modelBrowse
   modelLoad
@@ -544,6 +347,20 @@ struct InferenceQueue
   images
 end struct
 
+struct ApiServerControls
+  button
+  port
+  address
+  status
+  listener
+  worker
+  requests
+  replies
+  pending
+  busy
+  stopping
+end struct
+
 struct SpeechInput
   dictate
   voiceChat
@@ -599,6 +416,7 @@ end struct
 gProfiles = void
 gProfileUi = void
 gInference = void
+gApi = void
 gOpenResult = 0
 gOutputFolder = 0
 gLiveSpeech = 0
@@ -607,31 +425,96 @@ gVoice = 0
 gReadReplies = 0
 gReadDuring = 0
 gSpeechInput = void
+gGui = void
+gMainWindow = void
+gImagePreview = void
+gCaptions = void
+gPlaceholders = void
+gChoiceLabels = void
+gWorkspace = void
 
-function _putPointer(buffer, offset, value)
-  rawbytes.writeU32LE(buffer, offset, value & 0xFFFFFFFF)
-  rawbytes.writeU32LE(buffer, offset + 4, (value >> 32) & 0xFFFFFFFF)
+function _tr(english, german)
+  global gWorkspace
+  if gWorkspace is void or typeof(gWorkspace) == "error" then return english end if
+  return guiStrings.choose(gWorkspace.guiLanguage, english, german)
 end function
 
-function _wideAscii(value)
-  input = bytes(value)
-  output = bytes((len(input) + 1) * 2, 0)
-  if len(input) > 0 then
-    for i = 0 to len(input) - 1
-      output[i * 2] = input[i]
-    end for
+function _localized(value)
+  if typeof(value) == "array" then return _tr(value[0], value[1]) end if
+  return value
+end function
+
+function _setCaption(control, value)
+  global gCaptions
+  key = str(control.handle)
+  if typeof(value) == "array" then gCaptions.set(key, [control, value])
+  else gCaptions.remove(key) end if
+  gui.Control.setText(control, _localized(value))
+end function
+
+function _setPlaceholder(control, value)
+  global gPlaceholders
+  key = str(control.handle)
+  if typeof(value) == "array" then gPlaceholders.set(key, [control, value])
+  else gPlaceholders.remove(key) end if
+  winui.setPlaceholder(control.handle, _localized(value))
+end function
+
+function _setChoices(control, choices)
+  global gChoiceLabels
+  gChoiceLabels.set(str(control.handle), [control, choices])
+  labels = []
+  for each choice in choices
+    labels = labels + [_localized(choice)]
+  end for
+  selected = gui.Control.getSelectedIndex(control)
+  gui.Control.setItems(control, labels)
+  if selected >= 0 then gui.Control.setSelectedIndex(control, selected) end if
+end function
+
+function _changeLanguage()
+  global gGui, gWorkspace, gLayout, gCaptions, gPlaceholders, gChoiceLabels
+  languages = ["en", "de"]
+  selected = gui.Control.getSelectedIndex(gLayout.languageCombo)
+  if selected < 0 or selected >= len(languages) then return end if
+  previous = gWorkspace.guiLanguage
+  language = languages[selected]
+  if previous == language then return end if
+  gWorkspace.guiLanguage = language
+  saved = try(gWorkspace.save())
+  if typeof(saved) == "error" then
+    gWorkspace.guiLanguage = previous
+    index = 0
+    if previous == "de" then index = 1 end if
+    gui.Control.setSelectedIndex(gLayout.languageCombo, index)
+    _error(saved.message)
+    return
   end if
-  return output
+  for each entry in gCaptions.valuesArray()
+    gui.Control.setText(entry[0], _localized(entry[1]))
+  end for
+  for each entry in gPlaceholders.valuesArray()
+    winui.setPlaceholder(entry[0].handle, _localized(entry[1]))
+  end for
+  for each entry in gChoiceLabels.valuesArray()
+    _setChoices(entry[0], entry[1])
+  end for
+  _refreshSidebar(true)
+  _refreshProfiles()
+  _refreshHubLanguage()
+  _updatePendingLabel()
+  _updateSpeedLabel()
+  _layout()
+  gui.Application.redrawAll(gGui)
 end function
 
-function _readText(hwnd)
-  size = GetWindowTextLengthW(hwnd)
-  if size < 0 or size > 1000000 then return "" end if
-  data = bytes((size + 1) * 2, 0)
-  GetWindowTextW(hwnd, data, size + 1)
-  text = decode16Z(data)
-  if typeof(text) != "string" then return "" end if
-  return text
+function _handle(control)
+  if control is void or control == 0 then return 0 end if
+  return control.handle
+end function
+
+function _visible(control)
+  return winui.isVisible(_handle(control))
 end function
 
 function _numericText(value)
@@ -640,458 +523,154 @@ function _numericText(value)
   return result
 end function
 
-function _rect(left, top, right, bottom)
-  value = bytes(16, 0)
-  rawbytes.writeU32LE(value, 0, left)
-  rawbytes.writeU32LE(value, 4, top)
-  rawbytes.writeU32LE(value, 8, right)
-  rawbytes.writeU32LE(value, 12, bottom)
-  return value
-end function
-
-function _readPointer(value, offset)
-  return rawbytes.readU32LE(value, offset) | (rawbytes.readU32LE(value, offset + 4) << 32)
-end function
-
-function _drawText(hdc, value, left, top, right, bottom, font, color, flags)
-  SelectObject(hdc, font)
-  SetTextColor(hdc, color)
-  SetBkMode(hdc, 1)
-  DrawTextW(hdc, value, -1, _rect(left, top, right, bottom), flags | DT_NOPREFIX)
-end function
-
 function _clientSize()
-  global gApp
-  rect = bytes(16, 0)
-  GetClientRect(gApp.hwnd, rect)
-  return [rawbytes.readU32LE(rect, 8), rawbytes.readU32LE(rect, 12)]
-end function
-
-function _palette(theme)
-  if theme == "light" then return UiPalette(0x00FCFAF8, 0x00F9F5F1, 0x00FFFFFF, 0x00FAF7F5, 0x002D2117, 0x00796559, 0x00EB6325, 0x00EAE0D8, 0x00F5EEE9) end if
-  return UiPalette(COLOR_CANVAS, COLOR_SIDEBAR, COLOR_PANEL, COLOR_INPUT, COLOR_TEXT, COLOR_MUTED, COLOR_ACCENT, COLOR_BORDER, 0x003A3531)
-end function
-
-function _replaceBrushes()
-  global gSkin, gPalette
-  if gSkin.canvasBrush != 0 then DeleteObject(gSkin.canvasBrush) end if
-  if gSkin.sidebarBrush != 0 then DeleteObject(gSkin.sidebarBrush) end if
-  if gSkin.panelBrush != 0 then DeleteObject(gSkin.panelBrush) end if
-  if gSkin.inputBrush != 0 then DeleteObject(gSkin.inputBrush) end if
-  if gSkin.accentBrush != 0 then DeleteObject(gSkin.accentBrush) end if
-  if gSkin.buttonBrush != 0 then DeleteObject(gSkin.buttonBrush) end if
-  if gSkin.borderBrush != 0 then DeleteObject(gSkin.borderBrush) end if
-  gSkin.canvasBrush = CreateSolidBrush(gPalette.canvas)
-  gSkin.sidebarBrush = CreateSolidBrush(gPalette.sidebar)
-  gSkin.panelBrush = CreateSolidBrush(gPalette.panel)
-  gSkin.inputBrush = CreateSolidBrush(gPalette.input)
-  gSkin.accentBrush = CreateSolidBrush(gPalette.accent)
-  gSkin.buttonBrush = CreateSolidBrush(gPalette.button)
-  gSkin.borderBrush = CreateSolidBrush(gPalette.border)
-end function
-
-function _createSkin()
-  global gSkin, gPalette
-  gSkin = UiSkin(
-    CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
-    CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
-    CreateFontW(-26, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
-    CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"),
-    0, 0, 0, 0, 0, 0, 0
-  )
-  _replaceBrushes()
+  global gMainWindow
+  return [gui.Window.getClientWidth(gMainWindow), gui.Window.getClientHeight(gMainWindow)]
 end function
 
 function _setTheme(theme)
-  global gApp, gPalette, gWorkspace, gLayout, gPendingPreview
-  gPalette = _palette(theme)
-  _replaceBrushes()
-  dark = bytes(4, 0)
-  if theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
-  DwmSetWindowAttribute(gApp.hwnd, 20, dark, 4)
+  global gGui, gApp, gPalette, gSkin, gWorkspace, gPendingPreview
+  gPalette = winui.palette(theme)
+  gSkin.setPalette(gPalette)
+  _applyControlPalette()
+  winui.setDarkFrame(gApp.hwnd, theme == "dark")
   _formatTranscript()
   _formatTranscript(gPendingPreview)
   gWorkspace.theme = theme
   saved = try(gWorkspace.save())
-  RedrawWindow(gApp.hwnd, 0, 0, 0x0085)
-  for i = 0 to len(gLayout.drawerItems) - 1
-    InvalidateRect(gLayout.drawerItems[i].hwnd, 0, true)
-  end for
-end function
-
-function _freeSkin()
-  global gSkin
-  DeleteObject(gSkin.normalFont)
-  DeleteObject(gSkin.smallFont)
-  DeleteObject(gSkin.titleFont)
-  DeleteObject(gSkin.strongFont)
-  DeleteObject(gSkin.canvasBrush)
-  DeleteObject(gSkin.sidebarBrush)
-  DeleteObject(gSkin.panelBrush)
-  DeleteObject(gSkin.inputBrush)
-  DeleteObject(gSkin.accentBrush)
-  DeleteObject(gSkin.buttonBrush)
-  DeleteObject(gSkin.borderBrush)
+  gui.Application.redrawAll(gGui)
 end function
 
 function _paint()
   global gApp, gSkin, gLayout, gPalette, gWorkspace
-  paint = bytes(72, 0)
-  target = BeginPaint(gApp.hwnd, paint)
-  if target == 0 then return end if
   size = _clientSize()
-  width = size[0]
-  height = size[1]
-  memoryDC = CreateCompatibleDC(target)
-  bitmap = CreateCompatibleBitmap(target, width, height)
-  oldBitmap = SelectObject(memoryDC, bitmap)
-  hdc = memoryDC
-  FillRect(hdc, _rect(0, 0, width, height), gSkin.canvasBrush)
   if gLayout.drawerOpen then
-    _paintSettings(hdc, width, height)
-  else
-    FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
-    FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
-    FillRect(hdc, _rect(247, 91, width, 92), gSkin.borderBrush)
-    SelectObject(hdc, gSkin.accentBrush)
-    SelectObject(hdc, GetStockObject(8))
-    brandTop = 23
-    brandBottom = 61
-    RoundRect(hdc, 20, brandTop, 58, brandBottom, 14, 14)
-    _drawText(hdc, "M", 20, brandTop, 58, brandBottom, gSkin.strongFont, gPalette.sidebar, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-    _drawText(hdc, "MiniLLM", 70, brandTop, 226, brandBottom, gSkin.titleFont, gPalette.text, DT_VCENTER | DT_SINGLELINE)
-    _drawText(hdc, "PROJEKTE", 24, 79, 220, 99, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-    _drawText(hdc, "CHATS", 24, 240, 220, 263, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-    _drawText(hdc, "MODELL", 24, height - 121, 220, height - 101, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
-    SelectObject(hdc, gSkin.panelBrush)
-    RoundRect(hdc, 16, height - 98, 229, height - 28, 18, 18)
-    profile = _chatModel(gWorkspace.activeChatId)
-    generator = _selectedGenerator()
-    device = "In Einstellungen hinzufügen"
-    if generator is not void then
-      device = "Bild erzeugen · PNG"
-      if generator.extension == ".wav" then device = "Text vorlesen · WAV" end if
-    else if profile is not void then
-      device = "Lokal · " + profile.settings.backend
-      if profile.settings.remoteEndpoint != "" then device = profile.settings.remoteModel + " · Remote" end if
-    end if
-    _drawText(hdc, device, 29, height - 59, 215, height - 35, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
-    mainRight = width
-    chatTitle = "Neuer Chat"
-    selected = gWorkspace.findChat(gWorkspace.activeChatId)
-    if selected is not void then chatTitle = selected.title
-    else if gWorkspace.activeProjectId != "" then
-      project = gWorkspace.findProject(gWorkspace.activeProjectId)
-      if project is not void then chatTitle = project.name end if
-    end if
-    _drawText(hdc, chatTitle, 278, 22, mainRight - CHAT_METRICS_WIDTH - 32, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
-    if gApp.transcript == "" then
-      centerX = 247 + ((mainRight - 247) >> 1)
-      centerY = 130 + ((height - 330) >> 1)
-      heading = "Was möchtest du wissen?"
-      hint = "Wähle links ein Modell und sende eine Nachricht."
-      if profile is void then hint = "Wähle links einen Generator oder richte ein Chatmodell in den Einstellungen ein." end if
-      if generator is not void then
-        heading = generator.name
-        hint = "Beschreibe dein Bild. Jede Nachricht erzeugt ein neues PNG."
-        if generator.extension == ".wav" then hint = "Gib den Sprechtext ein. Mit [laughs] oder [whispers] steuerst du den Vortrag." end if
-      end if
-      _drawText(hdc, heading, 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-      _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-    end if
-    chatWidth = mainRight - 247 - 56
-    chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
-    SelectObject(hdc, gSkin.inputBrush)
-    RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
+    titles = [_tr("Model profiles", "Modellprofile"), _tr("Model profiles", "Modellprofile"), _tr("Model catalog", "Modellkatalog"), _tr("Project memory", "Projektgedächtnis"), _tr("General", "Allgemein"), _tr("Tools and permissions", "Werkzeuge und Rechte"), _tr("Tools and permissions", "Werkzeuge und Rechte"), _tr("Local models and direct download", "Lokale Modelle und Direktdownload")]
+    hints = [_tr("Set the source, response length and system prompt for each profile.", "Quelle, Antwortlänge und System-Prompt pro Profil festlegen."), _tr("Backend, context and sampling for the selected profile.", "Ausführung, Kontext und Sampling für das ausgewählte Profil."), _tr("Find, inspect and download GGUF models.", "GGUF-Modelle finden, prüfen und herunterladen."), _tr("Shared notes for all chats in this project.", "Gemeinsame Notizen für alle Chats des Projekts."), _tr("Choose the language, appearance and response display.", "Design und Antwortanzeige für die Chat-Anwendung."), _tr("Set access to files and chat context.", "Zugriff auf Dateien und Gesprächskontext festlegen."), _tr("Manage installed modules and allow their tools.", "Installierte Module verwalten und ihre Werkzeuge freigeben."), _tr("Use installed models or choose files directly from Hugging Face.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen.")]
+    index = gLayout.drawerPage - 1
+    winui.paint(gApp.hwnd, gSkin, gPalette, size[0], size[1], gLayout.drawerPage, titles[index], hints[index], "", "", gWorkspace.guiLanguage)
+    return
   end if
-  BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
-  SelectObject(memoryDC, oldBitmap)
-  DeleteObject(bitmap)
-  DeleteDC(memoryDC)
-  EndPaint(gApp.hwnd, paint)
+  profile = _chatModel(gWorkspace.activeChatId)
+  generator = _selectedGenerator()
+  device = _tr("Add in settings", "In Einstellungen hinzufügen")
+  if generator is not void then
+    device = _tr("Generate image · PNG", "Bild erzeugen · PNG")
+    if generator.extension == ".wav" then device = _tr("Read text aloud · WAV", "Text vorlesen · WAV") end if
+  else if profile is not void then
+    device = _tr("Local · ", "Lokal · ") + profile.settings.backend
+    if profile.settings.remoteEndpoint != "" then device = profile.settings.remoteModel + " · Remote" end if
+  end if
+  title = _tr("New chat", "Neuer Chat")
+  selected = gWorkspace.findChat(gWorkspace.activeChatId)
+  if selected is not void then title = selected.title
+  else if gWorkspace.activeProjectId != "" then
+    project = gWorkspace.findProject(gWorkspace.activeProjectId)
+    if project is not void then title = project.name end if
+  end if
+  heading = ""
+  hint = ""
+  if gApp.transcript == "" then
+    heading = _tr("What would you like to know?", "Was möchtest du wissen?")
+    hint = _tr("Choose a model on the left and send a message.", "Wähle links ein Modell und sende eine Nachricht.")
+    if profile is void then hint = _tr("Choose a generator on the left or set up a chat model in Settings.", "Wähle links einen Generator oder richte ein Chatmodell in den Einstellungen ein.") end if
+    if generator is not void then
+      heading = generator.name
+      hint = _tr("Describe your image. Each message generates a new PNG.", "Beschreibe dein Bild. Jede Nachricht erzeugt ein neues PNG.")
+      if generator.extension == ".wav" then hint = _tr("Enter the text to read. Use [laughs] or [whispers] to direct the voice.", "Gib den Sprechtext ein. Mit [laughs] oder [whispers] steuerst du den Vortrag.") end if
+    end if
+  end if
+  winui.paint(gApp.hwnd, gSkin, gPalette, size[0], size[1], 0, title, device, heading, hint, gWorkspace.guiLanguage)
 end function
 
-function _paintSettings(hdc, width, height)
-  global gSkin, gPalette, gLayout
-  FillRect(hdc, _rect(0, 0, 247, height), gSkin.sidebarBrush)
-  FillRect(hdc, _rect(247, 0, 248, height), gSkin.borderBrush)
-  FillRect(hdc, _rect(248, 83, width, 84), gSkin.borderBrush)
-  _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload"]
-  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen."]
-  index = gLayout.drawerPage - 1
-  _drawText(hdc, titles[index], 279, 22, width - 24, 55, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  _drawText(hdc, hints[index], 280, 56, width - 24, 79, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
-end function
-
-function _drawButton(pointer)
-  global gSkin, gLayout, gPalette, gCatalog
-  item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
-  id = rawbytes.readU32LE(item, 4)
-  state = rawbytes.readU32LE(item, 16)
-  hwnd = _readPointer(item, 24)
-  hdc = _readPointer(item, 32)
-  left = rawbytes.readU32LE(item, 40)
-  top = rawbytes.readU32LE(item, 44)
-  right = rawbytes.readU32LE(item, 48)
-  bottom = rawbytes.readU32LE(item, 52)
+function _buttonStyle(hwnd, nativeId)
+  global gGui, gLayout, gCatalog
+  control = gui.Events.controlByHandle(gGui, hwnd)
+  if control is void then return [false, false, false] end if
+  id = control.id
   primaryNav = id == ID_GENERAL_TAB or id == ID_MODEL_TAB or id == ID_HUB_TAB or id == ID_RIGHTS_TAB
-  backgroundBrush = gSkin.canvasBrush
-  if primaryNav then backgroundBrush = gSkin.sidebarBrush end if
-  FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
-  brush = gSkin.buttonBrush
-  textColor = gPalette.text
-  if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
-  if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE then brush = gSkin.inputBrush textColor = gPalette.muted end if
+  accent = id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL
+  muted = id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE
   page = gLayout.drawerPage
   selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7))
   selected = selected or (id == ID_PROFILE_BASIC and page == 1) or (id == ID_TUNING_TAB and page == 2) or (id == ID_TOOL_RULES_TAB and page == 6) or (id == ID_MODULES_TAB and page == 7)
   selected = selected or (id == ID_CATALOG_TAB and page == 3 and gCatalog.source == hub.HUGGING_FACE) or (id == ID_MODELSCOPE_TAB and page == 3 and gCatalog.source == hub.MODEL_SCOPE) or (id == ID_LOCAL_MODELS_TAB and page == 8)
-  if selected then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
-  if (state & 4) != 0 then brush = gSkin.panelBrush textColor = gPalette.muted end if
-  if (state & 1) != 0 then brush = gSkin.borderBrush textColor = gPalette.text end if
-  SelectObject(hdc, brush)
-  SelectObject(hdc, GetStockObject(8))
-  RoundRect(hdc, left, top, right, bottom, 16, 16)
-  label = _readText(hwnd)
-  if label == "" and id == ID_AUDIO then label = "+ Audio" end if
-  font = gSkin.strongFont
-  if primaryNav then
-    _drawText(hdc, label, left + 16, top, right - 6, bottom, font, textColor, DT_VCENTER | DT_SINGLELINE)
-  else
-    _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-  end if
+  return [primaryNav, accent or selected, muted]
 end function
 
-function _drawCombo(pointer)
-  global gSkin, gPalette
-  item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
-  index = rawbytes.readU32LE(item, 8)
-  state = rawbytes.readU32LE(item, 16)
-  hwnd = _readPointer(item, 24)
-  hdc = _readPointer(item, 32)
-  left = rawbytes.readU32LE(item, 40)
-  top = rawbytes.readU32LE(item, 44)
-  right = rawbytes.readU32LE(item, 48)
-  bottom = rawbytes.readU32LE(item, 52)
-  brush = gSkin.inputBrush
-  color = gPalette.text
-  if (state & 1) != 0 then brush = gSkin.accentBrush color = gPalette.sidebar end if
-  FillRect(hdc, _rect(left, top, right, bottom), brush)
-  if index == 0xFFFFFFFF then return end if
-  length = SendMessageW(hwnd, CB_GETLBTEXTLEN, index, 0)
-  if length < 0 or length > 1024 then return end if
-  buffer = bytes((length + 1) * 2, 0)
-  SendMessageBufferW(hwnd, CB_GETLBTEXT, index, buffer)
-  label = decode16Z(buffer)
-  if typeof(label) == "string" then _drawText(hdc, label, left + 6, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
-end function
-
-function _drawList(pointer)
-  global gSkin, gPalette, gNav, gCatalog
-  item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
-  index = rawbytes.readU32LE(item, 8)
-  state = rawbytes.readU32LE(item, 16)
-  hwnd = _readPointer(item, 24)
-  hdc = _readPointer(item, 32)
-  left = rawbytes.readU32LE(item, 40)
-  top = rawbytes.readU32LE(item, 44)
-  right = rawbytes.readU32LE(item, 48)
-  bottom = rawbytes.readU32LE(item, 52)
-  brush = gSkin.sidebarBrush
-  color = gPalette.text
-  heading = hwnd == gNav.chatList and index < len(gNav.chatIds) and gNav.chatIds[index] == ""
-  font = gSkin.normalFont
-  if heading then
-    color = gPalette.muted
-    font = gSkin.smallFont
-  else if (state & 1) != 0 then brush = gSkin.buttonBrush end if
-  FillRect(hdc, _rect(left, top, right, bottom), brush)
-  if index == 0xFFFFFFFF then return end if
-  if hwnd == gCatalog.results and index < len(gCatalog.models) then
+function _listRow(hwnd, index)
+  global gNav, gCatalog
+  if hwnd == _handle(gNav.chatList) and index < len(gNav.chatIds) and gNav.chatIds[index] == "" then return [true, "", ""] end if
+  if hwnd == _handle(gCatalog.results) and index < len(gCatalog.models) then
     model = gCatalog.models[index]
     slash = strings.indexOf(model.repo, "/", 0)
     title = strings.substr(model.repo, slash + 1, len(model.repo) - slash - 1)
     subtitle = strings.substr(model.repo, 0, slash) + "  ·  " + _catalogTask(model.task) + "  ·  " + str(model.downloads) + " Downloads"
-    _drawText(hdc, title, left + 10, top + 3, right - 6, top + 24, gSkin.strongFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
-    _drawText(hdc, subtitle, left + 10, top + 25, right - 6, bottom - 3, gSkin.smallFont, gPalette.muted, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
-    return
+    return [false, title, subtitle]
   end if
-  length = SendMessageW(hwnd, LB_GETTEXTLEN, index, 0)
-  if length < 0 or length > 1024 then return end if
-  buffer = bytes((length + 1) * 2, 0)
-  SendMessageBufferW(hwnd, LB_GETTEXT, index, buffer)
-  label = decode16Z(buffer)
-  if typeof(label) == "string" then _drawText(hdc, label, left + 10, top, right - 4, bottom, font, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
+  return void
 end function
 
-function _measureCombo(pointer)
-  item = bytes(32, 0)
-  MoveNativeBytes(item, pointer, 32)
-  rawbytes.writeU32LE(item, 16, 29)
-  CopyNativeBytes(pointer, item, 32)
+function _applyControlPalette()
+  global gLayout, gPalette
+  sidebar = winui.colorHex(gPalette.sidebar)
+  canvas = winui.colorHex(gPalette.canvas)
+  input = winui.colorHex(gPalette.input)
+  text = winui.colorHex(gPalette.text)
+  muted = winui.colorHex(gPalette.muted)
+  for each entry in gLayout.themedControls
+    control = entry.control
+    background = canvas
+    foreground = text
+    if entry.role == "sidebar" then background = sidebar foreground = muted
+    else if entry.role == "canvasMuted" then foreground = muted
+    else if entry.role == "inputMuted" then background = input foreground = muted
+    else if entry.role == "input" or (entry.role == "drawerEdit" and control.enabled) then background = input end if
+    gui.Control.setForeground(control, foreground)
+    gui.Control.setBackground(control, background)
+    if control.kind == "ComboBox" then winui.styleComboPopup(control, muted, input) end if
+  end for
 end function
 
-function _controlColor(hdc, child, message)
-  global gApp, gSkin, gLayout, gPalette, gNav, gSpeedLabel, gPendingLabel, gPendingPreview
-  brush = gSkin.sidebarBrush
-  background = gPalette.sidebar
-  textColor = gPalette.muted
-  if child == gApp.transcriptEdit then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
-  if child == gPendingPreview then brush = gSkin.canvasBrush background = gPalette.canvas textColor = gPalette.text end if
-  if child == gApp.inputEdit then brush = gSkin.inputBrush background = gPalette.input textColor = gPalette.text end if
-  if child == gApp.statusLabel or child == gSpeedLabel or child == gPendingLabel then brush = gSkin.canvasBrush background = gPalette.canvas end if
-  if len(gLayout.drawerItems) > 0 then
-    for i = 0 to len(gLayout.drawerItems) - 1
-      if child == gLayout.drawerItems[i].hwnd then
-        brush = gSkin.canvasBrush
-        background = gPalette.canvas
-        textColor = gPalette.text
-        break
-      end if
-    end for
-  end if
-  if (message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX) and child != gApp.inputEdit and child != gApp.transcriptEdit and child != gPendingPreview and child != gNav.projectList and child != gNav.chatList then
-    brush = gSkin.inputBrush
-    background = gPalette.input
-  end if
-  SetTextColor(hdc, textColor)
-  SetBkColor(hdc, background)
-  return brush
+function _setDrawerEditEnabled(control, enabled)
+  global gPalette
+  if control.enabled == enabled then return end if
+  gui.Control.setEnabled(control, enabled)
+  background = gPalette.canvas
+  if enabled then background = gPalette.input end if
+  gui.Control.setBackground(control, winui.colorHex(background))
 end function
 
 function _status(value)
   global gApp
-  if gApp.statusLabel != 0 then SetWindowTextW(gApp.statusLabel, value) end if
+  if _handle(gApp.statusLabel) != 0 then _setCaption(gApp.statusLabel, value) end if
 end function
 
 function _settingsStatus(value)
   global gProfileUi
-  if gProfileUi.pageStatus != 0 then SetWindowTextW(gProfileUi.pageStatus, value) end if
+  if _handle(gProfileUi.pageStatus) != 0 then _setCaption(gProfileUi.pageStatus, value) end if
 end function
 
 function _formatTranscript(target = void)
   global gApp, gPalette
   if target is void then target = gApp.transcriptEdit end if
-  if target == 0 then return end if
-  SendMessageW(target, EM_SETBKGNDCOLOR, 0, gPalette.canvas)
-  format = bytes(92, 0)
-  rawbytes.writeU32LE(format, 0, 92)
-  rawbytes.writeU32LE(format, 4, 0x40000000)
-  rawbytes.writeU32LE(format, 20, gPalette.text)
-  SendMessageBufferW(target, EM_SETCHARFORMAT, 4, format)
-end function
-
-function _selectTextEnd(hwnd)
-  length = GetWindowTextLengthW(hwnd)
-  SendMessageW(hwnd, EM_SETSEL, length, length)
-end function
-
-function _transcriptEnd(hwnd)
-  options = bytes(8)
-  rawbytes.writeU32LE(options, 0, GTL_NUMCHARS)
-  rawbytes.writeU32LE(options, 4, 1200)
-  return SendMessageW(hwnd, EM_GETTEXTLENGTHEX, nativeBytesPtr(options), 0)
-end function
-
-function _firstVisibleLine(hwnd)
-  return SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0)
-end function
-
-function _scrollAtBottom(hwnd)
-  info = bytes(28, 0)
-  rawbytes.writeU32LE(info, 0, 28)
-  rawbytes.writeU32LE(info, 4, 0x07)
-  if not GetScrollInfo(hwnd, SB_VERT, info) then return true end if
-  maximum = rawbytes.readU32LE(info, 12)
-  page = rawbytes.readU32LE(info, 16)
-  position = rawbytes.readU32LE(info, 20)
-  return position + page >= maximum
-end function
-
-// Keep the first visible character as the anchor when word wrapping changes.
-function _scrollAnchor(hwnd)
-  if _scrollAtBottom(hwnd) then return -1 end if
-  return SendMessageW(hwnd, EM_LINEINDEX, _firstVisibleLine(hwnd), 0)
-end function
-
-function _restoreScroll(hwnd, anchor)
-  if anchor < 0 then SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0) return end if
-  line = SendMessageW(hwnd, EM_EXLINEFROMCHAR, 0, anchor)
-  offset = line - _firstVisibleLine(hwnd)
-  if offset != 0 then SendMessageW(hwnd, EM_LINESCROLL, 0, offset) end if
-end function
-
-struct TranscriptView
-  anchor
-  selection
-end struct
-
-function _captureTranscriptView(hwnd)
-  selection = bytes(8)
-  SendMessageBufferW(hwnd, EM_EXGETSEL, 0, selection)
-  return TranscriptView(_scrollAnchor(hwnd), selection)
-end function
-
-function _restoreTranscriptView(hwnd, view)
-  SendMessageBufferW(hwnd, EM_EXSETSEL, 0, view.selection)
-  _restoreScroll(hwnd, view.anchor)
-end function
-
-function _transcriptView()
-  global gApp
-  if IsWindowVisible(gApp.transcriptEdit) then return _captureTranscriptView(gApp.transcriptEdit) end if
-end function
-
-function _wideText(value)
-  required = _wideSize(65001, 8, value, -1, 0, 0)
-  if required <= 0 then return end if
-  wide = bytes(required * 2, 0)
-  if _wideBytes(65001, 8, value, -1, wide, required) <= 0 then return end if
-  return wide
-end function
-
-function _replaceTranscriptSelection(hwnd, value)
-  // The compiler's wstr conversion buffer is too small for long chat messages.
-  if len(value) < 4000 then SendMessageTextW(hwnd, EM_REPLACESEL, 0, value) return end if
-  wide = _wideText(value)
-  if wide is not void then SendMessageBufferW(hwnd, EM_REPLACESEL, 0, wide) end if
-end function
-
-function _appendTranscriptText(hwnd, value)
-  view = _captureTranscriptView(hwnd)
-  _selectTextEnd(hwnd)
-  _replaceTranscriptSelection(hwnd, value)
-  _restoreTranscriptView(hwnd, view)
-end function
-
-function _replaceTranscriptText(hwnd, start, value)
-  view = _captureTranscriptView(hwnd)
-  SendMessageW(hwnd, EM_SETSEL, start, GetWindowTextLengthW(hwnd))
-  _replaceTranscriptSelection(hwnd, value)
-  _restoreTranscriptView(hwnd, view)
-end function
-
-function _replaceTranscriptCharacter(hwnd, index, value)
-  view = _captureTranscriptView(hwnd)
-  SendMessageW(hwnd, EM_SETSEL, index, index + 1)
-  SendMessageTextW(hwnd, EM_REPLACESEL, 0, value)
-  _restoreTranscriptView(hwnd, view)
+  if _handle(target) != 0 then winui.formatRichText(target.handle, gPalette.canvas, gPalette.text) end if
 end function
 
 function _scrollTranscript()
   global gApp
-  if gApp.transcriptEdit == 0 then return end if
-  SendMessageW(gApp.transcriptEdit, WM_VSCROLL, SB_BOTTOM, 0)
+  if _handle(gApp.transcriptEdit) != 0 then winui.scrollToEnd(gApp.transcriptEdit.handle) end if
+end function
+
+function _transcriptView()
+  global gApp
+  if _visible(gApp.transcriptEdit) then return winui.captureRichTextView(gApp.transcriptEdit.handle) end if
 end function
 
 function _error(value)
-  global gApp, gLayout
+  global gGui, gLayout
   if gLayout.drawerOpen then _settingsStatus(value) else _status(value) end if
-  MessageBoxW(gApp.hwnd, value, "MiniLLMGui", 0x10)
+  gui.Dialog.errorMessage(gGui, "MiniLLMGui", _localized(value))
 end function
 
 function _append(value)
@@ -1099,9 +678,9 @@ function _append(value)
   wasEmpty = gApp.transcript == ""
   gApp.transcript = gApp.transcript + value
   if len(gApp.transcript) > 60000 then gApp.transcript = strings.substr(gApp.transcript, len(gApp.transcript) - 50000, 50000) end if
-  if wasEmpty then ShowWindow(gApp.transcriptEdit, 5) end if
-  _appendTranscriptText(gApp.transcriptEdit, value)
-  if wasEmpty then InvalidateRect(gApp.hwnd, 0, false) end if
+  if wasEmpty then gui.Control.setVisible(gApp.transcriptEdit, true) end if
+  winui.appendText(gApp.transcriptEdit.handle, value)
+  if wasEmpty then winui.invalidate(gApp.hwnd, false) end if
 end function
 
 function _insertRtf(rtf, target = void, replaceFrom = -1)
@@ -1109,28 +688,16 @@ function _insertRtf(rtf, target = void, replaceFrom = -1)
   if target is void then target = gApp.transcriptEdit end if
   view = void
   if target == gApp.transcriptEdit then view = _transcriptView() end if
-  data = bytes(rtf)
-  terminated = bytes(len(data) + 1, 0)
-  CopyNativeBytes(nativeBytesPtr(terminated), data, len(data))
-  options = bytes(8, 0)
-  rawbytes.writeU32LE(options, 0, 2)
-  rawbytes.writeU32LE(options, 4, 65001)
-  if replaceFrom < 0 then _selectTextEnd(target)
-  else SendMessageW(target, EM_SETSEL, replaceFrom, GetWindowTextLengthW(target)) end if
-  before = GetWindowTextLengthW(target)
-  SendMessageW(target, EM_SETREADONLY, 0, 0)
-  inserted = SendMessageBufferW(target, EM_SETTEXTEX, nativeBytesPtr(options), terminated)
-  SendMessageW(target, EM_SETREADONLY, 1, 0)
-  after = GetWindowTextLengthW(target)
+  inserted = winui.insertRtf(target.handle, rtf, replaceFrom)
   _formatTranscript(target)
-  if view is not void then _restoreTranscriptView(target, view) end if
-  return inserted > 0 and (replaceFrom >= 0 or after > before)
+  if view is not void then winui.restoreRichTextView(target.handle, view) end if
+  return inserted
 end function
 
 function _appendMarkdown(value)
   global gApp
   if gApp.markdownStart < 0 then
-    gApp.markdownStart = _transcriptEnd(gApp.transcriptEdit)
+    gApp.markdownStart = winui.textEnd(gApp.transcriptEdit.handle)
   end if
   gApp.markdownText = gApp.markdownText + value
   _append(value)
@@ -1143,28 +710,12 @@ function _finishMarkdown()
   text = gApp.markdownText
   gApp.markdownStart = -1
   gApp.markdownText = ""
-  rect = bytes(16)
-  GetClientRect(gApp.transcriptEdit, rect)
-  width = math.max(120, rawbytes.readU32LE(rect, 8) - 48)
+  width = math.max(120, gApp.transcriptEdit.width - 48)
   formatted = markdown.render(text, width * 15)
   if formatted is void then return end if
   if not _insertRtf(formatted, gApp.transcriptEdit, start) then
-    _replaceTranscriptText(gApp.transcriptEdit, start, text)
+    winui.replaceText(gApp.transcriptEdit.handle, start, text)
   end if
-end function
-
-function _chatTextPosition(needle)
-  global gApp
-  query = bytes(32)
-  rawbytes.writeU32LE(query, 4, 0xFFFFFFFF)
-  wide = _wideText(needle)
-  if wide is void then return end if
-  _putPointer(query, 8, nativeBytesPtr(wide))
-  index = SendMessageBufferW(gApp.transcriptEdit, EM_FINDTEXTEXW, 1, query)
-  if index == -1 then return end if
-  point = bytes(8)
-  SendMessageW(gApp.transcriptEdit, EM_POSFROMCHAR, nativeBytesPtr(point), index)
-  return [rawbytes.readU32LE(point, 0), rawbytes.readU32LE(point, 4)]
 end function
 
 function _smokeMarkdown()
@@ -1176,15 +727,11 @@ function _smokeMarkdown()
   _handleEvent(chat.AgentEvent("text", "### Beispiel\n```text\n{\\rtf1}\n```\n- Grüße", void, void, void))
   _finishMarkdown()
   _append("\r\n\r\nDU\r\nNächste Nachricht.")
-  UpdateWindow(gApp.transcriptEdit)
-  content = _readText(gApp.transcriptEdit)
-  first = _chatTextPosition("Planet")
-  second = _chatTextPosition("Typ")
-  SendMessageW(gApp.transcriptEdit, EM_SETSEL, start, start + 1)
-  format = bytes(92)
-  rawbytes.writeU32LE(format, 0, 92)
-  SendMessageBufferW(gApp.transcriptEdit, EM_GETCHARFORMAT, 1, format)
-  bold = (rawbytes.readU32LE(format, 8) & 1) != 0
+  winui.refresh(gApp.transcriptEdit.handle)
+  content = gui.Control.getText(gApp.transcriptEdit)
+  first = winui.textPosition(gApp.transcriptEdit.handle, "Planet")
+  second = winui.textPosition(gApp.transcriptEdit.handle, "Typ")
+  bold = winui.isBold(gApp.transcriptEdit.handle, start)
   table = first is not void and second is not void and first[1] == second[1] and second[0] > first[0]
   clean = not strings.contains(content, "**") and not strings.contains(content, ":---:") and strings.contains(content, "Übersicht 🌍") and strings.contains(content, "Heiß und kalt") and strings.contains(content, "{\\rtf1}") and strings.contains(content, "a|b") and strings.contains(content, "Nächste Nachricht.")
   if bold and table and clean then return "markdown ok" end if
@@ -1193,100 +740,51 @@ end function
 
 function _smokeScroll()
   global gApp, gPendingLabel, gPendingPreview
-  hwnd = gApp.transcriptEdit
+  hwnd = gApp.transcriptEdit.handle
   _append("DU\r\nHello from the user.\r\n\r\nMINILLM\r\n")
   _handleEvent(chat.AgentEvent("text", "Hello from MiniLLM.", void, void, void))
   _finishMarkdown()
   _append("\r\n\r\n")
-  content = _readText(hwnd)
-  if not IsWindowVisible(hwnd) or _firstVisibleLine(hwnd) != 0 or not strings.contains(content, "Hello from the user.") or not strings.contains(content, "Hello from MiniLLM.") then return "short chat is not visible" end if
-  if IsWindowVisible(gPendingLabel) or IsWindowVisible(gPendingPreview) then return "empty attachment preview is visible" end if
+  content = gui.Control.getText(gApp.transcriptEdit)
+  if not _visible(gApp.transcriptEdit) or winui.firstVisibleLine(hwnd) != 0 or not strings.contains(content, "Hello from the user.") or not strings.contains(content, "Hello from MiniLLM.") then return "short chat is not visible" end if
+  if _visible(gPendingLabel) or _visible(gPendingPreview) then return "empty attachment preview is visible" end if
 
   lines = sb.StringBuilder.withCapacity(30000)
   for i = 1 to 3000
     lines.appendString("Line " + str(i) + "\r\n")
   end for
-  wasAtBottom = _scrollAtBottom(hwnd)
+  wasAtBottom = winui.scrollAtBottom(hwnd)
   _append(lines.toString())
-  firstLine = _firstVisibleLine(hwnd)
-  atBottom = _scrollAtBottom(hwnd)
+  firstLine = winui.firstVisibleLine(hwnd)
+  atBottom = winui.scrollAtBottom(hwnd)
   if not atBottom or firstLine < 2800 then
-    return "long chat did not scroll to the last reply · before append " + str(wasAtBottom) + " · at bottom " + str(atBottom) + " · first line " + str(firstLine) + " · length " + str(_transcriptEnd(hwnd))
+    beforeForced = firstLine
+    winui.scrollToEnd(hwnd)
+    return "long chat did not scroll to the last reply · before append " + str(wasAtBottom) + " · at bottom " + str(atBottom) + " · first line " + str(beforeForced) + " · forced line " + str(winui.firstVisibleLine(hwnd)) + " · length " + str(winui.textEnd(hwnd))
   end if
 
-  SendMessageW(hwnd, EM_SETSEL, 0, 2)
-  SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0)
-  SendMessageW(hwnd, WM_VSCROLL, SB_PAGEUP, 0)
-  before = _captureTranscriptView(hwnd)
-  if before.anchor < 0 or _firstVisibleLine(hwnd) < 2800 then return "could not scroll up from the newest reply" end if
+  winui.SendMessageW(hwnd, winui.EM_SETSEL, 0, 2)
+  winui.scrollToEnd(hwnd)
+  winui.SendMessageW(hwnd, winui.WM_VSCROLL, 2, 0)
+  before = winui.captureRichTextView(hwnd)
+  if before.anchor < 0 or winui.firstVisibleLine(hwnd) < 2800 then return "could not scroll up from the newest reply" end if
   _handleEvent(chat.AgentEvent("text", "**First streamed piece.**\r\n", void, void, void))
   _handleEvent(chat.AgentEvent("text", "Second streamed piece.\r\n", void, void, void))
-  if _scrollAnchor(hwnd) != before.anchor then return "streaming moved the reading position" end if
+  if winui.scrollAnchor(hwnd) != before.anchor then return "streaming moved the reading position" end if
   _finishMarkdown()
-  _replaceTranscriptCharacter(hwnd, _transcriptEnd(hwnd) - 2, "!")
+  winui.replaceCharacter(hwnd, winui.textEnd(hwnd) - 2, "!")
   gApp.filePath = "scroll-test.txt"
   _updatePendingLabel()
   gApp.filePath = ""
   _updatePendingLabel()
-  after = _captureTranscriptView(hwnd)
+  after = winui.captureRichTextView(hwnd)
   if after.anchor != before.anchor then return "formatting or layout moved the reading position" end if
-  if rawbytes.readU32LE(after.selection, 0) != rawbytes.readU32LE(before.selection, 0) or rawbytes.readU32LE(after.selection, 4) != rawbytes.readU32LE(before.selection, 4) then return "generation cleared the user's selection" end if
+  if after.selection[0] != before.selection[0] or after.selection[4] != before.selection[4] then return "generation cleared the user's selection" end if
 
-  SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM, 0)
+  winui.scrollToEnd(hwnd)
   _handleEvent(chat.AgentEvent("text", lines.toString(), void, void, void))
-  if not _scrollAtBottom(hwnd) or _firstVisibleLine(hwnd) < 5800 then return "scrolling to the end did not resume following" end if
+  if not winui.scrollAtBottom(hwnd) or winui.firstVisibleLine(hwnd) < 5800 then return "scrolling to the end did not resume following" end if
   return "scroll ok"
-end function
-
-function _imageRtf(path, maxWidth = 420, maxHeight = 260)
-  global gGdiToken, gPreviewCounter
-  if gGdiToken == 0 then return error(1785, "Bildvorschau nicht verfügbar") end if
-  imageSlot = bytes(8, 0)
-  if GdipLoadImageFromFile(path, imageSlot) != 0 then return error(1785, "Bild kann nicht dekodiert werden") end if
-  image = _readPointer(imageSlot, 0)
-  widthSlot = bytes(4, 0)
-  heightSlot = bytes(4, 0)
-  widthOk = GdipGetImageWidth(image, widthSlot)
-  heightOk = GdipGetImageHeight(image, heightSlot)
-  width = rawbytes.readU32LE(widthSlot, 0)
-  height = rawbytes.readU32LE(heightSlot, 0)
-  if widthOk != 0 or heightOk != 0 or width == 0 or height == 0 or width > 20000 or height > 20000 then GdipDisposeImage(image) return error(1785, "Ungültige Bildgröße") end if
-  previewWidth = width
-  previewHeight = height
-  if width > maxWidth or height > maxHeight then
-    if width * maxHeight > height * maxWidth then
-      previewWidth = maxWidth
-      previewHeight = math.floorInt(height * maxWidth * 1.0 / width)
-    else
-      previewHeight = maxHeight
-      previewWidth = math.floorInt(width * maxHeight * 1.0 / height)
-    end if
-  end if
-  if previewWidth < 1 then previewWidth = 1 end if
-  if previewHeight < 1 then previewHeight = 1 end if
-  thumbnailSlot = bytes(8, 0)
-  created = GdipGetImageThumbnail(image, previewWidth, previewHeight, thumbnailSlot, 0, 0)
-  GdipDisposeImage(image)
-  if created != 0 then return error(1785, "Bildvorschau konnte nicht erzeugt werden") end if
-  thumbnail = _readPointer(thumbnailSlot, 0)
-  tempBuffer = bytes(520, 0)
-  pathLength = GetTempPathW(260, tempBuffer)
-  if pathLength == 0 or pathLength >= 260 then GdipDisposeImage(thumbnail) return error(1785, "Temporärer Ordner nicht verfügbar") end if
-  tempRoot = decode16Z(tempBuffer)
-  gPreviewCounter = gPreviewCounter + 1
-  tempFile = tempRoot + "MiniLLM-preview-" + str(GetCurrentProcessId()) + "-" + str(gPreviewCounter) + ".png"
-  encoder = bytes(16, 0)
-  pngClsid = [6, 244, 124, 85, 4, 26, 211, 17, 154, 115, 0, 0, 248, 30, 243, 46]
-  for i = 0 to 15
-    encoder[i] = pngClsid[i]
-  end for
-  saved = GdipSaveImageToFile(thumbnail, tempFile, encoder, 0)
-  GdipDisposeImage(thumbnail)
-  if saved != 0 then DeleteFileW(tempFile) return error(1785, "Bildvorschau konnte nicht gespeichert werden") end if
-  picture = try(files.readAllBytes(tempFile, 2000000))
-  DeleteFileW(tempFile)
-  if typeof(picture) == "error" then return picture end if
-  return "{\\rtf1\\ansi{\\pict\\pngblip\\picw" + str(previewWidth) + "\\pich" + str(previewHeight) + "\\picwgoal" + str(previewWidth * 15) + "\\pichgoal" + str(previewHeight * 15) + " " + rawbytes.toHex(picture) + "}}"
 end function
 
 function _isImageFile(path)
@@ -1295,44 +793,46 @@ function _isImageFile(path)
 end function
 
 function _appendAttachment(path, kind)
+  global gImagePreview
   if kind == "file" and _isImageFile(path) then kind = "image" end if
   name = paths.fileName(path)
   if name == "" then name = path end if
   if kind == "image" then
     _append("🖼  " + name + "\r\n")
     if fs.isFile(path) then
-      rtf = try(_imageRtf(path))
+      rtf = try(gImagePreview.rtf(path, 420, 260))
       if typeof(rtf) == "string" and _insertRtf(rtf) then _append("\r\n") return true end if
     end if
-    _append("[Bildvorschau nicht verfügbar]\r\n")
+    _append(_tr("[Image preview unavailable]\r\n", "[Bildvorschau nicht verfügbar]\r\n"))
     return false
   end if
   if kind == "audio" then _append("♫  Audio: " + name + "\r\n") return true end if
-  _append("▣  Datei: " + name + "\r\n")
+  _append(_tr("▣  File: ", "▣  Datei: ") + name + "\r\n")
   return true
 end function
 
 function _updatePendingLabel()
+  global gImagePreview
   global gApp, gPendingLabel, gPendingPreview
-  if gPendingLabel == 0 then return end if
+  if _handle(gPendingLabel) == 0 then return end if
   label = ""
-  if gApp.mediaPath != "" then label = "Angehängt: " + paths.fileName(gApp.mediaPath) end if
-  if gApp.filePath != "" then label = "Datei: " + paths.fileName(gApp.filePath) end if
-  SetWindowTextW(gPendingLabel, label)
-  if gPendingPreview != 0 then
+  if gApp.mediaPath != "" then label = _tr("Attached: ", "Angehängt: ") + paths.fileName(gApp.mediaPath) end if
+  if gApp.filePath != "" then label = _tr("File: ", "Datei: ") + paths.fileName(gApp.filePath) end if
+  gui.Control.setText(gPendingLabel, label)
+  if _handle(gPendingPreview) != 0 then
     path = gApp.mediaPath
     if gApp.filePath != "" then path = gApp.filePath end if
-    SetWindowTextW(gPendingPreview, "")
+    gui.Control.setText(gPendingPreview, "")
     if path != "" then
       shown = false
       if _isImageFile(path) and fs.isFile(path) then
-        preview = try(_imageRtf(path, 280, 62))
+        preview = try(gImagePreview.rtf(path, 280, 62))
         if typeof(preview) == "string" then shown = _insertRtf(preview, gPendingPreview) end if
       end if
       if not shown then
-        caption = "▣ Datei: " + paths.fileName(path)
+        caption = _tr("▣ File: ", "▣ Datei: ") + paths.fileName(path)
         if gApp.mediaPath != "" then caption = "♫ Audio: " + paths.fileName(path) end if
-        SetWindowTextW(gPendingPreview, caption)
+        gui.Control.setText(gPendingPreview, caption)
       end if
     end if
     _layout()
@@ -1340,62 +840,36 @@ function _updatePendingLabel()
 end function
 
 function _fileDialog(saveFile, title)
-  global gApp
-  selected = bytes(8192, 0)
-  caption = _wideAscii(title)
-  options = bytes(152, 0)
-  rawbytes.writeU32LE(options, 0, 152)
-  _putPointer(options, 8, gApp.hwnd)
-  _putPointer(options, 48, nativeBytesPtr(selected))
-  rawbytes.writeU32LE(options, 56, 4096)
-  _putPointer(options, 88, nativeBytesPtr(caption))
-  flags = 0x00080000 | 0x00000800
-  if saveFile then flags = flags | 0x00000002 else flags = flags | 0x00001000 end if
-  rawbytes.writeU32LE(options, 96, flags)
-  chosen = false
-  if saveFile then chosen = GetSaveFileNameW(options) else chosen = GetOpenFileNameW(options) end if
-  if not chosen then return "" end if
-  result = decode16Z(selected)
-  if typeof(result) != "string" then return "" end if
-  return result
+  global gGui
+  filter = _tr("All files (*.*)|*.*", "Alle Dateien (*.*)|*.*")
+  selected = ""
+  if saveFile then selected = try(gui.Dialog.pickSaveFile(gGui, _localized(title), filter))
+  else selected = try(gui.Dialog.pickOpenFile(gGui, _localized(title), filter)) end if
+  if typeof(selected) == "error" then _error(selected.message) return "" end if
+  return selected
 end function
 
 function _chooseFolder()
-  global gApp
-  display = bytes(520, 0)
-  title = _wideAscii("Projektverzeichnis auswählen")
-  info = bytes(64, 0)
-  _putPointer(info, 0, gApp.hwnd)
-  _putPointer(info, 16, nativeBytesPtr(display))
-  _putPointer(info, 24, nativeBytesPtr(title))
-  rawbytes.writeU32LE(info, 32, 0x51)
-  pidl = SHBrowseForFolderW(info)
-  if pidl == 0 then return "" end if
-  selected = bytes(65536, 0)
-  valid = SHGetPathFromIDListW(pidl, selected)
-  CoTaskMemFree(pidl)
-  if not valid then return "" end if
-  folder = decode16Z(selected)
-  if typeof(folder) != "string" then return "" end if
-  return folder
+  global gGui
+  return gui.Dialog.pickFolder(gGui, _tr("Choose project folder", "Projektverzeichnis auswählen"))
 end function
 
 function _themeLabel()
   global gWorkspace
-  if gWorkspace.theme == "dark" then return "Tagmodus einschalten" end if
-  return "Nachtmodus einschalten"
+  if gWorkspace.theme == "dark" then return ["Enable light mode", "Tagmodus einschalten"] end if
+  return ["Enable dark mode", "Nachtmodus einschalten"]
 end function
 
 function _durationLabel(milliseconds)
   if milliseconds < 0 then return "– s" end if
   if milliseconds < 1000 then return str(milliseconds) + " ms" end if
   tenths = (milliseconds + 50) div 100
-  return str(tenths div 10) + "," + str(tenths % 10) + " s"
+  return str(tenths div 10) + _tr(".", ",") + str(tenths % 10) + " s"
 end function
 
 function _updateSpeedLabel(now = -1)
   global gSpeedLabel, gWorkspace, gInference
-  if gSpeedLabel == 0 then return end if
+  if _handle(gSpeedLabel) == 0 then return end if
   rate = 0.0
   elapsed = -1
   record = gWorkspace.findChat(gWorkspace.activeChatId)
@@ -1414,11 +888,11 @@ function _updateSpeedLabel(now = -1)
       elapsed = turn.generationMs
     end if
   end if
-  label = chat.formatTokenRate(rate) + " Tok/s · " + _durationLabel(elapsed)
+  label = chat.formatTokenRate(rate) + _tr(" tok/s · ", " Tok/s · ") + _durationLabel(elapsed)
   if record is not void and record.lastVoiceReplyMs >= 0 then
-    label = label + " · Bis Sprachausgabe " + _durationLabel(record.lastVoiceReplyMs)
+    label = label + _tr(" · Time to speech ", " · Bis Sprachausgabe ") + _durationLabel(record.lastVoiceReplyMs)
   end if
-  if _readText(gSpeedLabel) != label then SetWindowTextW(gSpeedLabel, label) end if
+  if gSpeedLabel.text != label then gui.Control.setText(gSpeedLabel, label) end if
 end function
 
 function _updateGenerationUi(now)
@@ -1435,36 +909,36 @@ function _updateGenerationUi(now)
     frames = ["◐", "◓", "◑", "◒"]
     glyph = frames[frame]
   end if
-  _replaceTranscriptCharacter(gApp.transcriptEdit, gApp.spinnerOffset, glyph)
+  winui.replaceCharacter(gApp.transcriptEdit.handle, gApp.spinnerOffset, glyph)
   gApp.spinnerFrame = frame
 end function
 
-function _refreshSidebar()
+function _refreshSidebar(captionsOnly = false)
   global gWorkspace, gNav, gAccess, gInference, gProfileUi
-  if gNav.projectList == 0 then return end if
-  SendMessageW(gNav.projectList, LB_RESETCONTENT, 0, 0)
-  SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, "Alle Chats")
+  if _handle(gNav.projectList) == 0 then return end if
+  gui.Control.clearItems(gNav.projectList)
+  gui.Control.addItem(gNav.projectList, _tr("All chats", "Alle Chats"))
   projectSelected = 0
   if len(gWorkspace.projects) > 0 then
     for i = 0 to len(gWorkspace.projects) - 1
       project = gWorkspace.projects[i]
-      SendMessageTextW(gNav.projectList, LB_ADDSTRING, 0, project.name)
+      gui.Control.addItem(gNav.projectList, project.name)
       if project.id == gWorkspace.activeProjectId then projectSelected = i + 1 end if
     end for
   end if
-  SendMessageW(gNav.projectList, LB_SETCURSEL, projectSelected, 0)
-  EnableWindow(gNav.memoryButton, projectSelected != 0)
-  SendMessageW(gNav.chatList, LB_RESETCONTENT, 0, 0)
+  gui.Control.setSelectedIndex(gNav.projectList, projectSelected)
+  gui.Control.setEnabled(gNav.memoryButton, projectSelected != 0)
+  gui.Control.clearItems(gNav.chatList)
   gNav.chatIds = []
   chatSelected = -1
-  query = strings.toLowerAscii(strings.trim(_readText(gProfileUi.filterEdit)))
+  query = strings.toLowerAscii(strings.trim(gui.Control.getText(gProfileUi.filterEdit)))
   groups = [[gWorkspace.activeProjectId, ""]]
   if gWorkspace.activeProjectId == "" then
     groups = []
     for each project in gWorkspace.projects
       groups = groups + [[project.id, project.name]]
     end for
-    groups = groups + [["", "Ohne Projekt"]]
+    groups = groups + [["", _tr("No project", "Ohne Projekt")]]
   end if
   for each group in groups
     showedGroup = false
@@ -1473,7 +947,7 @@ function _refreshSidebar()
       if query != "" and not strings.contains(strings.toLowerAscii(record.title), query) then continue end if
       if not showedGroup and group[1] != "" then
         gNav.chatIds = gNav.chatIds + [""]
-        SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, group[1])
+        gui.Control.addItem(gNav.chatList, group[1])
         showedGroup = true
       end if
       label = "   " + record.title
@@ -1481,18 +955,20 @@ function _refreshSidebar()
       else if _chatTurn(record.id) is not void then label = "◷  " + record.title end if
       if record.id == gWorkspace.activeChatId then chatSelected = len(gNav.chatIds) end if
       gNav.chatIds = gNav.chatIds + [record.id]
-      SendMessageTextW(gNav.chatList, LB_ADDSTRING, 0, label)
+      gui.Control.addItem(gNav.chatList, label)
     end for
   end for
-  SendMessageW(gNav.chatList, LB_SETCURSEL, chatSelected, 0)
+  gui.Control.setSelectedIndex(gNav.chatList, chatSelected)
   _syncChatModel()
-  if gAccess.folderList != 0 then _syncRightsControls() end if
-  if gAccess.moduleList != 0 then _refreshModuleList() end if
+  if not captionsOnly then
+    if _handle(gAccess.folderList) != 0 then _syncRightsControls() end if
+    if _handle(gAccess.moduleList) != 0 then _refreshModuleList() end if
+  end if
 end function
 
 function _autosaveChat()
-  global gWorkspace, gApp, gInference
-  if gWorkspace.activeChatId == "" or gApp.conversation is void or gApp.worker is not void or gInference.boundChatId != gWorkspace.activeChatId then return true end if
+  global gWorkspace, gApp, gInference, gApi
+  if gApi.busy or gWorkspace.activeChatId == "" or gApp.conversation is void or gApp.worker is not void or gInference.boundChatId != gWorkspace.activeChatId then return true end if
   location = try(gWorkspace.chatPath(gWorkspace.activeChatId))
   if typeof(location) == "error" then return location end if
   return gApp.conversation.save(location)
@@ -1516,7 +992,7 @@ end function
 function _rememberDraft()
   global gApp, gInference
   key = _draftKey()
-  value = _readText(gApp.inputEdit)
+  value = gui.Control.getText(gApp.inputEdit)
   if value == "" and gApp.mediaPath == "" and gApp.filePath == "" then gInference.drafts.remove(key)
   else gInference.drafts.set(key, [value, gApp.mediaPath, gApp.filePath]) end if
 end function
@@ -1525,7 +1001,7 @@ function _restoreDraft()
   global gApp, gInference
   draft = gInference.drafts.get(_draftKey())
   if draft is void then draft = ["", "", ""] end if
-  SetWindowTextW(gApp.inputEdit, draft[0])
+  gui.Control.setText(gApp.inputEdit, draft[0])
   gApp.mediaPath = draft[1]
   gApp.filePath = draft[2]
   _updatePendingLabel()
@@ -1553,19 +1029,19 @@ function _clearChatView()
   gApp.spinnerFrame = -1
   gApp.drawerTranscriptView = void
   gApp.transcript = ""
-  SetWindowTextW(gApp.transcriptEdit, "")
-  ShowWindow(gApp.transcriptEdit, 0)
+  gui.Control.setText(gApp.transcriptEdit, "")
+  gui.Control.setVisible(gApp.transcriptEdit, false)
   _refreshSidebar()
   _updateSpeedLabel()
   _setBusy(false)
-  _status("Neuer Chat")
-  InvalidateRect(gApp.hwnd, 0, false)
+  _status(["New chat", "Neuer Chat"])
+  winui.invalidate(gApp.hwnd, false)
   return true
 end function
 
 function _selectProject()
   global gWorkspace, gNav
-  index = SendMessageW(gNav.projectList, LB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gNav.projectList)
   if index < 0 then return true end if
   id = ""
   if index > 0 and index <= len(gWorkspace.projects) then id = gWorkspace.projects[index - 1].id end if
@@ -1582,7 +1058,7 @@ end function
 
 function _selectChat()
   global gNav
-  index = SendMessageW(gNav.chatList, LB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gNav.chatList)
   if index < 0 or index >= len(gNav.chatIds) then return true end if
   if gNav.chatIds[index] == "" then _refreshSidebar() return true end if
   return _selectChatById(gNav.chatIds[index])
@@ -1591,7 +1067,7 @@ end function
 function _selectChatById(id)
   global gWorkspace
   if id == gWorkspace.activeChatId then return true end if
-  if gWorkspace.findChat(id) is void then return error(1785, "Chat nicht gefunden.") end if
+  if gWorkspace.findChat(id) is void then return error(1785, _tr("Chat not found.", "Chat nicht gefunden.")) end if
   _rememberDraft()
   former = gWorkspace.activeChatId
   gWorkspace.activeChatId = id
@@ -1607,72 +1083,30 @@ function _selectChatById(id)
   return true
 end function
 
-gChatTitle = ""
-
-function _chatNameDialog(hwnd, message, wParam, lParam)
-  global gApp, gSkin, gChatTitle
-  if message == WM_INITDIALOG then
-    bounds = bytes(16)
-    GetClientRect(hwnd, bounds)
-    width = rawbytes.readU32LE(bounds, 8)
-    bottom = rawbytes.readU32LE(bounds, 12)
-    field = CreateWindowExW(0, "EDIT", gChatTitle, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | 0x80, 16, 16, width - 32, 30, hwnd, ID_CHAT_NAME, gApp.instance, 0)
-    save = CreateWindowExW(0, "BUTTON", "Speichern", WS_CHILD | WS_VISIBLE | WS_TABSTOP | 1, width - 205, bottom - 46, 90, 30, hwnd, 1, gApp.instance, 0)
-    cancel = CreateWindowExW(0, "BUTTON", "Abbrechen", WS_CHILD | WS_VISIBLE | WS_TABSTOP, width - 106, bottom - 46, 90, 30, hwnd, 2, gApp.instance, 0)
-    for each child in [field, save, cancel]
-      SendMessageW(child, WM_SETFONT, gSkin.normalFont, 1)
-    end for
-    SendMessageW(field, EM_LIMITTEXT, 120, 0)
-    SetFocus(field)
-    SendMessageW(field, EM_SETSEL, 0, -1)
-    return 0
-  end if
-  if message == WM_COMMAND then
-    id = wParam & 0xFFFF
-    if id == 1 then
-      title = strings.trim(_readText(GetDlgItem(hwnd, ID_CHAT_NAME)))
-      if title == "" then
-        MessageBoxW(hwnd, "Bitte gib einen Chatnamen ein.", "Chat umbenennen", 0x30)
-      else
-        gChatTitle = title
-        EndDialog(hwnd, 1)
-      end if
-      return 1
-    end if
-    if id == 2 then EndDialog(hwnd, 0) return 1 end if
-  end if
-  return 0
-end function
+gRenameDialog = void
 
 function _askChatName(current)
-  global gApp, gChatTitle
-  caption = _wideAscii("Chat umbenennen")
-  template = bytes(22 + len(caption))
-  // Standard DLGTEMPLATE with controls created by the dialog procedure.
-  rawbytes.writeU32LE(template, 0, 0x80C80880)
-  rawbytes.writeU16LE(template, 14, 228)
-  rawbytes.writeU16LE(template, 16, 74)
-  copyBytes(template, 22, caption, 0, len(caption))
-  gChatTitle = current
-  result = DialogBoxIndirectParamW(gApp.instance, template, gApp.hwnd, nativeCallback(_chatNameDialog, "wndproc"), 0)
-  title = gChatTitle
-  gChatTitle = ""
-  if result == -1 then return error(1785, "Dialog zum Umbenennen konnte nicht geöffnet werden.") end if
-  if result == 1 then return title end if
+  global gGui, gRenameDialog, gWorkspace
+  if gRenameDialog is void then
+    dialog = try(guiDialogs.createRename(gGui, gWorkspace.guiLanguage))
+    if typeof(dialog) == "error" then return dialog end if
+    gRenameDialog = dialog
+  end if
+  return guiDialogs.rename(gGui, gRenameDialog, current, gWorkspace.guiLanguage)
 end function
 
 function _moveSidebarChat(id, projectId)
   global gApp, gWorkspace, gLayout
   moved = gWorkspace.moveChat(id, projectId)
   _refreshSidebar()
-  InvalidateRect(gApp.hwnd, 0, false)
+  winui.invalidate(gApp.hwnd, false)
   if id == gWorkspace.activeChatId then
     if gLayout.drawerOpen and gLayout.drawerPage == 4 then
       if gWorkspace.activeProjectId == "" then _selectDrawerPage(1)
       else _selectDrawerPage(4) end if
     end if
   end if
-  _status("Chat verschoben.")
+  _status(["Chat moved.", "Chat verschoben."])
   return moved
 end function
 
@@ -1685,150 +1119,64 @@ function _deleteSidebarChat(id)
   else _refreshSidebar() end if
   if typeof(deleted) == "error" then return deleted end if
   if typeof(cleared) == "error" then return cleared end if
-  _status("Chat gelöscht.")
+  _status(["Chat deleted.", "Chat gelöscht."])
   return true
 end function
 
 function _exportSidebarChat(id, destination)
   global gApp, gWorkspace
   source = gWorkspace.chatPath(id)
-  if not fs.isFile(source) then return error(1785, "Dieser Chat enthält noch keinen gespeicherten Verlauf.") end if
+  if not fs.isFile(source) then return error(1785, _tr("This chat has no saved history yet.", "Dieser Chat enthält noch keinen gespeicherten Verlauf.")) end if
   if strings.toLowerAscii(source) != strings.toLowerAscii(destination) then copied = fs.copyFile(source, destination, true) end if
-  _status("Chat gespeichert: " + destination)
+  _status(["Chat saved: " + destination, "Chat gespeichert: " + destination])
   return true
 end function
 
 function _runChatMenu(id, action)
-  global gApp, gWorkspace
+  global gGui, gWorkspace
   if action == 0 then return end if
   record = gWorkspace.findChat(id)
   if record is void then return end if
-  if action == MENU_CHAT_OPEN then return _selectChatById(id) end if
-  if action == MENU_CHAT_RENAME then
+  if action == chatMenu.OPEN then return _selectChatById(id) end if
+  if action == chatMenu.RENAME then
     title = _askChatName(record.title)
     if title is void then return end if
     saved = gWorkspace.renameChat(id, title)
     _refreshSidebar()
-    _status("Chat umbenannt.")
+    _status(["Chat renamed.", "Chat umbenannt."])
     return saved
   end if
-  if _chatTurn(id) is not void then return error(1785, "Bitte diesen Chat zuerst beenden oder abbrechen.") end if
-  if action == MENU_CHAT_EXPORT then
-    destination = _fileDialog(true, "Chat als JSON exportieren")
+  if _chatTurn(id) is not void then return error(1785, _tr("Finish or cancel this chat first.", "Bitte diesen Chat zuerst beenden oder abbrechen.")) end if
+  if action == chatMenu.EXPORT then
+    destination = _fileDialog(true, ["Export chat as JSON", "Chat als JSON exportieren"])
     if destination == "" then return end if
     return _exportSidebarChat(id, destination)
   end if
-  if action == MENU_CHAT_DELETE then
-    confirmed = MessageBoxW(gApp.hwnd, "„" + record.title + "“ endgültig aus dem Chatverlauf löschen?", "Chat löschen", 0x134)
-    if confirmed == 6 then return _deleteSidebarChat(id) end if
+  if action == chatMenu.DELETE then
+    if guiDialogs.confirm(gGui, _tr("Delete chat", "Chat löschen"), _tr("Permanently delete “" + record.title + "” from the chat history?", "„" + record.title + "“ endgültig aus dem Chatverlauf löschen?")) then return _deleteSidebarChat(id) end if
     return
   end if
-  index = action - MENU_CHAT_PROJECT
+  index = action - chatMenu.PROJECT
   if index == 0 then return _moveSidebarChat(id, "") end if
   if index > 0 and index <= len(gWorkspace.projects) then return _moveSidebarChat(id, gWorkspace.projects[index - 1].id) end if
 end function
 
-function _signedCoordinate(value, sign)
-  if value >= sign then return value - sign * 2 end if
-  return value
-end function
-
-function _chatContextTarget(position)
-  global gNav
-  list = gNav.chatList
-  bounds = bytes(16)
-  point = bytes(8)
-  keyboard = (position & 0xFFFFFFFF) == 0xFFFFFFFF
-  index = -1
-  x = 0
-  y = 0
-  if keyboard then index = SendMessageW(list, LB_GETCURSEL, 0, 0)
-  else
-    x = _signedCoordinate(position & 65535, 32768)
-    y = _signedCoordinate((position >> 16) & 65535, 32768)
-    rawbytes.writeU32LE(point, 0, x & 0xFFFFFFFF)
-    rawbytes.writeU32LE(point, 4, y & 0xFFFFFFFF)
-    if not ScreenToClient(list, point) then return end if
-    px = rawbytes.readU32LE(point, 0)
-    py = rawbytes.readU32LE(point, 4)
-    if px > 32767 or py > 32767 then return end if
-    hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, px | (py << 16))
-    if (hit >> 16) != 0 then return end if
-    index = hit & 65535
-  end if
-  if index < 0 or index >= len(gNav.chatIds) then return end if
-  if gNav.chatIds[index] == "" then return end if
-  if SendMessageBufferW(list, LB_GETITEMRECT, index, bounds) == -1 then return end if
-  if keyboard then
-    rawbytes.writeU32LE(point, 0, rawbytes.readU32LE(bounds, 0) + 10)
-    rawbytes.writeU32LE(point, 4, rawbytes.readU32LE(bounds, 12))
-    if not ClientToScreen(list, point) then return end if
-    x = _signedCoordinate(rawbytes.readU32LE(point, 0), 0x80000000)
-    y = _signedCoordinate(rawbytes.readU32LE(point, 4), 0x80000000)
-  else
-    px = rawbytes.readU32LE(point, 0)
-    py = rawbytes.readU32LE(point, 4)
-    top = _signedCoordinate(rawbytes.readU32LE(bounds, 4), 0x80000000)
-    bottom = _signedCoordinate(rawbytes.readU32LE(bounds, 12), 0x80000000)
-    if px >= rawbytes.readU32LE(bounds, 8) or py < top or py >= bottom then return end if
-  end if
-  return [gNav.chatIds[index], x, y]
-end function
-
-function _chatPopupMenu(record)
-  global gApp, gWorkspace
-  menu = CreatePopupMenu()
-  if menu == 0 then return 0 end if
-  destinations = CreatePopupMenu()
-  if destinations == 0 then DestroyMenu(menu) return 0 end if
-  withoutProject = 0
-  if record.projectId == "" then withoutProject = MF_CHECKED | MF_GRAYED end if
-  AppendMenuW(destinations, withoutProject, MENU_CHAT_PROJECT, "&Ohne Projekt")
-  if len(gWorkspace.projects) > 0 then
-    for i = 0 to len(gWorkspace.projects) - 1
-      project = gWorkspace.projects[i]
-      flags = 0
-      if project.id == record.projectId then flags = MF_CHECKED | MF_GRAYED end if
-      AppendMenuW(destinations, flags, MENU_CHAT_PROJECT + i + 1, "&" + strings.replaceAll(project.name, "&", "&&"))
-    end for
-  end if
-  openFlags = 0
-  if record.id == gWorkspace.activeChatId then openFlags = MF_GRAYED end if
-  AppendMenuW(menu, openFlags, MENU_CHAT_OPEN, "&Öffnen")
-  AppendMenuW(menu, 0, MENU_CHAT_RENAME, "&Umbenennen…")
-  moveFlags = MF_POPUP
-  locked = 0
-  if _chatTurn(record.id) is not void then locked = MF_GRAYED end if
-  if len(gWorkspace.projects) == 0 or locked != 0 then moveFlags = moveFlags | MF_GRAYED end if
-  if not AppendMenuW(menu, moveFlags, destinations, "&Verschieben nach") then DestroyMenu(destinations) end if
-  AppendMenuW(menu, locked, MENU_CHAT_EXPORT, "&Exportieren…")
-  AppendMenuW(menu, MF_SEPARATOR, 0, "")
-  AppendMenuW(menu, locked, MENU_CHAT_DELETE, "&Löschen…")
-  return menu
-end function
-
 function _showChatContextMenu(position)
-  global gApp, gWorkspace
-  target = _chatContextTarget(position)
+  global gApp, gNav, gWorkspace
+  target = chatMenu.target(gNav.chatList, gNav.chatIds, position)
   if target is void then return end if
   record = gWorkspace.findChat(target[0])
   if record is void then return end if
-  menu = _chatPopupMenu(record)
-  if menu == 0 then return end if
-  action = TrackPopupMenuEx(menu, TPM_CHAT_MENU, target[1], target[2], gApp.hwnd, 0)
-  DestroyMenu(menu)
+  action = chatMenu.show(gApp.hwnd, record, gWorkspace.activeChatId, gWorkspace.projects, _chatTurn(record.id) is not void, target[1], target[2], gWorkspace.guiLanguage)
   return _runChatMenu(record.id, action)
 end function
 
 function _smokeChatMenu(folder)
   global gWorkspace, gNav
   unassigned = gWorkspace.newChat("Chat ohne Projekt", "")
-  menu = _chatPopupMenu(unassigned)
-  if menu == 0 then return "empty projects menu failed" end if
-  targets = GetSubMenu(menu, 2)
-  removeAssignment = GetMenuItemID(targets, 0)
-  DestroyMenu(menu)
-  if removeAssignment != MENU_CHAT_PROJECT then return "empty projects submenu failed" end if
+  actions = chatMenu.moveActions(unassigned, gWorkspace.activeChatId, gWorkspace.projects, 0)
+  if actions is void then return "empty projects menu failed" end if
+  if actions[0] != chatMenu.PROJECT then return "empty projects submenu failed" end if
   deleted = gWorkspace.deleteChat(unassigned.id)
   firstProject = gWorkspace.addProject(folder)
   destination = paths.join(folder, "Zielprojekt")
@@ -1842,23 +1190,16 @@ function _smokeChatMenu(folder)
   payload = "{\"version\":1,\"messages\":[]}"
   written = fs.writeAllText(source, payload)
   _refreshSidebar()
-  keyboard = _chatContextTarget(-1)
+  keyboard = chatMenu.target(gNav.chatList, gNav.chatIds, -1)
   if keyboard is void or keyboard[0] != active.id then return "keyboard target failed" end if
-  bounds = bytes(16)
-  SendMessageBufferW(gNav.chatList, LB_GETITEMRECT, 1, bounds)
-  point = bytes(8)
-  rawbytes.writeU32LE(point, 0, 10)
-  rawbytes.writeU32LE(point, 4, rawbytes.readU32LE(bounds, 4) + 2)
-  if not ClientToScreen(gNav.chatList, point) then return "chat row missing" end if
-  position = (rawbytes.readU32LE(point, 0) & 65535) | ((rawbytes.readU32LE(point, 4) & 65535) << 16)
-  clicked = _chatContextTarget(position)
+  position = chatMenu.rowPosition(gNav.chatList, 1)
+  if position is void then return "chat row missing" end if
+  clicked = chatMenu.target(gNav.chatList, gNav.chatIds, position)
   if clicked is void or clicked[0] != other.id then return "mouse target failed" end if
-  menu = _chatPopupMenu(other)
-  targets = GetSubMenu(menu, 2)
-  action = GetMenuItemID(targets, 2)
-  removeAssignment = GetMenuItemID(targets, 0)
-  DestroyMenu(menu)
-  if action != MENU_CHAT_PROJECT + 2 or removeAssignment != MENU_CHAT_PROJECT then return "project submenu failed" end if
+  actions = chatMenu.moveActions(other, gWorkspace.activeChatId, gWorkspace.projects, 2)
+  if actions is void or actions[1] != chatMenu.PROJECT + 2 or actions[0] != chatMenu.PROJECT then return "project submenu failed" end if
+  removeAssignment = actions[0]
+  action = actions[1]
   moved = _runChatMenu(clicked[0], action)
   if other.projectId != secondProject.id or gWorkspace.activeChatId != active.id or fs.readAllText(source) != payload then return "move changed history or selection" end if
   exported = paths.join(gWorkspace.root, "exported.json")
@@ -1871,36 +1212,93 @@ function _smokeChatMenu(folder)
   return "chat menu ok"
 end function
 
-function _control(className, title, style, x, y, width, height, id)
-  global gApp, gSkin, gLayout
+function _controlCommand(id, event)
+  _command(id)
+  return 0
+end function
+
+function _hubFieldChanged(context, event)
+  _invalidateHubPreview()
+  return 0
+end function
+
+function _chatFilterChanged(context, event)
+  _refreshSidebar()
+  return 0
+end function
+
+function _control(kind, title, x, y, width, height, id, role = "")
+  global gGui, gMainWindow, gSkin, gLayout
   actualX = x
   if gLayout.buildingDrawer then actualX = gLayout.drawerX + x end if
-  hwnd = CreateWindowExW(0, className, title, WS_CHILD | WS_VISIBLE | style, actualX, y, width, height, gApp.hwnd, id, gApp.instance, 0)
-  if hwnd != 0 then
-    font = gSkin.normalFont
-    if className == "STATIC" then font = gSkin.smallFont end if
-    if className == "BUTTON" then font = gSkin.strongFont end if
-    SendMessageW(hwnd, WM_SETFONT, font, 1)
-    if gLayout.buildingDrawer then gLayout.drawerItems = gLayout.drawerItems + [DrawerItem(hwnd, x, y, width, height, gLayout.buildingPage)] end if
+  name = id
+  if id == 0 then name = "control" + str(len(gGui.controls)) end if
+  caption = _localized(title)
+  control = void
+  if kind == "Button" then
+    control = gui.Button.create(gGui, gMainWindow, name, caption, actualX, y, width, height)
+    winui.makeOwnerDrawButton(control.handle)
+  else if kind == "CheckBox" then
+    control = gui.CheckBox.create(gGui, gMainWindow, name, caption, actualX, y, width, height, false)
+  else if kind == "Label" or kind == "RightLabel" then
+    control = gui.Label.create(gGui, gMainWindow, name, caption, actualX, y, width, height)
+  else if kind == "ComboBox" then
+    control = winui.createOwnerDrawCombo(gGui, gMainWindow, name, caption, actualX, y, width, height)
+  else if kind == "ListBox" then
+    control = winui.createOwnerDrawList(gGui, gMainWindow, name, caption, actualX, y, width, height)
+  else if kind == "Transcript" or kind == "Preview" then
+    control = winui.createRichText(gGui, gMainWindow, name, actualX, y, width, height, kind == "Transcript")
+  else if kind == "TextArea" or kind == "Composer" or kind == "ReadOnlyTextArea" then
+    control = gui.TextArea.create(gGui, gMainWindow, name, caption, actualX, y, width, height)
+  else if kind == "PasswordBox" then
+    control = gui.PasswordBox.create(gGui, gMainWindow, name, caption, actualX, y, width, height)
+  else if kind == "NumberBox" then
+    control = gui.NumberBox.create(gGui, gMainWindow, name, caption, actualX, y, width, height, 1, 65535, 8080, 1)
+  else
+    control = gui.TextBox.create(gGui, gMainWindow, name, caption, actualX, y, width, height)
   end if
-  return hwnd
+  if control.handle == 0 then return error(1788, _tr("Could not create control: ", "Steuerelement konnte nicht erstellt werden: ") + str(name)) end if
+  if typeof(title) == "array" then _setCaption(control, title) end if
+  winui.configureControl(control, kind)
+  if kind == "ReadOnlyTextArea" or kind == "ReadOnlyTextBox" or kind == "ReadOnlyPath" then gui.Control.setReadOnly(control, true) end if
+  if id != 0 then
+    if kind == "Button" or kind == "CheckBox" then gui.Events.bindClick(gGui, control, _controlCommand, id)
+    else if kind == "ComboBox" or kind == "ListBox" then gui.Events.bindSelectionChanged(gGui, control, _controlCommand, id)
+    else if id == ID_HUB_REPO or id == ID_HUB_FILE or id == ID_HUB_PROJECTOR then gui.Events.bindTextChanged(gGui, control, _hubFieldChanged, void)
+    else if id == ID_CHAT_FILTER then gui.Events.bindTextChanged(gGui, control, _chatFilterChanged, void)
+    end if
+  end if
+  gSkin.setFont(control.handle, control.kind)
+  if role == "" then
+    role = "sidebar"
+    if kind == "Transcript" or kind == "Preview" then role = "canvas"
+    else if kind == "Composer" then role = "input"
+    else if gLayout.buildingDrawer then
+      role = "canvas"
+      if kind == "ListBox" then role = "input"
+      else if kind == "TextBox" or kind == "TextArea" or kind == "PasswordBox" or kind == "NumberBox" then role = "drawerEdit" end if
+    end if
+  end if
+  gLayout.themedControls = gLayout.themedControls + [ThemedControl(control, role)]
+  if gLayout.buildingDrawer then gLayout.drawerItems = gLayout.drawerItems + [DrawerItem(control, x, y, width, height, gLayout.buildingPage)] end if
+  return control
 end function
 
 function _tuningField(label, value, x, y)
-  _control("STATIC", label, 0, x, y, 142, 20, 0)
-  return _control("EDIT", value, WS_TABSTOP | 0x80, x, y + 21, 142, 28, 0)
+  _control("Label", label, x, y, 142, 20, 0)
+  return _control("TextBox", value, x, y + 21, 142, 28, 0)
 end function
 
 function _syncProfilePaths()
   global gApp, gProfileUi
-  model = _readText(gApp.modelEdit)
-  projector = _readText(gApp.projectorEdit)
-  modelName = "Keine Datei gewählt"
-  projectorName = "Kein Projektor"
+  model = gui.Control.getText(gApp.modelEdit)
+  projector = gui.Control.getText(gApp.projectorEdit)
+  modelName = ["No file selected", "Keine Datei gewählt"]
+  projectorName = ["No projector", "Kein Projektor"]
   if model != "" then modelName = paths.fileName(model) end if
   if projector != "" then projectorName = paths.fileName(projector) end if
-  SetWindowTextW(gProfileUi.modelName, modelName)
-  SetWindowTextW(gProfileUi.projectorName, projectorName)
+  _setCaption(gProfileUi.modelName, modelName)
+  _setCaption(gProfileUi.projectorName, projectorName)
 end function
 
 function _showSettings()
@@ -1909,315 +1307,312 @@ function _showSettings()
   kind = 0
   if settings.remoteEndpoint != "" then kind = 1 end if
   gProfileUi.draftKind = kind
-  SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, kind, 0)
+  gui.Control.setSelectedIndex(gProfileUi.kindCombo, kind)
   first = len(gProfiles.entries) == 0
   currentDefault = gProfileUi.editingId != "" and gProfileUi.editingId == gProfiles.defaultId
   check = 0
   if first or currentDefault then check = 1 end if
-  SendMessageW(gProfileUi.defaultCheck, BM_SETCHECK, check, 0)
-  EnableWindow(gProfileUi.defaultCheck, not first and not currentDefault)
-  SetWindowTextW(gProfileUi.endpoint, gApp.settings.remoteEndpoint)
-  SetWindowTextW(gProfileUi.remoteModel, gApp.settings.remoteModel)
-  SetWindowTextW(gProfileUi.keyEnvironment, gApp.settings.keyEnvironment)
-  SetWindowTextW(gProfileUi.apiKey, "")
-  cue = "Optional bei lokalen Servern"
-  if gApp.settings.protectedApiKey != "" then cue = "Schlüssel gespeichert"
+  gui.Control.setChecked(gProfileUi.defaultCheck, check == 1)
+  gui.Control.setEnabled(gProfileUi.defaultCheck, not first and not currentDefault)
+  gui.Control.setText(gProfileUi.endpoint, gApp.settings.remoteEndpoint)
+  gui.Control.setText(gProfileUi.remoteModel, gApp.settings.remoteModel)
+  gui.Control.setText(gProfileUi.keyEnvironment, gApp.settings.keyEnvironment)
+  gui.Control.setText(gProfileUi.apiKey, "")
+  cue = ["Optional for local servers", "Optional bei lokalen Servern"]
+  if gApp.settings.protectedApiKey != "" then cue = ["Key saved", "Schlüssel gespeichert"]
   end if
-  SendMessageTextW(gProfileUi.apiKey, 0x1501, 1, cue)
-  SendMessageW(gProfileUi.clearKey, BM_SETCHECK, 0, 0)
+  _setPlaceholder(gProfileUi.apiKey, cue)
+  gui.Control.setChecked(gProfileUi.clearKey, false)
   sampling = 0
   usage = 0
   if settings.remoteSampling then sampling = 1 end if
   if settings.remoteUsage then usage = 1 end if
-  SendMessageW(gProfileUi.remoteSampling, BM_SETCHECK, sampling, 0)
-  SendMessageW(gProfileUi.remoteUsage, BM_SETCHECK, usage, 0)
+  gui.Control.setChecked(gProfileUi.remoteSampling, sampling == 1)
+  gui.Control.setChecked(gProfileUi.remoteUsage, usage == 1)
   backendIndex = 0
   gpu = backends.availableGpu()
   if settings.backend == "cpu" or (settings.backend == "auto" and not settings.requireGpu and settings.gpuLayers <= 0) then backendIndex = 1
   else if gpu != "" and settings.backend == gpu then backendIndex = 2
   else if settings.backend != "auto" then backendIndex = -1 end if
-  SendMessageW(gProfileUi.backend, CB_SETCURSEL, backendIndex, 0)
+  gui.Control.setSelectedIndex(gProfileUi.backend, backendIndex)
   localPath = settings.modelPath
   if kind == 1 then localPath = "" end if
-  SetWindowTextW(gApp.modelEdit, localPath)
-  SetWindowTextW(gApp.projectorEdit, settings.projectorPath)
-  SetWindowTextW(gApp.contextEdit, str(settings.contextTokens))
+  gui.Control.setText(gApp.modelEdit, localPath)
+  gui.Control.setText(gApp.projectorEdit, settings.projectorPath)
+  gui.Control.setText(gApp.contextEdit, str(settings.contextTokens))
   maxText = ""
   if settings.maxTokens > 0 then maxText = str(settings.maxTokens) end if
-  SetWindowTextW(gApp.maxEdit, maxText)
-  SetWindowTextW(gApp.tempEdit, _numericText(settings.temperature))
+  gui.Control.setText(gApp.maxEdit, maxText)
+  gui.Control.setText(gApp.tempEdit, _numericText(settings.temperature))
   _syncProfilePaths()
-  SetWindowTextW(gApp.tuning.gpuLayers, str(settings.gpuLayers))
-  SetWindowTextW(gApp.tuning.batch, str(settings.batchTokens))
-  SetWindowTextW(gApp.tuning.threads, str(settings.threads))
-  SetWindowTextW(gApp.tuning.topK, str(settings.topK))
-  SetWindowTextW(gApp.tuning.topP, _numericText(settings.topP))
-  SetWindowTextW(gApp.tuning.seed, str(settings.seed))
-  SetWindowTextW(gApp.tuning.repeatPenalty, _numericText(settings.repeatPenalty))
-  SetWindowTextW(gApp.tuning.timeout, str(settings.timeoutMs))
-  SetWindowTextW(gApp.tuning.stopSequences, strings.join(settings.stopSequences, "|"))
-  SetWindowTextW(gApp.tuning.contextOverflow, settings.contextOverflow)
-  SetWindowTextW(gApp.tuning.maxToolCalls, str(settings.maxToolCalls))
-  SetWindowTextW(gApp.tuning.maxSummaryChars, str(settings.maxSummaryChars))
+  gui.Control.setText(gApp.tuning.gpuLayers, str(settings.gpuLayers))
+  gui.Control.setText(gApp.tuning.batch, str(settings.batchTokens))
+  gui.Control.setText(gApp.tuning.threads, str(settings.threads))
+  gui.Control.setText(gApp.tuning.topK, str(settings.topK))
+  gui.Control.setText(gApp.tuning.topP, _numericText(settings.topP))
+  gui.Control.setText(gApp.tuning.seed, str(settings.seed))
+  gui.Control.setText(gApp.tuning.repeatPenalty, _numericText(settings.repeatPenalty))
+  gui.Control.setText(gApp.tuning.timeout, str(settings.timeoutMs))
+  gui.Control.setText(gApp.tuning.stopSequences, strings.join(settings.stopSequences, "|"))
+  gui.Control.setText(gApp.tuning.contextOverflow, settings.contextOverflow)
+  gui.Control.setText(gApp.tuning.maxToolCalls, str(settings.maxToolCalls))
+  gui.Control.setText(gApp.tuning.maxSummaryChars, str(settings.maxSummaryChars))
   repeatState = 0
   if settings.stopOnRepetition then repeatState = 1 end if
-  SendMessageW(gApp.tuning.stopOnRepetition, BM_SETCHECK, repeatState, 0)
-  SetWindowTextW(gPrompt.systemEdit, settings.systemPrompt)
+  gui.Control.setChecked(gApp.tuning.stopOnRepetition, repeatState == 1)
+  gui.Control.setText(gPrompt.systemEdit, settings.systemPrompt)
   reasoningIndex = 0
   if settings.reasoningMode == "off" then reasoningIndex = 1 end if
   if settings.reasoningMode == "on" then reasoningIndex = 2 end if
   if settings.reasoningMode == "low" then reasoningIndex = 3 end if
   if settings.reasoningMode == "medium" then reasoningIndex = 4 end if
   if settings.reasoningMode == "high" then reasoningIndex = 5 end if
-  SendMessageW(gPrompt.reasoningCombo, CB_SETCURSEL, reasoningIndex, 0)
+  gui.Control.setSelectedIndex(gPrompt.reasoningCombo, reasoningIndex)
 end function
 
-function _buildControls(hwnd)
+function _buildControls()
   global gVoice, gReadReplies, gReadDuring, gSpeechInput
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast
-  global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace
-  gApp.hwnd = hwnd
-  gNav.newProjectButton = _control("BUTTON", "+ Projekt", WS_TABSTOP | BS_OWNERDRAW, 16, 112, 213, 36, ID_NEW_PROJECT)
-  gNav.projectList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 157, 213, 86, ID_PROJECT_LIST)
-  gNav.memoryButton = _control("BUTTON", "Projektgedächtnis", WS_TABSTOP | BS_OWNERDRAW, 16, 249, 213, 32, ID_PROJECT_MEMORY)
-  gApp.clearButton = _control("BUTTON", "+ Neuer Chat", WS_TABSTOP | BS_OWNERDRAW, 16, 316, 213, 38, ID_CLEAR)
-  gNav.chatList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 362, 213, 180, ID_CHAT_LIST)
-  gProfileUi.filterEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 16, 362, 213, 30, ID_CHAT_FILTER)
-  SendMessageTextW(gProfileUi.filterEdit, 0x1501, 1, "Chats suchen")
-  gProfileUi.chatCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 26, 550, 192, 175, ID_CHAT_MODEL)
-  gApp.openButton = _control("BUTTON", "Chat laden", WS_TABSTOP | BS_OWNERDRAW, 16, 548, 103, 32, ID_OPEN)
-  gApp.saveButton = _control("BUTTON", "Exportieren", WS_TABSTOP | BS_OWNERDRAW, 126, 548, 103, 32, ID_SAVE)
-  gLayout.drawerButton = _control("BUTTON", "Einstellungen", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 150, 36, ID_DRAWER)
-  LoadLibraryW("Msftedit.dll")
-  gApp.transcriptEdit = _control("RICHEDIT50W", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 280, 112, 830, 420, 0)
-  SendMessageW(gApp.transcriptEdit, EM_EXLIMITTEXT, 0, 10000000)
+  global gApp, gLayout, gHub, gCatalog, gNav, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gWorkspace, gApi
+  gNav.newProjectButton = _control("Button", ["+ Project", "+ Projekt"], 16, 112, 213, 36, ID_NEW_PROJECT)
+  gNav.projectList = _control("ListBox", "", 16, 157, 213, 86, ID_PROJECT_LIST)
+  gNav.memoryButton = _control("Button", ["Project memory", "Projektgedächtnis"], 16, 249, 213, 32, ID_PROJECT_MEMORY)
+  gApp.clearButton = _control("Button", ["+ New chat", "+ Neuer Chat"], 16, 316, 213, 38, ID_CLEAR)
+  gNav.chatList = _control("ListBox", "", 16, 362, 213, 180, ID_CHAT_LIST)
+  gProfileUi.filterEdit = _control("TextBox", "", 16, 362, 213, 30, ID_CHAT_FILTER, "inputMuted")
+  _setPlaceholder(gProfileUi.filterEdit, ["Search chats", "Chats suchen"])
+  gProfileUi.chatCombo = _control("ComboBox", "", 26, 550, 192, 175, ID_CHAT_MODEL)
+  gApp.openButton = _control("Button", ["Load chat", "Chat laden"], 16, 548, 103, 32, ID_OPEN)
+  gApp.saveButton = _control("Button", ["Export", "Exportieren"], 126, 548, 103, 32, ID_SAVE)
+  gLayout.drawerButton = _control("Button", ["Settings", "Einstellungen"], 980, 710, 150, 36, ID_DRAWER)
+  gApp.transcriptEdit = _control("Transcript", "", 280, 112, 830, 420, 0)
+  winui.setTextLimit(gApp.transcriptEdit.handle, 10000000)
   _formatTranscript()
-  gPendingPreview = _control("RICHEDIT50W", "", ES_MULTILINE | ES_READONLY, 300, 450, 830, 86, 0)
+  gPendingPreview = _control("Preview", "", 300, 450, 830, 86, 0)
   _formatTranscript(gPendingPreview)
-  ShowWindow(gPendingPreview, 0)
-  gApp.inputEdit = _control("EDIT", "", WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 300, 630, 640, 66, 0)
-  gApp.imageButton = _control("BUTTON", "+ Bild", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 84, 30, ID_IMAGE)
-  gApp.audioButton = _control("BUTTON", "+ Audio", WS_TABSTOP | BS_OWNERDRAW, 390, 710, 84, 30, ID_AUDIO)
-  gApp.fileButton = _control("BUTTON", "+ Datei", WS_TABSTOP | BS_OWNERDRAW, 480, 710, 84, 30, ID_FILE)
-  gOpenResult = _control("BUTTON", "Letzte Datei öffnen", WS_TABSTOP | BS_OWNERDRAW, 300, 710, 162, 30, ID_OPEN_RESULT)
-  gOutputFolder = _control("BUTTON", "Ordner", WS_TABSTOP | BS_OWNERDRAW, 470, 710, 96, 30, ID_OUTPUT_FOLDER)
-  gLiveSpeech = _control("BUTTON", "Live vorlesen", WS_TABSTOP | 0x3, 578, 710, 156, 30, 0)
-  SendMessageW(gLiveSpeech, BM_SETCHECK, 1, 0)
-  ShowWindow(gLiveSpeech, 0)
-  gReadLast = _control("BUTTON", "Vorlesen", WS_TABSTOP | BS_OWNERDRAW, 578, 710, 106, 30, ID_READ_LAST)
-  gSpeechInput.dictate = _control("BUTTON", "Diktieren", WS_TABSTOP | BS_OWNERDRAW, 617, 710, 85, 30, ID_DICTATE)
-  gSpeechInput.voiceChat = _control("BUTTON", "Sprachchat", WS_TABSTOP | BS_OWNERDRAW, 710, 710, 96, 30, ID_VOICE_CHAT)
-  gPendingLabel = _control("STATIC", "", 0, 300, 600, 650, 22, 0)
-  gApp.sendButton = _control("BUTTON", "Senden  >", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_SEND)
-  gApp.stopButton = _control("BUTTON", "Stop", WS_TABSTOP | BS_OWNERDRAW, 980, 710, 110, 34, ID_STOP)
-  gApp.statusLabel = _control("STATIC", "Kein Modell geladen", 0, 278, 64, 800, 22, 0)
-  gSpeedLabel = _control("STATIC", "– Tok/s · – s", 0x2, 960, 29, 240, 24, 0)
-  SendMessageW(gApp.transcriptEdit, EM_SETMARGINS, 3, 24 | (24 << 16))
-  SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
+  gui.Control.setVisible(gPendingPreview, false)
+  gApp.inputEdit = _control("Composer", "", 300, 630, 640, 66, 0)
+  gApp.imageButton = _control("Button", ["+ Image", "+ Bild"], 300, 710, 84, 30, ID_IMAGE)
+  gApp.audioButton = _control("Button", "+ Audio", 390, 710, 84, 30, ID_AUDIO)
+  gApp.fileButton = _control("Button", ["+ File", "+ Datei"], 480, 710, 84, 30, ID_FILE)
+  gOpenResult = _control("Button", ["Open last file", "Letzte Datei öffnen"], 300, 710, 162, 30, ID_OPEN_RESULT)
+  gOutputFolder = _control("Button", ["Folder", "Ordner"], 470, 710, 96, 30, ID_OUTPUT_FOLDER)
+  gLiveSpeech = _control("CheckBox", ["Read aloud live", "Live vorlesen"], 578, 710, 156, 30, 0)
+  gui.Control.setChecked(gLiveSpeech, true)
+  gui.Control.setVisible(gLiveSpeech, false)
+  gReadLast = _control("Button", ["Read aloud", "Vorlesen"], 578, 710, 106, 30, ID_READ_LAST)
+  gSpeechInput.dictate = _control("Button", ["Dictate", "Diktieren"], 617, 710, 85, 30, ID_DICTATE)
+  gSpeechInput.voiceChat = _control("Button", ["Voice chat", "Sprachchat"], 710, 710, 96, 30, ID_VOICE_CHAT)
+  gPendingLabel = _control("Label", "", 300, 600, 650, 22, 0, "canvasMuted")
+  gApp.sendButton = _control("Button", ["Send  >", "Senden  >"], 980, 710, 110, 34, ID_SEND)
+  gApp.stopButton = _control("Button", "Stop", 980, 710, 110, 34, ID_STOP)
+  gApp.statusLabel = _control("Label", ["No model loaded", "Kein Modell geladen"], 278, 64, 800, 22, 0, "canvasMuted")
+  gSpeedLabel = _control("RightLabel", ["– tok/s · – s", "– Tok/s · – s"], 960, 29, 240, 24, 0, "canvasMuted")
+  winui.setMargins(gApp.transcriptEdit.handle, 24, 24)
+  winui.setMargins(gApp.inputEdit.handle, 8, 8)
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
-  gLayout.generalTab = _control("BUTTON", "Allgemein", WS_TABSTOP | BS_OWNERDRAW, 20, 96, 210, 40, ID_GENERAL_TAB)
-  gLayout.modelTab = _control("BUTTON", "Modellprofile", WS_TABSTOP | BS_OWNERDRAW, 20, 142, 210, 40, ID_MODEL_TAB)
-  gLayout.hubTab = _control("BUTTON", "Modellkatalog", WS_TABSTOP | BS_OWNERDRAW, 20, 188, 210, 40, ID_HUB_TAB)
-  gAccess.rightsTab = _control("BUTTON", "Werkzeuge und Rechte", WS_TABSTOP | BS_OWNERDRAW, 20, 234, 210, 40, ID_RIGHTS_TAB)
-  gProfileUi.pageStatus = _control("STATIC", "", 0, 0, 0, 480, 40, 0)
+  gLayout.generalTab = _control("Button", ["General", "Allgemein"], 20, 96, 210, 40, ID_GENERAL_TAB)
+  gLayout.modelTab = _control("Button", ["Model profiles", "Modellprofile"], 20, 142, 210, 40, ID_MODEL_TAB)
+  gLayout.hubTab = _control("Button", ["Model catalog", "Modellkatalog"], 20, 188, 210, 40, ID_HUB_TAB)
+  gAccess.rightsTab = _control("Button", ["Tools and permissions", "Werkzeuge und Rechte"], 20, 234, 210, 40, ID_RIGHTS_TAB)
+  gProfileUi.pageStatus = _control("Label", "", 0, 0, 480, 40, 0)
   gLayout.buildingPage = 5
-  _control("STATIC", "Darstellung", 0, 22, 193, 340, 23, 0)
-  gNav.themeButton = _control("BUTTON", "Tagmodus", WS_TABSTOP | BS_OWNERDRAW, 22, 221, 280, 36, ID_THEME)
-  _control("STATIC", "Antwortanzeige", 0, 22, 286, 340, 23, 0)
-  gLayout.responseDisplay = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 314, 280, 110, ID_RESPONSE_DISPLAY)
-  SendMessageTextW(gLayout.responseDisplay, CB_ADDSTRING, 0, "Live anzeigen")
-  SendMessageTextW(gLayout.responseDisplay, CB_ADDSTRING, 0, "Nach Abschluss")
+  _control("Label", ["Language", "Sprache"], 22, 174, 280, 23, 0)
+  gLayout.languageCombo = _control("ComboBox", "", 22, 198, 280, 110, ID_GUI_LANGUAGE)
+  gui.Control.setItems(gLayout.languageCombo, ["English", "Deutsch"])
+  languageIndex = 0
+  if gWorkspace.guiLanguage == "de" then languageIndex = 1 end if
+  gui.Control.setSelectedIndex(gLayout.languageCombo, languageIndex)
+  _control("Label", ["Appearance", "Darstellung"], 22, 240, 280, 23, 0)
+  gNav.themeButton = _control("Button", _themeLabel(), 22, 264, 280, 36, ID_THEME)
+  _control("Label", ["Response display", "Antwortanzeige"], 22, 309, 280, 23, 0)
+  gLayout.responseDisplay = _control("ComboBox", "", 22, 333, 280, 110, ID_RESPONSE_DISPLAY)
+  _setChoices(gLayout.responseDisplay, [["Show live", "Live anzeigen"], ["After completion", "Nach Abschluss"]])
   displayIndex = 0
   if not gWorkspace.streamResponses then displayIndex = 1 end if
-  SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, displayIndex, 0)
+  gui.Control.setSelectedIndex(gLayout.responseDisplay, displayIndex)
 
-  _control("STATIC", "Sprachausgabe · Fish Audio Drama 3", 0, 360, 193, 320, 23, 0)
-  gVoice = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 360, 221, 294, 180, ID_VOICE)
-  for each label in ["Stimme 1 · Klar", "Stimme 2 · Tief", "Stimme 3 · Ruhig", "Zufällige Stimme"]
-    SendMessageTextW(gVoice, CB_ADDSTRING, 0, label)
-  end for
-  gReadReplies = _control("BUTTON", "Antworten automatisch vorlesen", WS_TABSTOP | 0x3, 360, 266, 306, 30, ID_READ_REPLIES)
-  gReadDuring = _control("BUTTON", "Schon ab dem ersten Satz", WS_TABSTOP | 0x3, 378, 297, 288, 30, ID_READ_DURING)
-  _control("STATIC", "Die Stimme gilt für Chats und Sprachdateien.", 0, 360, 334, 306, 42, 0)
+  _control("Label", ["Speech output · Fish Audio Drama 3", "Sprachausgabe · Fish Audio Drama 3"], 360, 193, 320, 23, 0)
+  gVoice = _control("ComboBox", "", 360, 221, 294, 180, ID_VOICE)
+  _setChoices(gVoice, [["Voice 1 · Clear", "Stimme 1 · Klar"], ["Voice 2 · Deep", "Stimme 2 · Tief"], ["Voice 3 · Calm", "Stimme 3 · Ruhig"], ["Random voice", "Zufällige Stimme"]])
+  gReadReplies = _control("CheckBox", ["Read replies aloud automatically", "Antworten automatisch vorlesen"], 360, 266, 306, 30, ID_READ_REPLIES)
+  gReadDuring = _control("CheckBox", ["Start with the first sentence", "Schon ab dem ersten Satz"], 378, 297, 288, 30, ID_READ_DURING)
+  _control("Label", ["This voice is used for chats and audio files.", "Die Stimme gilt für Chats und Sprachdateien."], 360, 334, 306, 42, 0)
   _syncSpeechSettings()
-  _control("STATIC", "Spracheingabe", 0, 360, 380, 294, 23, 0)
-  gSpeechInput.engine = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 360, 410, 294, 125, ID_ASR_ENGINE)
-  for each label in ["Qwen3-ASR · Nach der Aufnahme", "Nemotron 3.5 · Live"]
-    SendMessageTextW(gSpeechInput.engine, CB_ADDSTRING, 0, label)
-  end for
-  gSpeechInput.model = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 454, 294, 32, ID_ASR_MODEL)
-  gSpeechInput.projector = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 494, 294, 32, ID_ASR_PROJECTOR)
-  gSpeechInput.nemotronStatus = _control("STATIC", "", 0, 360, 458, 294, 57, 0)
+  _control("Label", ["Local OpenAI-compatible server", "Lokaler OpenAI-kompatibler Server"], 22, 380, 410, 23, 0)
+  _control("Label", "Port", 22, 416, 54, 23, 0)
+  gApi.port = _control("NumberBox", "8080", 78, 410, 78, 32, 0)
+  gApi.button = _control("Button", ["Start server", "Server starten"], 169, 410, 174, 32, ID_API_SERVER)
+  gApi.address = _control("ReadOnlyTextBox", "", 22, 454, 321, 30, 0)
+  gApi.status = _control("Label", ["Server off · Local text model profiles", "Server aus · Lokale Textmodellprofile"], 22, 494, 460, 45, 0)
+  _control("Label", ["Speech input", "Spracheingabe"], 360, 380, 294, 23, 0)
+  gSpeechInput.engine = _control("ComboBox", "", 360, 410, 294, 125, ID_ASR_ENGINE)
+  _setChoices(gSpeechInput.engine, [["Qwen3-ASR · After recording", "Qwen3-ASR · Nach der Aufnahme"], "Nemotron 3.5 · Live"])
+  gSpeechInput.model = _control("Button", "", 360, 454, 294, 32, ID_ASR_MODEL)
+  gSpeechInput.projector = _control("Button", "", 360, 494, 294, 32, ID_ASR_PROJECTOR)
+  gSpeechInput.nemotronStatus = _control("Label", "", 360, 458, 294, 57, 0)
   _syncSpeechInputSettings()
 
   gLayout.buildingPage = 9
-  _control("STATIC", "Gespeicherte Profile", 0, 22, 174, 210, 20, 0)
-  gProfileUi.listBox = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 200, 210, 225, ID_PROFILE_PICK)
-  _control("BUTTON", "+ Neues Profil", WS_TABSTOP | BS_OWNERDRAW, 22, 437, 210, 34, ID_PROFILE_NEW)
-  gApp.settingsButton = _control("BUTTON", "JSON / XML importieren", WS_TABSTOP | BS_OWNERDRAW, 22, 479, 210, 34, ID_SETTINGS)
-  _control("BUTTON", "Profil löschen", WS_TABSTOP | BS_OWNERDRAW, 22, 521, 210, 34, ID_PROFILE_DELETE)
-  _control("BUTTON", "Grundlagen", WS_TABSTOP | BS_OWNERDRAW, 260, 174, 128, 34, ID_PROFILE_BASIC)
-  gLayout.tuningTab = _control("BUTTON", "Erweitert", WS_TABSTOP | BS_OWNERDRAW, 400, 174, 128, 34, ID_TUNING_TAB)
-  gProfileUi.defaultCheck = _control("BUTTON", "Als Standard für neue Chats", WS_TABSTOP | 0x3, 260, 577, 282, 27, ID_PROFILE_DEFAULT)
-  gApp.modelLoad = _control("BUTTON", "Profil speichern", WS_TABSTOP | BS_OWNERDRAW, 260, 612, 220, 38, ID_LOAD_MODEL)
+  _control("Label", ["Saved profiles", "Gespeicherte Profile"], 22, 174, 210, 20, 0)
+  gProfileUi.listBox = _control("ListBox", "", 22, 200, 210, 225, ID_PROFILE_PICK)
+  _control("Button", ["+ New profile", "+ Neues Profil"], 22, 437, 210, 34, ID_PROFILE_NEW)
+  gApp.settingsButton = _control("Button", ["Import JSON / XML", "JSON / XML importieren"], 22, 479, 210, 34, ID_SETTINGS)
+  _control("Button", ["Delete profile", "Profil löschen"], 22, 521, 210, 34, ID_PROFILE_DELETE)
+  _control("Button", ["Basics", "Grundlagen"], 260, 174, 128, 34, ID_PROFILE_BASIC)
+  gLayout.tuningTab = _control("Button", ["Advanced", "Erweitert"], 400, 174, 128, 34, ID_TUNING_TAB)
+  gProfileUi.defaultCheck = _control("CheckBox", ["Default for new chats", "Als Standard für neue Chats"], 260, 577, 282, 27, ID_PROFILE_DEFAULT)
+  gApp.modelLoad = _control("Button", ["Save profile", "Profil speichern"], 260, 612, 220, 38, ID_LOAD_MODEL)
 
   gLayout.buildingPage = 1
-  _control("STATIC", "Profilname", 0, 260, 224, 192, 20, 0)
-  gProfileUi.nameEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 247, 192, 30, 0)
-  _control("STATIC", "Modellquelle", 0, 470, 224, 200, 20, 0)
-  gProfileUi.kindCombo = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 470, 247, 200, 146, ID_PROFILE_KIND)
-  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Lokale Datei")
-  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Remote-Adresse")
-  SendMessageTextW(gProfileUi.kindCombo, CB_ADDSTRING, 0, "Aus dem Katalog")
-  localLabel = _control("STATIC", "GGUF-Datei", 0, 260, 288, 400, 20, 0)
-  gApp.modelEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 309, 282, 30, 0)
-  gProfileUi.modelName = _control("EDIT", "", 0x80 | ES_READONLY, 260, 309, 282, 30, 0)
-  gApp.modelBrowse = _control("BUTTON", "Auswählen", WS_TABSTOP | BS_OWNERDRAW, 552, 309, 108, 30, ID_BROWSE_MODEL)
-  projectorLabel = _control("STATIC", "Projektor für Bild und Audio", 0, 260, 347, 400, 20, 0)
-  gApp.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 368, 282, 30, 0)
-  gProfileUi.projectorName = _control("EDIT", "", 0x80 | ES_READONLY, 260, 368, 282, 30, 0)
-  gApp.projectorBrowse = _control("BUTTON", "Auswählen", WS_TABSTOP | BS_OWNERDRAW, 552, 368, 108, 30, ID_BROWSE_PROJECTOR)
-  gProfileUi.showPathsButton = _control("BUTTON", "Pfade anzeigen", WS_TABSTOP | BS_OWNERDRAW, 260, 421, 192, 32, ID_PROFILE_PATHS)
+  _control("Label", ["Profile name", "Profilname"], 260, 224, 192, 20, 0)
+  gProfileUi.nameEdit = _control("TextBox", "", 260, 247, 192, 30, 0)
+  _control("Label", ["Model source", "Modellquelle"], 470, 224, 200, 20, 0)
+  gProfileUi.kindCombo = _control("ComboBox", "", 470, 247, 200, 146, ID_PROFILE_KIND)
+  _setChoices(gProfileUi.kindCombo, [["Local file", "Lokale Datei"], ["Remote endpoint", "Remote-Adresse"], ["From catalog", "Aus dem Katalog"]])
+  localLabel = _control("Label", ["GGUF file", "GGUF-Datei"], 260, 288, 400, 20, 0)
+  gApp.modelEdit = _control("TextBox", "", 260, 309, 282, 30, 0)
+  gProfileUi.modelName = _control("ReadOnlyPath", "", 260, 309, 282, 30, 0)
+  gApp.modelBrowse = _control("Button", ["Browse", "Auswählen"], 552, 309, 108, 30, ID_BROWSE_MODEL)
+  projectorLabel = _control("Label", ["Image and audio projector", "Projektor für Bild und Audio"], 260, 347, 400, 20, 0)
+  gApp.projectorEdit = _control("TextBox", "", 260, 368, 282, 30, 0)
+  gProfileUi.projectorName = _control("ReadOnlyPath", "", 260, 368, 282, 30, 0)
+  gApp.projectorBrowse = _control("Button", ["Browse", "Auswählen"], 552, 368, 108, 30, ID_BROWSE_PROJECTOR)
+  gProfileUi.showPathsButton = _control("Button", ["Show paths", "Pfade anzeigen"], 260, 421, 192, 32, ID_PROFILE_PATHS)
   gProfileUi.localFields = [localLabel, gApp.modelEdit, gProfileUi.modelName, gApp.modelBrowse, projectorLabel, gApp.projectorEdit, gProfileUi.projectorName, gApp.projectorBrowse, gProfileUi.showPathsButton]
-  endpointLabel = _control("STATIC", "OpenAI-kompatible API-Adresse", 0, 260, 288, 400, 20, 0)
-  gProfileUi.endpoint = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 309, 400, 30, 0)
-  SendMessageTextW(gProfileUi.endpoint, 0x1501, 1, "https://api.openai.com/v1")
-  remoteModelLabel = _control("STATIC", "Modell-ID beim Anbieter", 0, 260, 347, 192, 20, 0)
-  gProfileUi.remoteModel = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 368, 192, 30, 0)
-  keyLabel = _control("STATIC", "API-Schlüssel", 0, 470, 347, 200, 20, 0)
-  gProfileUi.apiKey = _control("EDIT", "", WS_TABSTOP | 0x80 | 0x20, 470, 368, 200, 30, 0)
+  endpointLabel = _control("Label", ["OpenAI-compatible API URL", "OpenAI-kompatible API-Adresse"], 260, 288, 400, 20, 0)
+  gProfileUi.endpoint = _control("TextBox", "", 260, 309, 400, 30, 0)
+  winui.setPlaceholder(gProfileUi.endpoint.handle, "https://api.openai.com/v1")
+  remoteModelLabel = _control("Label", ["Provider model ID", "Modell-ID beim Anbieter"], 260, 347, 192, 20, 0)
+  gProfileUi.remoteModel = _control("TextBox", "", 260, 368, 192, 30, 0)
+  keyLabel = _control("Label", ["API key", "API-Schlüssel"], 470, 347, 200, 20, 0)
+  gProfileUi.apiKey = _control("PasswordBox", "", 470, 368, 200, 30, 0)
   gProfileUi.remoteFields = [endpointLabel, gProfileUi.endpoint, remoteModelLabel, gProfileUi.remoteModel, keyLabel, gProfileUi.apiKey]
-  _control("STATIC", "Ausgabelimit (optional)", 0, 470, 407, 200, 20, 0)
-  gApp.maxEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 470, 429, 200, 28, 0)
-  SendMessageTextW(gApp.maxEdit, 0x1501, 1, "Kein festes Limit")
-  _control("STATIC", "System-Prompt", 0, 260, 462, 400, 20, 0)
-  gPrompt.systemEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 260, 485, 400, 76, 0)
+  _control("Label", ["Output limit (optional)", "Ausgabelimit (optional)"], 470, 407, 200, 20, 0)
+  gApp.maxEdit = _control("TextBox", "", 470, 429, 200, 28, 0)
+  _setPlaceholder(gApp.maxEdit, ["No fixed limit", "Kein festes Limit"])
+  _control("Label", ["System prompt", "System-Prompt"], 260, 462, 400, 20, 0)
+  gPrompt.systemEdit = _control("TextArea", "", 260, 485, 400, 76, 0)
 
   gLayout.buildingPage = 2
-  backendLabel = _control("STATIC", "Ausführung", 0, 260, 224, 280, 20, 0)
-  gProfileUi.backend = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 260, 247, 280, 146, 0)
-  SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, "Automatisch")
-  SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, "CPU")
-  if backends.availableGpu() != "" then SendMessageTextW(gProfileUi.backend, CB_ADDSTRING, 0, backends.label(backends.availableGpu())) end if
-  gApp.tempEdit = _tuningField("Temperatur", "0.0", 260, 288)
+  backendLabel = _control("Label", ["Backend", "Ausführung"], 260, 224, 280, 20, 0)
+  gProfileUi.backend = _control("ComboBox", "", 260, 247, 280, 146, 0)
+  backendChoices = [["Automatic", "Automatisch"], "CPU"]
+  if backends.availableGpu() != "" then backendChoices = backendChoices + [backends.label(backends.availableGpu())] end if
+  _setChoices(gProfileUi.backend, backendChoices)
+  gApp.tempEdit = _tuningField(["Temperature", "Temperatur"], "0.0", 260, 288)
   gApp.tuning = TuningControls(
-    _tuningField("GPU-Layer", "-1", 260, 459),
+    _tuningField(["GPU layers", "GPU-Layer"], "-1", 260, 459),
     _tuningField("Batch", "512", 404, 459),
     _tuningField("Threads", "0", 548, 459),
     _tuningField("Top-K", "40", 404, 288),
     _tuningField("Top-P", "0.95", 548, 288),
     _tuningField("Seed", "0", 260, 345),
-    _tuningField("Repeat-Penalty", "1.0", 404, 345),
+    _tuningField(["Repeat penalty", "Repeat-Penalty"], "1.0", 404, 345),
     _tuningField("Timeout (ms)", "0", 548, 345),
-    _tuningField("Stop-Sequenzen (|)", "", 260, 402),
-    _tuningField("Kontextüberlauf", "drop_oldest", 404, 516),
-    _tuningField("Max. Tool-Aufrufe", "4", 404, 402),
-    _tuningField("Zusammenfassung", "2000", 548, 516),
-    _control("BUTTON", "Schleifen stoppen", WS_TABSTOP | 0x3, 548, 247, 142, 29, 0)
+    _tuningField(["Stop sequences (|)", "Stop-Sequenzen (|)"], "", 260, 402),
+    _tuningField(["Context overflow", "Kontextüberlauf"], "drop_oldest", 404, 516),
+    _tuningField(["Max. tool calls", "Max. Tool-Aufrufe"], "4", 404, 402),
+    _tuningField(["Summary", "Zusammenfassung"], "2000", 548, 516),
+    _control("CheckBox", ["Stop repetitions", "Schleifen stoppen"], 548, 247, 142, 29, 0)
   )
-  contextLabel = _control("STATIC", "Kontext-Tokens", 0, 260, 516, 142, 20, 0)
-  gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 260, 537, 142, 28, 0)
-  reasoningLabel = _control("STATIC", "Reasoning", 0, 548, 402, 142, 20, 0)
-  gPrompt.reasoningCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 548, 423, 142, 128, 0)
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Automatisch")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Aus (Qwen)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "An (Qwen)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Niedrig (gpt-oss)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Mittel (gpt-oss)")
-  SendMessageTextW(gPrompt.reasoningCombo, CB_ADDSTRING, 0, "Hoch (gpt-oss)")
+  contextLabel = _control("Label", ["Context tokens", "Kontext-Tokens"], 260, 516, 142, 20, 0)
+  gApp.contextEdit = _control("TextBox", "4096", 260, 537, 142, 28, 0)
+  reasoningLabel = _control("Label", "Reasoning", 548, 402, 142, 20, 0)
+  gPrompt.reasoningCombo = _control("ComboBox", "", 548, 423, 142, 128, 0)
+  _setChoices(gPrompt.reasoningCombo, [["Automatic", "Automatisch"], ["Off (Qwen)", "Aus (Qwen)"], ["On (Qwen)", "An (Qwen)"], ["Low (gpt-oss)", "Niedrig (gpt-oss)"], ["Medium (gpt-oss)", "Mittel (gpt-oss)"], ["High (gpt-oss)", "Hoch (gpt-oss)"]])
   for each item in gLayout.drawerItems
-    if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.hwnd == backendLabel or item.hwnd == gProfileUi.backend or item.hwnd == reasoningLabel or item.hwnd == gPrompt.reasoningCombo or item.hwnd == gApp.tuning.maxToolCalls or item.hwnd == gApp.tuning.stopOnRepetition) then
-      gProfileUi.localFields = gProfileUi.localFields + [item.hwnd]
+    if item.page == 2 and (item.y >= 459 or (item.x == 404 and item.y == 402) or item.control == backendLabel or item.control == gProfileUi.backend or item.control == reasoningLabel or item.control == gPrompt.reasoningCombo or item.control == gApp.tuning.maxToolCalls or item.control == gApp.tuning.stopOnRepetition) then
+      gProfileUi.localFields = gProfileUi.localFields + [item.control]
     end if
   end for
-  envLabel = _control("STATIC", "Umgebungsvariable für den API-Schlüssel", 0, 260, 459, 400, 20, 0)
-  gProfileUi.keyEnvironment = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 480, 276, 28, 0)
-  SendMessageTextW(gProfileUi.keyEnvironment, 0x1501, 1, "OPENAI_API_KEY")
-  gProfileUi.clearKey = _control("BUTTON", "Schlüssel löschen", WS_TABSTOP | 0x3, 548, 478, 142, 30, 0)
-  gProfileUi.remoteSampling = _control("BUTTON", "Sampling senden", WS_TABSTOP | 0x3, 260, 522, 170, 27, 0)
-  gProfileUi.remoteUsage = _control("BUTTON", "Tokenstatistik", WS_TABSTOP | 0x3, 442, 522, 164, 27, 0)
+  envLabel = _control("Label", ["API key environment variable", "Umgebungsvariable für den API-Schlüssel"], 260, 459, 400, 20, 0)
+  gProfileUi.keyEnvironment = _control("TextBox", "", 260, 480, 276, 28, 0)
+  winui.setPlaceholder(gProfileUi.keyEnvironment.handle, "OPENAI_API_KEY")
+  gProfileUi.clearKey = _control("CheckBox", ["Clear key", "Schlüssel löschen"], 548, 478, 142, 30, 0)
+  gProfileUi.remoteSampling = _control("CheckBox", ["Send sampling options", "Sampling senden"], 260, 522, 170, 27, 0)
+  gProfileUi.remoteUsage = _control("CheckBox", ["Token statistics", "Tokenstatistik"], 442, 522, 164, 27, 0)
   gProfileUi.remoteFields = gProfileUi.remoteFields + [envLabel, gProfileUi.keyEnvironment, gProfileUi.clearKey, gProfileUi.remoteSampling, gProfileUi.remoteUsage]
   gLayout.buildingPage = 3
-  gCatalog.catalogTab = _control("BUTTON", "Hugging Face", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 148, 34, ID_CATALOG_TAB)
-  gCatalog.modelScopeTab = _control("BUTTON", "ModelScope", WS_TABSTOP | BS_OWNERDRAW, 180, 174, 138, 34, ID_MODELSCOPE_TAB)
-  gCatalog.localTab = _control("BUTTON", "Lokale Modelle", WS_TABSTOP | BS_OWNERDRAW, 328, 174, 160, 34, ID_LOCAL_MODELS_TAB)
-  gCatalog.query = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 224, 242, 32, 0)
-  SendMessageTextW(gCatalog.query, 0x1501, 1, "Modellname oder Autor/Name")
-  gCatalog.search = _control("BUTTON", "Suchen", WS_TABSTOP | BS_OWNERDRAW, 265, 224, 102, 32, ID_CATALOG_SEARCH)
-  gCatalog.sort = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 264, 214, 110, 0)
-  SendMessageTextW(gCatalog.sort, CB_ADDSTRING, 0, "Nach Downloads")
-  SendMessageTextW(gCatalog.sort, CB_ADDSTRING, 0, "Zuletzt aktualisiert")
-  SendMessageW(gCatalog.sort, CB_SETCURSEL, 0, 0)
-  gCatalog.results = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 305, 321, 240, ID_CATALOG_RESULTS)
-  SendMessageW(gCatalog.results, 0x01A0, 0, 47)
-  gCatalog.status = _control("STATIC", "", 0, 22, 552, 321, 23, 0)
-  gCatalog.details = _control("STATIC", "Wähle ein Modell aus der Trefferliste.", 0, 350, 224, 302, 58, 0)
-  _control("STATIC", "GGUF-Variante", 0, 350, 290, 302, 20, 0)
-  gCatalog.variant = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 350, 313, 302, 280, ID_CATALOG_VARIANT)
-  _control("STATIC", "Projektor für Bild und Audio (optional)", 0, 350, 355, 302, 20, 0)
-  gCatalog.projector = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 350, 378, 302, 240, ID_CATALOG_PROJECTOR)
+  gCatalog.catalogTab = _control("Button", "Hugging Face", 22, 174, 148, 34, ID_CATALOG_TAB)
+  gCatalog.modelScopeTab = _control("Button", "ModelScope", 180, 174, 138, 34, ID_MODELSCOPE_TAB)
+  gCatalog.localTab = _control("Button", ["Local models", "Lokale Modelle"], 328, 174, 160, 34, ID_LOCAL_MODELS_TAB)
+  gCatalog.query = _control("TextBox", "", 22, 224, 242, 32, 0)
+  _setPlaceholder(gCatalog.query, ["Model name or author/name", "Modellname oder Autor/Name"])
+  gCatalog.search = _control("Button", ["Search", "Suchen"], 265, 224, 102, 32, ID_CATALOG_SEARCH)
+  gCatalog.sort = _control("ComboBox", "", 22, 264, 214, 110, 0)
+  _setChoices(gCatalog.sort, [["Most downloads", "Nach Downloads"], ["Recently updated", "Zuletzt aktualisiert"]])
+  gui.Control.setSelectedIndex(gCatalog.sort, 0)
+  gCatalog.results = _control("ListBox", "", 22, 305, 321, 240, ID_CATALOG_RESULTS)
+  winui.setListItemHeight(gCatalog.results.handle, 47)
+  gCatalog.status = _control("Label", "", 22, 552, 321, 23, 0)
+  gCatalog.details = _control("Label", ["Select a model from the results.", "Wähle ein Modell aus der Trefferliste."], 350, 224, 302, 58, 0)
+  _control("Label", ["GGUF variant", "GGUF-Variante"], 350, 290, 302, 20, 0)
+  gCatalog.variant = _control("ComboBox", "", 350, 313, 302, 280, ID_CATALOG_VARIANT)
+  _control("Label", ["Image and audio projector (optional)", "Projektor für Bild und Audio (optional)"], 350, 355, 302, 20, 0)
+  gCatalog.projector = _control("ComboBox", "", 350, 378, 302, 240, ID_CATALOG_PROJECTOR)
   gLayout.buildingPage = 8
-  _control("STATIC", "INSTALLIERTE GGUF-MODELLE", 0, 22, 220, 302, 20, 0)
-  gHub.installedCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 242, 334, 200, ID_HUB_INSTALLED)
-  gHub.selectButton = _control("BUTTON", "Profil anlegen", WS_TABSTOP | BS_OWNERDRAW, 368, 242, 168, 32, ID_HUB_SELECT)
-  _control("STATIC", "EMPFOHLENE MODELLE", 0, 22, 283, 302, 20, 0)
-  gHub.catalogCombo = _control("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 305, 514, 170, ID_HUB_CATALOG)
-  _control("STATIC", "REPOSITORY (AUTOR/NAME)", 0, 22, 341, 302, 20, 0)
-  gHub.repoEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 360, 302, 28, ID_HUB_REPO)
-  _control("STATIC", "GGUF-DATEINAME", 0, 22, 393, 302, 20, 0)
-  gHub.fileEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 412, 302, 28, ID_HUB_FILE)
-  _control("STATIC", "PROJEKTOR (OPTIONAL)", 0, 22, 445, 302, 20, 0)
-  gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 464, 302, 28, ID_HUB_PROJECTOR)
-  gHub.previewEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 22, 501, 302, 75, 0)
-  gHub.downloadButton = _control("BUTTON", "Modell prüfen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
+  _control("Label", ["INSTALLED GGUF MODELS", "INSTALLIERTE GGUF-MODELLE"], 22, 220, 302, 20, 0)
+  gHub.installedCombo = _control("ComboBox", "", 22, 242, 334, 200, ID_HUB_INSTALLED)
+  gHub.selectButton = _control("Button", ["Create profile", "Profil anlegen"], 368, 242, 168, 32, ID_HUB_SELECT)
+  _control("Label", ["RECOMMENDED MODELS", "EMPFOHLENE MODELLE"], 22, 283, 302, 20, 0)
+  gHub.catalogCombo = _control("ComboBox", "", 22, 305, 514, 170, ID_HUB_CATALOG)
+  _control("Label", ["REPOSITORY (AUTHOR/NAME)", "REPOSITORY (AUTOR/NAME)"], 22, 341, 302, 20, 0)
+  gHub.repoEdit = _control("TextBox", "", 22, 360, 302, 28, ID_HUB_REPO)
+  _control("Label", ["GGUF FILE NAME", "GGUF-DATEINAME"], 22, 393, 302, 20, 0)
+  gHub.fileEdit = _control("TextBox", "", 22, 412, 302, 28, ID_HUB_FILE)
+  _control("Label", ["PROJECTOR (OPTIONAL)", "PROJEKTOR (OPTIONAL)"], 22, 445, 302, 20, 0)
+  gHub.projectorEdit = _control("TextBox", "", 22, 464, 302, 28, ID_HUB_PROJECTOR)
+  gHub.previewEdit = _control("ReadOnlyTextArea", "", 22, 501, 302, 75, 0)
+  gHub.downloadButton = _control("Button", ["Check model", "Modell prüfen"], 22, 583, 302, 40, ID_HUB_DOWNLOAD)
   gLayout.buildingPage = 4
-  _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
-  gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
-  gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
+  _control("Label", ["PROJECT NOTES", "PROJEKTNOTIZEN"], 22, 191, 302, 20, 0)
+  gNav.memoryEdit = _control("TextArea", "", 22, 217, 302, 330, 0)
+  gNav.saveMemoryButton = _control("Button", ["Save memory", "Gedächtnis speichern"], 22, 583, 302, 40, ID_SAVE_MEMORY)
   gLayout.buildingPage = 10
-  _control("BUTTON", "Berechtigungen", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 156, 34, ID_TOOL_RULES_TAB)
-  gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 190, 174, 126, 34, ID_MODULES_TAB)
-  gAccess.scopeLabel = _control("STATIC", "", 0, 22, 218, 302, 26, 0)
+  _control("Button", ["Permissions", "Berechtigungen"], 22, 174, 156, 34, ID_TOOL_RULES_TAB)
+  gAccess.modulesTab = _control("Button", ["Modules", "Module"], 190, 174, 126, 34, ID_MODULES_TAB)
+  gAccess.scopeLabel = _control("Label", "", 22, 218, 302, 26, 0)
   gLayout.buildingPage = 6
-  _control("STATIC", "Dateien und Chat-Kontext", 0, 22, 252, 302, 19, 0)
+  _control("Label", ["Files and chat context", "Dateien und Chat-Kontext"], 22, 252, 302, 19, 0)
   rights = [
-    ["list_project_files", "Projektdateien auflisten"],
-    ["read_project_file", "Projektdateien lesen"],
-    ["write_project_file", "Projektdateien schreiben"],
-    ["search_project_chats", "Andere Projektchats durchsuchen"],
-    ["read_project_memory", "Projektgedächtnis lesen"],
-    ["write_project_memory", "Projektgedächtnis schreiben"],
-    ["list_allowed_files", "Freigabeordner auflisten"],
-    ["read_allowed_file", "Freigabeordner lesen"],
-    ["write_allowed_file", "Freigabeordner schreiben"],
-    ["add_numbers", "Demo: Zahlen addieren"]
+    ["list_project_files", ["List project files", "Projektdateien auflisten"]],
+    ["read_project_file", ["Read project files", "Projektdateien lesen"]],
+    ["write_project_file", ["Write project files", "Projektdateien schreiben"]],
+    ["search_project_chats", ["Search other project chats", "Andere Projektchats durchsuchen"]],
+    ["read_project_memory", ["Read project memory", "Projektgedächtnis lesen"]],
+    ["write_project_memory", ["Write project memory", "Projektgedächtnis schreiben"]],
+    ["list_allowed_files", ["List allowed folders", "Freigabeordner auflisten"]],
+    ["read_allowed_file", ["Read allowed folders", "Freigabeordner lesen"]],
+    ["write_allowed_file", ["Write allowed folders", "Freigabeordner schreiben"]],
+    ["add_numbers", ["Demo: add numbers", "Demo: Zahlen addieren"]]
   ]
   for i = 0 to len(rights) - 1
     entry = rights[i]
-    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 274 + i * 21, 302, 21, 140 + i)
+    control = _control("CheckBox", entry[1], 22, 274 + i * 21, 302, 21, 140 + i)
     gAccess.toggles = gAccess.toggles + [[entry[0], control]]
     if entry[0] == "add_numbers" then gApp.demoCheck = control end if
   end for
-  _control("STATIC", "Freigabeordner (0–15)", 0, 350, 252, 302, 19, 0)
-  gAccess.folderList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 350, 276, 302, 150, 0)
-  gAccess.addRead = _control("BUTTON", "+ Lesen", WS_TABSTOP | BS_OWNERDRAW, 350, 436, 82, 30, ID_ADD_READ_FOLDER)
-  gAccess.addWrite = _control("BUTTON", "+ Schreiben", WS_TABSTOP | BS_OWNERDRAW, 440, 436, 107, 30, ID_ADD_WRITE_FOLDER)
-  gAccess.removeFolder = _control("BUTTON", "Entfernen", WS_TABSTOP | BS_OWNERDRAW, 555, 436, 93, 30, ID_REMOVE_FOLDER)
-  gAccess.apply = _control("BUTTON", "Rechte speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_RIGHTS_SAVE)
+  _control("Label", ["Allowed folders (0–15)", "Freigabeordner (0–15)"], 350, 252, 302, 19, 0)
+  gAccess.folderList = _control("ListBox", "", 350, 276, 302, 150, 0)
+  gAccess.addRead = _control("Button", ["+ Read", "+ Lesen"], 350, 436, 82, 30, ID_ADD_READ_FOLDER)
+  gAccess.addWrite = _control("Button", ["+ Write", "+ Schreiben"], 440, 436, 107, 30, ID_ADD_WRITE_FOLDER)
+  gAccess.removeFolder = _control("Button", ["Remove", "Entfernen"], 555, 436, 93, 30, ID_REMOVE_FOLDER)
+  gAccess.apply = _control("Button", ["Save permissions", "Rechte speichern"], 22, 583, 302, 40, ID_RIGHTS_SAVE)
   gLayout.buildingPage = 7
-  _control("STATIC", "Installierte Modulwerkzeuge", 0, 22, 252, 302, 20, 0)
-  gAccess.moduleList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 276, 302, 184, 0)
-  gAccess.toggleModule = _control("BUTTON", "Freigabe umschalten", WS_TABSTOP | BS_OWNERDRAW, 22, 468, 302, 34, ID_MODULE_TOGGLE)
-  gAccess.install = _control("BUTTON", "MiniLang-Modul installieren", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_MODULE_INSTALL)
+  _control("Label", ["Installed module tools", "Installierte Modulwerkzeuge"], 22, 252, 302, 20, 0)
+  gAccess.moduleList = _control("ListBox", "", 22, 276, 302, 184, 0)
+  gAccess.toggleModule = _control("Button", ["Toggle permission", "Freigabe umschalten"], 22, 468, 302, 34, ID_MODULE_TOGGLE)
+  gAccess.install = _control("Button", ["Install MiniLang module", "MiniLang-Modul installieren"], 22, 583, 302, 40, ID_MODULE_INSTALL)
   gLayout.buildingPage = 0
   gLayout.buildingDrawer = false
   for i = 0 to len(gLayout.drawerItems) - 1
-    ShowWindow(gLayout.drawerItems[i].hwnd, 0)
+    gui.Control.setVisible(gLayout.drawerItems[i].control, false)
   end for
-  EnableWindow(gApp.stopButton, false)
-  ShowWindow(gApp.stopButton, 0)
-  ShowWindow(gApp.transcriptEdit, 0)
+  gui.Control.setEnabled(gApp.stopButton, false)
+  gui.Control.setVisible(gApp.stopButton, false)
+  gui.Control.setVisible(gApp.transcriptEdit, false)
   _showSettings()
   _refreshProfiles()
   _populateHubCatalog()
@@ -2227,15 +1622,13 @@ function _buildControls(hwnd)
   _syncRightsControls()
   _refreshModuleList()
   _updateSpeedLabel()
-  SetWindowTextW(gNav.themeButton, _themeLabel())
-  SetTimer(hwnd, 1, 40, 0)
   _layout()
 end function
 
 function _layout()
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
   global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog
-  if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
+  if gApp.hwnd == 0 or _handle(gApp.transcriptEdit) == 0 then return end if
   size = _clientSize()
   width = size[0]
   height = size[1]
@@ -2252,42 +1645,42 @@ function _layout()
     labelTop = composerTop - 32
     previewTop = labelTop - 82
     transcriptBottom = previewTop - 12
-    MoveWindow(gPendingPreview, contentLeft + 22, previewTop, contentWidth - 44, 80, true)
-    MoveWindow(gPendingLabel, contentLeft + 22, labelTop, contentWidth - 44, 24, true)
+    gui.Control.moveCurrent(gPendingPreview, contentLeft + 22, previewTop, contentWidth - 44, 80)
+    gui.Control.moveCurrent(gPendingLabel, contentLeft + 22, labelTop, contentWidth - 44, 24)
   end if
   transcript = gApp.transcriptEdit
   anchor = void
-  if IsWindowVisible(transcript) then anchor = _scrollAnchor(transcript) end if
-  MoveWindow(transcript, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108, true)
-  if anchor is not void then _restoreScroll(transcript, anchor) end if
-  if gPendingPreview != 0 then
-    if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
+  if _visible(transcript) then anchor = winui.scrollAnchor(transcript.handle) end if
+  gui.Control.moveCurrent(transcript, contentLeft + 8, 108, contentWidth - 16, transcriptBottom - 108)
+  if anchor is not void then winui.restoreScroll(transcript.handle, anchor) end if
+  if _handle(gPendingPreview) != 0 then
+    if attached then gui.Control.setVisible(gPendingPreview, true) else gui.Control.setVisible(gPendingPreview, false) end if
   end if
-  if attached then ShowWindow(gPendingLabel, 5) else ShowWindow(gPendingLabel, 0) end if
-  MoveWindow(gApp.inputEdit, contentLeft + 22, composerTop + 18, contentWidth - 44, 62, true)
-  MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 62, 30, true)
-  MoveWindow(gApp.audioButton, contentLeft + 86, height - 91, 70, 30, true)
-  MoveWindow(gApp.fileButton, contentLeft + 164, height - 91, 70, 30, true)
-  MoveWindow(gOpenResult, contentLeft + 16, height - 91, 162, 30, true)
-  MoveWindow(gOutputFolder, contentLeft + 186, height - 91, 96, 30, true)
-  MoveWindow(gLiveSpeech, contentLeft + 298, height - 91, 156, 30, true)
-  MoveWindow(gReadLast, contentLeft + 242, height - 91, 75, 30, true)
-  MoveWindow(gSpeechInput.dictate, contentLeft + 325, height - 91, 85, 30, true)
-  MoveWindow(gSpeechInput.voiceChat, contentLeft + 418, height - 91, 96, 30, true)
-  MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
-  MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
-  MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
-  MoveWindow(gNav.newProjectButton, 16, 103, 213, 34, true)
-  MoveWindow(gNav.projectList, 16, 144, 213, 56, true)
-  MoveWindow(gNav.memoryButton, 16, 205, 213, 28, true)
-  MoveWindow(gApp.clearButton, 16, 268, 213, 34, true)
-  MoveWindow(gProfileUi.filterEdit, 16, 309, 213, 29, true)
-  MoveWindow(gNav.chatList, 16, 345, 213, height - 517, true)
-  MoveWindow(gProfileUi.chatCombo, 26, height - 89, 193, 176, true)
-  MoveWindow(gApp.openButton, 16, height - 160, 103, 32, true)
-  MoveWindow(gApp.saveButton, 126, height - 160, 103, 32, true)
-  MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
-  MoveWindow(gSpeedLabel, mainRight - CHAT_METRICS_WIDTH - 20, 28, CHAT_METRICS_WIDTH, 25, true)
+  if attached then gui.Control.setVisible(gPendingLabel, true) else gui.Control.setVisible(gPendingLabel, false) end if
+  gui.Control.moveCurrent(gApp.inputEdit, contentLeft + 22, composerTop + 18, contentWidth - 44, 62)
+  gui.Control.moveCurrent(gApp.imageButton, contentLeft + 16, height - 91, 62, 30)
+  gui.Control.moveCurrent(gApp.audioButton, contentLeft + 86, height - 91, 70, 30)
+  gui.Control.moveCurrent(gApp.fileButton, contentLeft + 164, height - 91, 70, 30)
+  gui.Control.moveCurrent(gOpenResult, contentLeft + 16, height - 91, 162, 30)
+  gui.Control.moveCurrent(gOutputFolder, contentLeft + 186, height - 91, 96, 30)
+  gui.Control.moveCurrent(gLiveSpeech, contentLeft + 298, height - 91, 156, 30)
+  gui.Control.moveCurrent(gReadLast, contentLeft + 242, height - 91, 75, 30)
+  gui.Control.moveCurrent(gSpeechInput.dictate, contentLeft + 325, height - 91, 85, 30)
+  gui.Control.moveCurrent(gSpeechInput.voiceChat, contentLeft + 418, height - 91, 96, 30)
+  gui.Control.moveCurrent(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34)
+  gui.Control.moveCurrent(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34)
+  gui.Control.moveCurrent(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36)
+  gui.Control.moveCurrent(gNav.newProjectButton, 16, 103, 213, 34)
+  gui.Control.moveCurrent(gNav.projectList, 16, 144, 213, 56)
+  gui.Control.moveCurrent(gNav.memoryButton, 16, 205, 213, 28)
+  gui.Control.moveCurrent(gApp.clearButton, 16, 268, 213, 34)
+  gui.Control.moveCurrent(gProfileUi.filterEdit, 16, 309, 213, 29)
+  gui.Control.moveCurrent(gNav.chatList, 16, 345, 213, height - 517)
+  gui.Control.moveCurrent(gProfileUi.chatCombo, 26, height - 89, 193, 176)
+  gui.Control.moveCurrent(gApp.openButton, 16, height - 160, 103, 32)
+  gui.Control.moveCurrent(gApp.saveButton, 126, height - 160, 103, 32)
+  gui.Control.moveCurrent(gApp.statusLabel, 278, 64, mainRight - 308, 23)
+  gui.Control.moveCurrent(gSpeedLabel, mainRight - winui.CHAT_METRICS_WIDTH - 20, 28, winui.CHAT_METRICS_WIDTH, 25)
   catalogWidth = math.min(width - 307, 1320)
   catalogColumn = (catalogWidth - 18) div 2
   catalogRight = gLayout.drawerX + 22 + catalogColumn + 18
@@ -2301,7 +1694,7 @@ function _layout()
     if item.page == 0 then
       x = item.x
       y = item.y
-      if item.hwnd == gProfileUi.pageStatus then
+      if item.control == gProfileUi.pageStatus then
         x = gLayout.drawerX + 22
         y = height - 46
         fieldWidth = width - x - 190
@@ -2309,19 +1702,19 @@ function _layout()
     else if item.page == 1 then
       profileWidth = math.min(730, width - gLayout.drawerX - 284)
       if item.width == 400 then fieldWidth = profileWidth end if
-      if item.hwnd == gApp.modelEdit or item.hwnd == gApp.projectorEdit or item.hwnd == gProfileUi.modelName or item.hwnd == gProfileUi.projectorName then fieldWidth = profileWidth - 118 end if
-      if item.hwnd == gApp.modelBrowse or item.hwnd == gApp.projectorBrowse then x = gLayout.drawerX + 260 + profileWidth - item.width end if
+      if item.control == gApp.modelEdit or item.control == gApp.projectorEdit or item.control == gProfileUi.modelName or item.control == gProfileUi.projectorName then fieldWidth = profileWidth - 118 end if
+      if item.control == gApp.modelBrowse or item.control == gApp.projectorBrowse then x = gLayout.drawerX + 260 + profileWidth - item.width end if
     else if item.page == 3 then
       if item.x >= 350 then
         x = catalogRight
         fieldWidth = catalogWidth - catalogColumn - 18
-      else if item.hwnd == gCatalog.search then
+      else if item.control == gCatalog.search then
         x = gLayout.drawerX + 22 + catalogColumn - item.width
-      else if item.hwnd == gCatalog.query then fieldWidth = catalogColumn - 112
-      else if item.hwnd == gCatalog.results then
+      else if item.control == gCatalog.query then fieldWidth = catalogColumn - 112
+      else if item.control == gCatalog.results then
         fieldWidth = catalogColumn
         fieldHeight = height - 310
-      else if item.hwnd == gCatalog.status then
+      else if item.control == gCatalog.status then
         fieldWidth = catalogColumn
         y = height - 78
       end if
@@ -2331,49 +1724,49 @@ function _layout()
       if fieldWidth > 840 then fieldWidth = 840 end if
     end if
     if gLayout.drawerPage == 3 then
-      if item.hwnd == gHub.previewEdit then
+      if item.control == gHub.previewEdit then
         x = catalogRight
         y = 341
         fieldWidth = catalogWidth - catalogColumn - 18
         fieldHeight = previewHeight
-      else if item.hwnd == gHub.downloadButton then
+      else if item.control == gHub.downloadButton then
         x = catalogRight
         y = 353 + previewHeight
         fieldWidth = catalogWidth - catalogColumn - 18
       end if
     end if
-    MoveWindow(item.hwnd, x, y, fieldWidth, fieldHeight, true)
+    gui.Control.moveCurrent(item.control, x, y, fieldWidth, fieldHeight)
   end for
-  InvalidateRect(gApp.hwnd, 0, false)
+  winui.invalidate(gApp.hwnd, false)
 end function
 
 function _showDrawerItems()
   global gLayout, gApp, gNav, gProfileUi, gCatalog, gHub, gSpeechInput, gWorkspace
-  remoteMode = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1
+  remoteMode = gui.Control.getSelectedIndex(gProfileUi.kindCombo) == 1
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     page = gLayout.drawerPage
     profilesPage = page == 1 or page == 2
     toolsPage = page == 6 or page == 7
     show = item.page == page or item.page == 0 or (item.page == 9 and profilesPage) or (item.page == 10 and toolsPage)
-    if item.hwnd == gSpeechInput.model or item.hwnd == gSpeechInput.projector then show = show and gWorkspace.asrEngine != "nemotron" end if
-    if item.hwnd == gSpeechInput.nemotronStatus then show = show and gWorkspace.asrEngine == "nemotron" end if
-    if page == 3 and (item.hwnd == gHub.previewEdit or item.hwnd == gHub.downloadButton) then show = true end if
-    if page == 8 and (item.hwnd == gCatalog.catalogTab or item.hwnd == gCatalog.modelScopeTab or item.hwnd == gCatalog.localTab) then show = true end if
+    if item.control == gSpeechInput.model or item.control == gSpeechInput.projector then show = show and gWorkspace.asrEngine != "nemotron" end if
+    if item.control == gSpeechInput.nemotronStatus then show = show and gWorkspace.asrEngine == "nemotron" end if
+    if page == 3 and (item.control == gHub.previewEdit or item.control == gHub.downloadButton) then show = true end if
+    if page == 8 and (item.control == gCatalog.catalogTab or item.control == gCatalog.modelScopeTab or item.control == gCatalog.localTab) then show = true end if
     if show and profilesPage then
       hiddenFields = gProfileUi.remoteFields
       if remoteMode then hiddenFields = gProfileUi.localFields end if
       for each child in hiddenFields
-        if item.hwnd == child then show = false break end if
+        if item.control == child then show = false break end if
       end for
       if page == 1 and not remoteMode then
-        if item.hwnd == gApp.modelEdit or item.hwnd == gApp.projectorEdit then show = gProfileUi.showPaths
-        else if item.hwnd == gProfileUi.modelName or item.hwnd == gProfileUi.projectorName then show = not gProfileUi.showPaths end if
+        if item.control == gApp.modelEdit or item.control == gApp.projectorEdit then show = gProfileUi.showPaths
+        else if item.control == gProfileUi.modelName or item.control == gProfileUi.projectorName then show = not gProfileUi.showPaths end if
       end if
     end if
-    if gLayout.drawerOpen and show then ShowWindow(item.hwnd, 5)
-    else ShowWindow(item.hwnd, 0) end if
-    if show then InvalidateRect(item.hwnd, 0, true) end if
+    if gLayout.drawerOpen and show then gui.Control.setVisible(item.control, true)
+    else gui.Control.setVisible(item.control, false) end if
+    if show then winui.invalidate(item.control.handle, true) end if
   end for
 end function
 
@@ -2382,37 +1775,36 @@ function _toggleDrawer()
   global gLayout, gApp, gHub, gCatalog, gNav, gPrompt, gAccess, gProfileUi, gSpeedLabel, gWorkspace
   if not gLayout.drawerOpen then gApp.drawerTranscriptView = _transcriptView() end if
   gLayout.drawerOpen = not gLayout.drawerOpen
-  showChat = 5
-  if gLayout.drawerOpen then showChat = 0 end if
+  showChat = not gLayout.drawerOpen
   for each control in [gNav.newProjectButton, gNav.projectList, gNav.chatList, gNav.memoryButton, gApp.clearButton, gApp.openButton, gApp.saveButton, gApp.transcriptEdit, gApp.inputEdit, gApp.imageButton, gApp.audioButton, gApp.fileButton, gApp.statusLabel, gSpeedLabel, gApp.sendButton, gApp.stopButton, gProfileUi.chatCombo, gProfileUi.filterEdit]
-    ShowWindow(control, showChat)
+    gui.Control.setVisible(control, showChat)
   end for
-  SetWindowTextW(gLayout.drawerButton, "Einstellungen")
-  ShowWindow(gOpenResult, 0)
-  ShowWindow(gOutputFolder, 0)
-  ShowWindow(gLiveSpeech, 0)
-  ShowWindow(gReadLast, 0)
-  ShowWindow(gSpeechInput.dictate, 0)
-  ShowWindow(gSpeechInput.voiceChat, 0)
+  _setCaption(gLayout.drawerButton, ["Settings", "Einstellungen"])
+  gui.Control.setVisible(gOpenResult, false)
+  gui.Control.setVisible(gOutputFolder, false)
+  gui.Control.setVisible(gLiveSpeech, false)
+  gui.Control.setVisible(gReadLast, false)
+  gui.Control.setVisible(gSpeechInput.dictate, false)
+  gui.Control.setVisible(gSpeechInput.voiceChat, false)
   if gLayout.drawerOpen then _syncSpeechInputSettings() end if
-  if gLayout.drawerOpen then SetWindowTextW(gLayout.drawerButton, "Zurück zum Chat") end if
+  if gLayout.drawerOpen then _setCaption(gLayout.drawerButton, ["Back to chat", "Zurück zum Chat"]) end if
   _showDrawerItems()
   _layout()
   if gLayout.drawerOpen then
-    if gLayout.drawerPage == 1 then SetFocus(gProfileUi.nameEdit)
-    else if gLayout.drawerPage == 2 then SetFocus(gApp.tempEdit)
-    else if gLayout.drawerPage == 4 then SetFocus(gNav.memoryEdit)
-    else if gLayout.drawerPage == 5 then SetFocus(gLayout.responseDisplay)
-    else if gLayout.drawerPage == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
-    else if gLayout.drawerPage == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
-    else if gLayout.drawerPage == 3 then SetFocus(gCatalog.query)
-    else SetFocus(gHub.installedCombo) end if
+    if gLayout.drawerPage == 1 then gui.Control.focus(gProfileUi.nameEdit)
+    else if gLayout.drawerPage == 2 then gui.Control.focus(gApp.tempEdit)
+    else if gLayout.drawerPage == 4 then gui.Control.focus(gNav.memoryEdit)
+    else if gLayout.drawerPage == 5 then gui.Control.focus(gLayout.responseDisplay)
+    else if gLayout.drawerPage == 6 then _syncRightsControls() gui.Control.focus(gAccess.folderList)
+    else if gLayout.drawerPage == 7 then _syncRightsControls() _refreshModuleList() gui.Control.focus(gAccess.moduleList)
+    else if gLayout.drawerPage == 3 then gui.Control.focus(gCatalog.query)
+    else gui.Control.focus(gHub.installedCombo) end if
   else
     _showHistory(gApp.drawerTranscriptView)
     gApp.drawerTranscriptView = void
     _setBusy(_chatTurn(gWorkspace.activeChatId) is not void)
     _showTurnStatus(gWorkspace.activeChatId)
-    SetFocus(gApp.inputEdit)
+    gui.Control.focus(gApp.inputEdit)
   end if
 end function
 
@@ -2427,47 +1819,48 @@ function _selectDrawerPage(page)
   end if
   _showDrawerItems()
   if previous == 3 or page == 3 then _layout() end if
-  InvalidateRect(gApp.hwnd, 0, false)
-  if page == 1 then SetFocus(gProfileUi.nameEdit)
-  else if page == 2 then SetFocus(gApp.tempEdit)
-  else if page == 5 then SetFocus(gLayout.responseDisplay)
-  else if page == 6 then _syncRightsControls() SetFocus(gAccess.folderList)
-  else if page == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
+  winui.invalidate(gApp.hwnd, false)
+  if page == 1 then gui.Control.focus(gProfileUi.nameEdit)
+  else if page == 2 then gui.Control.focus(gApp.tempEdit)
+  else if page == 5 then gui.Control.focus(gLayout.responseDisplay)
+  else if page == 6 then _syncRightsControls() gui.Control.focus(gAccess.folderList)
+  else if page == 7 then _syncRightsControls() _refreshModuleList() gui.Control.focus(gAccess.moduleList)
   else if page == 4 then
     memory = try(gWorkspace.readMemory(gWorkspace.activeProjectId))
     if typeof(memory) == "error" then _error(memory.message) return end if
-    SetWindowTextW(gNav.memoryEdit, memory)
-    SetFocus(gNav.memoryEdit)
+    gui.Control.setText(gNav.memoryEdit, memory)
+    gui.Control.focus(gNav.memoryEdit)
   else if page == 3 then
-    SetFocus(gCatalog.query)
+    gui.Control.focus(gCatalog.query)
     if not gCatalog.searched and not gHub.downloading and gApp.smokeMode == "" then _startCatalogSearch() end if
-  else _refreshInstalled() SetFocus(gHub.installedCombo) end if
+  else _refreshInstalled() gui.Control.focus(gHub.installedCombo) end if
   _syncHubControls()
 end function
 
-function _syncRightsControls()
+function _syncRightsControls(captionsOnly = false)
   global gAccess, gWorkspace
-  if gAccess.folderList == 0 then return end if
+  if _handle(gAccess.folderList) == 0 then return end if
   record = gWorkspace.findChat(gWorkspace.activeChatId)
-  scope = "Standard für neue Chats"
-  if record is not void then scope = "Chat „" + record.title + "“" end if
-  SetWindowTextW(gAccess.scopeLabel, scope)
+  scope = ["Default for new chats", "Standard für neue Chats"]
+  if record is not void then scope = ["Chat “" + record.title + "”", "Chat „" + record.title + "“"] end if
+  _setCaption(gAccess.scopeLabel, scope)
   policy = gWorkspace.activePolicy()
-  for i = 0 to len(gAccess.toggles) - 1
-    entry = gAccess.toggles[i]
-    checked = 0
-    if policy.allows(entry[0]) then checked = 1 end if
-    SendMessageW(entry[1], BM_SETCHECK, checked, 0)
-  end for
-  SendMessageW(gAccess.folderList, LB_RESETCONTENT, 0, 0)
+  selected = gui.Control.getSelectedIndex(gAccess.folderList)
+  if not captionsOnly then
+    for each entry in gAccess.toggles
+      gui.Control.setChecked(entry[1], policy.allows(entry[0]))
+    end for
+  end if
+  gui.Control.clearItems(gAccess.folderList)
   if len(policy.folders) > 0 then
     for i = 0 to len(policy.folders) - 1
       folder = policy.folders[i]
-      label = str(i) + "  Lesen · " + folder.path
-      if folder.canWrite then label = str(i) + "  Lesen + Schreiben · " + folder.path end if
-      SendMessageTextW(gAccess.folderList, LB_ADDSTRING, 0, label)
+      mode = _tr("Read", "Lesen")
+      if folder.canWrite then mode = _tr("Read + write", "Lesen + Schreiben") end if
+      gui.Control.addItem(gAccess.folderList, str(i) + "  " + mode + " · " + folder.path)
     end for
   end if
+  if captionsOnly then gui.Control.setSelectedIndex(gAccess.folderList, selected) end if
 end function
 
 function _applyRightsControls()
@@ -2475,7 +1868,7 @@ function _applyRightsControls()
   policy = gWorkspace.activePolicy()
   for i = 0 to len(gAccess.toggles) - 1
     entry = gAccess.toggles[i]
-    enabled = SendMessageW(entry[1], BM_GETCHECK, 0, 0) == 1
+    enabled = gui.Control.isChecked(entry[1])
     updated = try(policy.setTool(entry[0], enabled))
     if typeof(updated) == "error" then return updated end if
   end for
@@ -2492,7 +1885,7 @@ function _changeFolderGrant(writing)
   if folder == "" then return true end if
   policy = gWorkspace.activePolicy()
   added = try(policy.addFolder(folder, true, writing))
-  if typeof(added) == "error" then return added end if
+  if typeof(added) == "error" then return _folderGrantError(added.code, added.message) end if
   policy.setTool("list_allowed_files", true)
   policy.setTool("read_allowed_file", true)
   if writing then policy.setTool("write_allowed_file", true) end if
@@ -2504,21 +1897,43 @@ end function
 
 function _removeFolderGrant()
   global gWorkspace, gAccess
-  index = SendMessageW(gAccess.folderList, LB_GETCURSEL, 0, 0)
-  if index < 0 then return error(1788, "Bitte einen Freigabeordner auswählen.") end if
+  index = gui.Control.getSelectedIndex(gAccess.folderList)
+  if index < 0 then return error(1788, _tr("Select a shared folder.", "Bitte einen Freigabeordner auswählen.")) end if
   policy = gWorkspace.activePolicy()
   removed = try(policy.removeFolder(index))
-  if typeof(removed) == "error" then return removed end if
+  if typeof(removed) == "error" then return _folderGrantError(removed.code, removed.message) end if
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
   _syncRightsControls()
   return true
 end function
 
-function _refreshModuleList()
+function _folderGrantError(code, message)
+  labels = [
+    ["Freigabeordner existiert nicht.", "The shared folder does not exist."],
+    ["Lesen oder Schreiben muss erlaubt sein.", "Allow reading or writing."],
+    ["Höchstens 16 freigegebene Ordner.", "You can share up to 16 folders."],
+    ["Ordner ist bereits freigegeben.", "The folder is already shared."],
+    ["Freigabeordner nicht gefunden.", "The shared folder was not found."],
+    ["Pfad kann nicht aufgelöst werden.", "Could not resolve the path."],
+    ["Pfad ist ungültig.", "The path is invalid."]
+  ]
+  for each label in labels
+    if message == label[0] then return error(code, _tr(label[1], message)) end if
+  end for
+  prefix = "Pfad kann nicht geöffnet werden: "
+  if strings.startsWith(message, prefix) then
+    path = strings.substr(message, len(prefix), len(message) - len(prefix))
+    return error(code, _tr("Could not open the path: " + path, message))
+  end if
+  return error(code, message)
+end function
+
+function _refreshModuleList(keepSelection = false)
   global gAccess, gInstalledModules, gWorkspace
-  if gAccess.moduleList == 0 then return end if
-  SendMessageW(gAccess.moduleList, LB_RESETCONTENT, 0, 0)
+  if _handle(gAccess.moduleList) == 0 then return end if
+  selected = gui.Control.getSelectedIndex(gAccess.moduleList)
+  gui.Control.clearItems(gAccess.moduleList)
   gAccess.moduleEntries = []
   policy = gWorkspace.activePolicy()
   if len(gInstalledModules) > 0 then
@@ -2526,22 +1941,23 @@ function _refreshModuleList()
       module = gInstalledModules[i]
       for j = 0 to len(module.tools) - 1
         tool = module.tools[j]
-        state = "Aus"
-        if policy.allowsModule(module.id) and policy.allows(tool.name) then state = "An" end if
-        SendMessageTextW(gAccess.moduleList, LB_ADDSTRING, 0, state + " · " + module.name + " / " + tool.name)
+        state = _tr("Off", "Aus")
+        if policy.allowsModule(module.id) and policy.allows(tool.name) then state = _tr("On", "An") end if
+        gui.Control.addItem(gAccess.moduleList, state + " · " + module.name + " / " + tool.name)
         gAccess.moduleEntries = gAccess.moduleEntries + [[module.id, tool.name]]
       end for
     end for
   end if
-  if len(gAccess.moduleEntries) == 0 then SendMessageTextW(gAccess.moduleList, LB_ADDSTRING, 0, "Noch keine Module installiert") end if
-  SetWindowTextW(gAccess.toggleModule, "Freigabe umschalten")
-  EnableWindow(gAccess.toggleModule, len(gAccess.moduleEntries) > 0)
+  if len(gAccess.moduleEntries) == 0 then gui.Control.addItem(gAccess.moduleList, _tr("No modules installed", "Noch keine Module installiert")) end if
+  if keepSelection then gui.Control.setSelectedIndex(gAccess.moduleList, selected) end if
+  _setCaption(gAccess.toggleModule, ["Toggle access", "Freigabe umschalten"])
+  gui.Control.setEnabled(gAccess.toggleModule, len(gAccess.moduleEntries) > 0)
 end function
 
 function _toggleModuleTool()
   global gAccess, gWorkspace
-  index = SendMessageW(gAccess.moduleList, LB_GETCURSEL, 0, 0)
-  if index < 0 or index >= len(gAccess.moduleEntries) then return error(1789, "Bitte ein Modulwerkzeug auswählen.") end if
+  index = gui.Control.getSelectedIndex(gAccess.moduleList)
+  if index < 0 or index >= len(gAccess.moduleEntries) then return error(1789, _tr("Select a module tool.", "Bitte ein Modulwerkzeug auswählen.")) end if
   entry = gAccess.moduleEntries[index]
   policy = gWorkspace.activePolicy()
   enable = not (policy.allowsModule(entry[0]) and policy.allows(entry[1]))
@@ -2552,16 +1968,18 @@ function _toggleModuleTool()
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
   _refreshModuleList()
-  SendMessageW(gAccess.moduleList, LB_SETCURSEL, index, 0)
+  gui.Control.setSelectedIndex(gAccess.moduleList, index)
   return true
 end function
 
 function _populateHubCatalog()
   global gHub
+  choices = []
   for each preset in hub.presets()
-    SendMessageTextW(gHub.catalogCombo, CB_ADDSTRING, 0, preset.title)
+    choices = choices + [[strings.replaceAll(preset.title, "Chat + Bild", "Chat + Image"), preset.title]]
   end for
-  SendMessageW(gHub.catalogCombo, CB_SETCURSEL, 0, 0)
+  _setChoices(gHub.catalogCombo, choices)
+  gui.Control.setSelectedIndex(gHub.catalogCombo, 0)
   _applyHubPreset(0)
 end function
 
@@ -2570,38 +1988,46 @@ function _applyHubPreset(index)
   presets = hub.presets()
   if index < 0 or index >= len(presets) then return end if
   preset = presets[index]
-  SetWindowTextW(gHub.repoEdit, preset.repo)
-  SetWindowTextW(gHub.fileEdit, preset.filename)
-  SetWindowTextW(gHub.projectorEdit, preset.projector)
+  gui.Control.setText(gHub.repoEdit, preset.repo)
+  gui.Control.setText(gHub.fileEdit, preset.filename)
+  gui.Control.setText(gHub.projectorEdit, preset.projector)
   _invalidateHubPreview()
 end function
 
+function _catalogTaskCaption(task)
+  if task == "text-generation" or task == "text2text-generation" then return ["Text", "Text"] end if
+  if task == "image-text-to-text" or task == "visual-question-answering" then return ["Text + Image", "Text + Bild"] end if
+  if task == "automatic-speech-recognition" then return ["Transcription", "Transkription"] end if
+  if task == "audio-text-to-text" then return ["Text + Audio", "Text + Audio"] end if
+  if task == "feature-extraction" or task == "sentence-similarity" then return ["Embeddings", "Embeddings"] end if
+  if task == "" then return ["GGUF", "GGUF"] end if
+  return [task, task]
+end function
+
 function _catalogTask(task)
-  if task == "text-generation" or task == "text2text-generation" then return "Text" end if
-  if task == "image-text-to-text" or task == "visual-question-answering" then return "Text + Bild" end if
-  if task == "automatic-speech-recognition" then return "Transkription" end if
-  if task == "audio-text-to-text" then return "Text + Audio" end if
-  if task == "feature-extraction" or task == "sentence-similarity" then return "Embeddings" end if
-  if task == "" then return "GGUF" end if
-  return task
+  caption = _catalogTaskCaption(task)
+  return _tr(caption[0], caption[1])
 end function
 
 function _syncHubControls()
   global gApp, gHub, gCatalog, gLayout
   idle = not gHub.downloading
   browsing = gHub.operation == "catalog_search" or gHub.operation == "catalog_files"
-  for each control in [gApp.modelLoad, gHub.repoEdit, gHub.fileEdit, gHub.projectorEdit, gHub.catalogCombo, gHub.installedCombo, gHub.selectButton, gCatalog.query, gCatalog.sort, gCatalog.results]
-    EnableWindow(control, idle)
+  for each control in [gApp.modelLoad, gHub.catalogCombo, gHub.installedCombo, gHub.selectButton, gCatalog.sort, gCatalog.results]
+    gui.Control.setEnabled(control, idle)
   end for
-  EnableWindow(gCatalog.variant, idle and len(gCatalog.variants) > 0)
-  EnableWindow(gCatalog.projector, idle and len(gCatalog.projectors) > 0)
-  EnableWindow(gCatalog.catalogTab, idle)
-  EnableWindow(gCatalog.modelScopeTab, idle)
-  EnableWindow(gCatalog.search, idle or browsing)
-  if browsing then SetWindowTextW(gCatalog.search, "Abbrechen")
-  else SetWindowTextW(gCatalog.search, "Suchen") end if
+  for each control in [gHub.repoEdit, gHub.fileEdit, gHub.projectorEdit, gCatalog.query]
+    _setDrawerEditEnabled(control, idle)
+  end for
+  gui.Control.setEnabled(gCatalog.variant, idle and len(gCatalog.variants) > 0)
+  gui.Control.setEnabled(gCatalog.projector, idle and len(gCatalog.projectors) > 0)
+  gui.Control.setEnabled(gCatalog.catalogTab, idle)
+  gui.Control.setEnabled(gCatalog.modelScopeTab, idle)
+  gui.Control.setEnabled(gCatalog.search, idle or browsing)
+  if browsing then _setCaption(gCatalog.search, ["Cancel", "Abbrechen"])
+  else _setCaption(gCatalog.search, ["Search", "Suchen"]) end if
   ready = gLayout.drawerPage != 3 or len(gCatalog.variants) > 0
-  EnableWindow(gHub.downloadButton, not browsing and (ready or not idle))
+  gui.Control.setEnabled(gHub.downloadButton, not browsing and (ready or not idle))
 end function
 
 function _catalogWorker(request)
@@ -2624,7 +2050,7 @@ function _startCatalogRequest(operation, query, sort, model)
   worker = Thread(_catalogWorker, "MiniLLMGui-huggingface-catalog")
   if not worker.Start(CatalogRequest(operation, query, sort, model, events, gCatalog.source)) then
     events.Dispose()
-    _error("Katalog-Thread konnte nicht starten.")
+    _error(["Could not start the catalog worker.", "Katalog-Thread konnte nicht starten."])
     return false
   end if
   gHub.events = events
@@ -2644,11 +2070,11 @@ function _selectCatalogSource(source)
     gCatalog.searched = false
     gCatalog.models = []
     gCatalog.selected = void
-    SendMessageW(gCatalog.results, LB_RESETCONTENT, 0, 0)
-    SetWindowTextW(gCatalog.status, "")
-    SetWindowTextW(gCatalog.details, "Wähle ein Modell aus der Trefferliste.")
-    InvalidateRect(gCatalog.catalogTab, 0, true)
-    InvalidateRect(gCatalog.modelScopeTab, 0, true)
+    gui.Control.clearItems(gCatalog.results)
+    _setCaption(gCatalog.status, "")
+    _setCaption(gCatalog.details, ["Select a model from the results.", "Wähle ein Modell aus der Trefferliste."])
+    winui.invalidate(gCatalog.catalogTab.handle, true)
+    winui.invalidate(gCatalog.modelScopeTab.handle, true)
   end if
   _selectDrawerPage(3)
 end function
@@ -2657,8 +2083,8 @@ function _clearCatalogFiles()
   global gCatalog
   gCatalog.variants = []
   gCatalog.projectors = []
-  SendMessageW(gCatalog.variant, CB_RESETCONTENT, 0, 0)
-  SendMessageW(gCatalog.projector, CB_RESETCONTENT, 0, 0)
+  _setChoices(gCatalog.variant, [])
+  _setChoices(gCatalog.projector, [])
   _invalidateHubPreview()
 end function
 
@@ -2667,36 +2093,40 @@ function _startCatalogSearch()
   if gHub.downloading then
     if gHub.operation == "catalog_search" or gHub.operation == "catalog_files" then
       gHub.worker.Stop()
-      SetWindowTextW(gCatalog.status, "Abbruch angefordert …")
+      _setCaption(gCatalog.status, ["Cancel requested …", "Abbruch angefordert …"])
     end if
     return
   end if
-  query = strings.trim(_readText(gCatalog.query))
+  query = strings.trim(gui.Control.getText(gCatalog.query))
   sort = "downloads"
-  if SendMessageW(gCatalog.sort, CB_GETCURSEL, 0, 0) == 1 then sort = "lastModified" end if
+  if gui.Control.getSelectedIndex(gCatalog.sort) == 1 then sort = "lastModified" end if
   _clearCatalogFiles()
   gCatalog.models = []
   gCatalog.selected = void
-  SendMessageW(gCatalog.results, LB_RESETCONTENT, 0, 0)
-  SetWindowTextW(gCatalog.details, "Wähle ein Modell aus der Trefferliste.")
+  gui.Control.clearItems(gCatalog.results)
+  _setCaption(gCatalog.details, ["Select a model from the results.", "Wähle ein Modell aus der Trefferliste."])
   if _startCatalogRequest("catalog_search", query, sort, void) then
     gCatalog.searched = true
-    SetWindowTextW(gCatalog.status, hub.sourceLabel(gCatalog.source) + " wird durchsucht …")
+    source = hub.sourceLabel(gCatalog.source)
+    _setCaption(gCatalog.status, ["Searching " + source + " …", source + " wird durchsucht …"])
   end if
 end function
 
 function _selectCatalogModel()
   global gCatalog, gHub
   if gHub.downloading then return end if
-  index = SendMessageW(gCatalog.results, LB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gCatalog.results)
   if index < 0 or index >= len(gCatalog.models) then return end if
   _clearCatalogFiles()
   gCatalog.selected = gCatalog.models[index]
-  title = gCatalog.selected.repo + "\r\n" + _catalogTask(gCatalog.selected.task)
-  if gCatalog.selected.license != "" then title = title + " · " + gCatalog.selected.license end if
-  SetWindowTextW(gCatalog.details, title)
+  model = gCatalog.selected
+  task = _catalogTaskCaption(model.task)
+  title = model.repo + "\r\n"
+  license = ""
+  if model.license != "" then license = " · " + model.license end if
+  _setCaption(gCatalog.details, [title + task[0] + license, title + task[1] + license])
   if _startCatalogRequest("catalog_files", "", "", gCatalog.selected) then
-    SetWindowTextW(gHub.previewEdit, "GGUF-Varianten werden geladen …")
+    _setCaption(gHub.previewEdit, ["Loading GGUF variants …", "GGUF-Varianten werden geladen …"])
   end if
 end function
 
@@ -2704,87 +2134,98 @@ function _showCatalogResults(entries)
   global gCatalog
   gCatalog.models = entries
   for each entry in entries
-    SendMessageTextW(gCatalog.results, LB_ADDSTRING, 0, entry.repo)
+    gui.Control.addItem(gCatalog.results, entry.repo)
   end for
   count = len(entries)
-  status = str(count) + " Treffer"
-  if count == 0 then status = "Keine passenden GGUF-Repositories gefunden."
-  else if count == 40 then status = "40 Treffer angezeigt. Bei Bedarf Suche eingrenzen." end if
-  SetWindowTextW(gCatalog.status, status)
+  status = [str(count) + " results", str(count) + " Treffer"]
+  if count == 1 then status[0] = "1 result" end if
+  if count == 0 then status = ["No matching GGUF repositories found.", "Keine passenden GGUF-Repositories gefunden."]
+  else if count == 40 then status = ["Showing 40 results. Narrow your search to see fewer.", "40 Treffer angezeigt. Bei Bedarf Suche eingrenzen."] end if
+  _setCaption(gCatalog.status, status)
 end function
 
 function _showCatalogFiles(entries)
   global gCatalog
   recommended = -1
-  SendMessageTextW(gCatalog.projector, CB_ADDSTRING, 0, "Kein Projektor")
+  projectorChoices = [["No projector", "Kein Projektor"]]
+  variantChoices = []
   for each entry in entries
-    label = _hubSize(entry.size) + " · " + entry.name
+    title = " · " + entry.name
+    label = [_hubSize(entry.size, "en") + title, _hubSize(entry.size, "de") + title]
     if entry.projector then
       gCatalog.projectors = gCatalog.projectors + [entry]
-      SendMessageTextW(gCatalog.projector, CB_ADDSTRING, 0, label)
+      projectorChoices = projectorChoices + [label]
     else
       if recommended < 0 and strings.endsWith(strings.toLowerAscii(entry.name), "q4_k_m.gguf") then
         recommended = len(gCatalog.variants)
       end if
       gCatalog.variants = gCatalog.variants + [entry]
-      SendMessageTextW(gCatalog.variant, CB_ADDSTRING, 0, label)
+      variantChoices = variantChoices + [label]
     end if
   end for
+  _setChoices(gCatalog.projector, projectorChoices)
+  _setChoices(gCatalog.variant, variantChoices)
   if recommended < 0 then recommended = 0 end if
-  SendMessageW(gCatalog.variant, CB_SETCURSEL, recommended, 0)
-  SendMessageW(gCatalog.projector, CB_SETCURSEL, 0, 0)
+  gui.Control.setSelectedIndex(gCatalog.variant, recommended)
+  gui.Control.setSelectedIndex(gCatalog.projector, 0)
   _catalogChoiceChanged()
 end function
 
 function _catalogChoiceChanged()
   global gCatalog, gHub
   _invalidateHubPreview()
-  index = SendMessageW(gCatalog.variant, CB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gCatalog.variant)
   if index >= 0 and index < len(gCatalog.variants) then
     variant = gCatalog.variants[index]
-    detail = variant.name + "\r\nDownloadgröße: " + _hubSize(variant.size)
-    projector = SendMessageW(gCatalog.projector, CB_GETCURSEL, 0, 0)
-    if projector > 0 and projector <= len(gCatalog.projectors) then detail = detail + " + " + _hubSize(gCatalog.projectors[projector - 1].size) end if
-    SetWindowTextW(gHub.previewEdit, detail)
+    sizeEn = _hubSize(variant.size, "en")
+    sizeDe = _hubSize(variant.size, "de")
+    projector = gui.Control.getSelectedIndex(gCatalog.projector)
+    if projector > 0 and projector <= len(gCatalog.projectors) then
+      projectorBytes = gCatalog.projectors[projector - 1].size
+      sizeEn = sizeEn + " + " + _hubSize(projectorBytes, "en")
+      sizeDe = sizeDe + " + " + _hubSize(projectorBytes, "de")
+    end if
+    _setCaption(gHub.previewEdit, [variant.name + "\r\nDownload size: " + sizeEn, variant.name + "\r\nDownloadgröße: " + sizeDe])
   else if gCatalog.selected is not void then
-    SetWindowTextW(gHub.previewEdit, "Keine einzelne GGUF-Modelldatei im Hauptordner gefunden.")
+    _setCaption(gHub.previewEdit, ["No single-file GGUF model found in the repository root.", "Keine einzelne GGUF-Modelldatei im Hauptordner gefunden."])
   end if
   _syncHubControls()
 end function
 
 function _invalidateHubPreview()
   global gHub
-  if gHub.downloading or gHub.previewEdit == 0 then return end if
+  if gHub.downloading or _handle(gHub.previewEdit) == 0 then return end if
   gHub.previewKey = ""
   gHub.previewWarning = false
   gHub.modelStamp = void
   gHub.projectorStamp = void
-  SetWindowTextW(gHub.previewEdit, "")
-  SetWindowTextW(gHub.downloadButton, "Modell prüfen")
+  _setCaption(gHub.previewEdit, "")
+  _setCaption(gHub.downloadButton, ["Check model", "Modell prüfen"])
 end function
 
 function _refreshInstalled()
   global gHub
   pathsFound = hub.installed()
-  if typeof(pathsFound) == "error" then _settingsStatus(pathsFound.message) return end if
+  if typeof(pathsFound) == "error" then _settingsStatus(_hubErrorCaption(pathsFound.message)) return end if
   gHub.installedPaths = pathsFound
-  SendMessageW(gHub.installedCombo, CB_RESETCONTENT, 0, 0)
-  if len(pathsFound) == 0 then SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, "Noch keine Modelle installiert")
+  choices = []
+  if len(pathsFound) == 0 then choices = [["No models installed", "Noch keine Modelle installiert"]]
   else
     for i = 0 to len(pathsFound) - 1
       directory = paths.directoryName(pathsFound[i])
       label = paths.fileName(directory) + " / " + paths.fileName(pathsFound[i])
       if paths.fileName(paths.directoryName(directory)) == "ModelScope" then label = "ModelScope · " + label end if
-      SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, label)
+      choices = choices + [label]
     end for
   end if
-  SendMessageW(gHub.installedCombo, CB_SETCURSEL, 0, 0)
+  _setChoices(gHub.installedCombo, choices)
+  gui.Control.setSelectedIndex(gHub.installedCombo, 0)
 end function
 
 function _selectInstalled()
   global gHub
-  selected = SendMessageW(gHub.installedCombo, CB_GETCURSEL, 0, 0)
-  if selected < 0 or selected >= len(gHub.installedPaths) then _error("Noch kein Modell installiert.") return end if
+  selected = gui.Control.getSelectedIndex(gHub.installedCombo)
+  if selected < 0 or selected >= len(gHub.installedPaths) then _error(["No model installed yet.", "Noch kein Modell installiert."]) return end if
   model = gHub.installedPaths[selected]
   projector = ""
   folder = paths.directoryName(model)
@@ -2799,7 +2240,12 @@ function _selectInstalled()
     end for
   end if
   _fillLocalProfile(model, projector)
-  _settingsStatus("Modell ausgewählt. Speichere das neue Profil.")
+  _settingsStatus(["Model selected. Save the new profile.", "Modell ausgewählt. Speichere das neue Profil."])
+end function
+
+function _refreshHubLanguage()
+  _syncRightsControls(true)
+  _refreshModuleList(true)
 end function
 
 function _fillLocalProfile(model, projector)
@@ -2807,9 +2253,9 @@ function _fillLocalProfile(model, projector)
   _editProfile("")
   name = paths.fileName(model)
   if len(name) > 80 then name = strings.substr(name, 0, 80) end if
-  SetWindowTextW(gProfileUi.nameEdit, name)
-  SetWindowTextW(gApp.modelEdit, model)
-  SetWindowTextW(gApp.projectorEdit, projector)
+  gui.Control.setText(gProfileUi.nameEdit, name)
+  gui.Control.setText(gApp.modelEdit, model)
+  gui.Control.setText(gApp.projectorEdit, projector)
   _syncProfilePaths()
   _selectDrawerPage(1)
 end function
@@ -2829,9 +2275,130 @@ function _downloadHubWorker(request)
   return true
 end function
 
-function _hubSize(bytes)
-  if bytes <= 0 then return "unbekannt" end if
+function _hubSize(bytes, language = "")
+  if bytes <= 0 then
+    if language == "en" then return "unknown" end if
+    if language == "de" then return "unbekannt" end if
+    return _tr("unknown", "unbekannt")
+  end if
   return str((bytes + 1048575) div 1048576) + " MiB"
+end function
+
+function _hubErrorCaption(message)
+  labels = [
+    [hub.FILE_CHANGED, "The file changed since it was checked. Check it again."],
+    ["APPDATA ist nicht verfügbar.", "APPDATA is unavailable."],
+    ["Repository als Autor/Name angeben.", "Enter the repository as author/name."],
+    ["Dateiname muss eine GGUF-Datei ohne Unterordner sein.", "Enter a GGUF file name without a folder."],
+    ["Ungültige Modellrevision.", "Invalid model revision."],
+    ["Unbekannte Modellquelle.", "Unknown model source."],
+    ["Ungültiges Modell-Repository.", "Invalid model repository."],
+    ["Suche auf 160 UTF-8-Bytes begrenzen.", "Limit your search to 160 UTF-8 bytes."],
+    ["Ungültige Katalogsortierung.", "Invalid catalog sort order."],
+    ["Ungültige Trefferzahl.", "Invalid number of results."],
+    ["WinHTTP konnte nicht gestartet werden.", "Could not start WinHTTP."],
+    ["GGUF-Header-Anfrage konnte nicht vorbereitet werden.", "Could not prepare the GGUF header request."],
+    ["HTTP-Status konnte nicht gelesen werden.", "Could not read the HTTP status."],
+    ["Ungültige Kodierung der Katalogantwort.", "Invalid encoding in the catalog response."],
+    ["Ungültige Suchantwort von ModelScope.", "Invalid search response from ModelScope."],
+    ["Die Downloadquelle lieferte keinen gültigen GGUF-Dateianfang.", "The download source did not return a valid GGUF file header."],
+    ["Ungültige Länge der GGUF-Teilantwort.", "Invalid length for the partial GGUF response."],
+    ["GGUF-Datei ist zu kurz.", "The GGUF file is too short."],
+    ["GGUF-Prüfung abgebrochen.", "GGUF check canceled."],
+    ["Netzwerkfehler beim Lesen des GGUF-Headers.", "Network error while reading the GGUF header."],
+    ["GGUF-Metadaten sind unvollständig oder der Index ist größer als 64 MiB.", "The GGUF metadata is incomplete or the index exceeds 64 MiB."],
+    ["Kontextgröße zwischen 64 und 131072 wählen.", "Choose a context size between 64 and 131072."],
+    ["Temporäre Modelldatei konnte nicht angelegt werden.", "Could not create the temporary model file."],
+    ["Download abgebrochen.", "Download canceled."],
+    ["Netzwerkfehler beim Herunterladen.", "Network error during the download."],
+    ["Modelldatei konnte nicht geschrieben werden.", "Could not write the model file."],
+    ["Download ist unvollständig.", "The download is incomplete."],
+    ["Antwort enthält keine gültige GGUF-Datei.", "The response does not contain a valid GGUF file."],
+    ["Antwort ist keine GGUF-Datei.", "The response is not a GGUF file."],
+    ["Modelldatei konnte nicht gesichert werden.", "Could not save the model file."],
+    ["Modelldatei konnte nicht fertiggestellt werden.", "Could not finalize the model file."]
+  ]
+  for each label in labels
+    if message == label[0] then return [label[1], message] end if
+  end for
+  for each source in ["Hugging Face", "ModelScope"]
+    if message == source + " ist nicht erreichbar." then return [source + " is unreachable.", message] end if
+    if message == "Anfrage an " + source + " konnte nicht erstellt werden." then return ["Could not create the request to " + source + ".", message] end if
+    if message == "Anfrage an " + source + " konnte nicht gestartet werden." then return ["Could not start the request to " + source + ".", message] end if
+    if message == source + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut." then return [source + " is rate limiting requests. Try again shortly.", message] end if
+    if message == "Ungültige Katalogantwort von " + source + "." then return ["Invalid catalog response from " + source + ".", message] end if
+    if message == "Ungültige Dateiliste von " + source + "." then return ["Invalid file list from " + source + ".", message] end if
+    prefix = source + " antwortete mit HTTP "
+    if strings.startsWith(message, prefix) then
+      detail = strings.substr(message, len(prefix), len(message) - len(prefix))
+      detail = strings.replaceAll(detail, "Geschützte Modelle benötigen eine Freigabe.", "Restricted models require access permission.")
+      return [source + " responded with HTTP " + detail, message]
+    end if
+  end for
+  return [message, message]
+end function
+
+function _englishInspectionProblem(problem)
+  labels = [
+    ["Kein MiniLLM-Loader für diese Architektur oder Variante.", "MiniLLM has no loader for this architecture or variant."],
+    ["Tokenizer wird von MiniLLM nicht unterstützt.", "MiniLLM does not support this tokenizer."],
+    ["Tensorlimit von 1 GiB überschritten.", "The 1 GiB tensor limit was exceeded."],
+    ["Dieses Modell besteht aus mehreren GGUF-Teilen.", "This model consists of multiple GGUF parts."],
+    ["Projektor passt nicht zum Modell.", "The projector is incompatible with the model."],
+    ["Dem Modell fehlen die Positionsdaten für Bildtokens.", "The model lacks position data for image tokens."],
+    ["Bild- und Audioverarbeitung benötigen einen GPU-Build.", "Image and audio processing require a GPU build."],
+    ["Projektor enthält ein nicht unterstütztes Tensorformat oder einen zu großen Tensor.", "The projector contains an unsupported tensor format or an oversized tensor."],
+    ["Für Transkription wird ein passender Audioprojektor benötigt.", "Transcription requires a compatible audio projector."]
+  ]
+  for each label in labels
+    if problem == label[0] then return label[1] end if
+  end for
+  prefix = "Tensorformate nicht unterstützt: "
+  if strings.startsWith(problem, prefix) then return "Unsupported tensor formats: " + strings.substr(problem, len(prefix), len(problem) - len(prefix)) end if
+  prefix = "Gewählter Kontext überschreitet das Modelllimit "
+  if strings.startsWith(problem, prefix) then return "The selected context exceeds the model limit " + strings.substr(problem, len(prefix), len(problem) - len(prefix)) end if
+  return problem
+end function
+
+function _inspectionDetails(peek, language)
+  report = peek.report
+  english = language == "en"
+  verdict = "GGUF-Index geprüft"
+  if english then verdict = "GGUF index checked" end if
+  if len(report.problems) > 0 then
+    if english then verdict = "Limited compatibility" else verdict = "Kompatibilität eingeschränkt" end if
+  end if
+  architecture = report.architecture
+  if architecture == "" then
+    if english then architecture = "unknown" else architecture = "unbekannt" end if
+  end if
+  if report.loader is not void then architecture = report.loader + " (" + architecture + ")" end if
+  detail = verdict + "\r\n" + architecture + " · " + _hubSize(report.fileBytes, language)
+  projector = " + Projektor "
+  tensors = "\r\nTensoren: "
+  if english then projector = " + projector " tensors = "\r\nTensors: " end if
+  if peek.projectorBytes > 0 then detail = detail + projector + _hubSize(peek.projectorBytes, language) end if
+  for each problem in report.problems
+    if english then problem = _englishInspectionProblem(problem) end if
+    detail = detail + "\r\n" + problem
+  end for
+  if len(report.formats) > 0 then detail = detail + tensors + strings.join(report.formats, ", ") end if
+  if report.vramBytes > 0 then
+    size = _hubSize(report.vramBytes, language)
+    if english then detail = detail + "\r\nEstimated VRAM: " + size + " for " + str(report.context) + " tokens with full GPU offload."
+    else detail = detail + "\r\nVRAM geschätzt: " + size + " bei " + str(report.context) + " Tokens und Vollauslagerung." end if
+  end if
+  noTests = "\r\nFür diese Datei sind keine Referenztests hinterlegt."
+  if english then noTests = "\r\nNo reference tests are recorded for this file." end if
+  if len(peek.tested) > 0 then
+    tests = strings.join(peek.tested, ", ")
+    if english then
+      tests = strings.replaceAll(strings.replaceAll(tests, "Bildfragen", "Image questions"), "Transkription", "Transcription")
+      return detail + "\r\nReference tests: " + tests
+    end if
+    return detail + "\r\nReferenztests: " + tests
+  end if
+  return detail + noTests
 end function
 
 function _inspectHubWorker(request)
@@ -2840,26 +2407,9 @@ function _inspectHubWorker(request)
     request.events.Send(hub.HubEvent("error", peek.message, 0, 0, ""))
     return peek
   end if
-  report = peek.report
-  verdict = "GGUF-Index geprüft"
-  warning = len(report.problems) > 0
-  if warning then verdict = "Kompatibilität eingeschränkt" end if
-  architecture = report.architecture
-  if architecture == "" then architecture = "unbekannt" end if
-  if report.loader is not void then architecture = report.loader + " (" + architecture + ")" end if
-  detail = verdict + "\r\n" + architecture + " · " + _hubSize(report.fileBytes)
-  if peek.projectorBytes > 0 then detail = detail + " + Projektor " + _hubSize(peek.projectorBytes) end if
-  if len(report.problems) > 0 then detail = detail + "\r\n" + strings.join(report.problems, "\r\n") end if
-  if len(report.formats) > 0 then detail = detail + "\r\nTensoren: " + strings.join(report.formats, ", ") end if
-  if report.vramBytes > 0 then
-    detail = detail + "\r\nVRAM geschätzt: " + _hubSize(report.vramBytes) + " bei " + str(report.context) + " Tokens und Vollauslagerung."
-  end if
-  if len(peek.tested) > 0 then
-    detail = detail + "\r\nReferenztests: " + strings.join(peek.tested, ", ")
-  else
-    detail = detail + "\r\nFür diese Datei sind keine Referenztests hinterlegt."
-  end if
-  request.events.Send(HubCheckEvent("checked", detail, warning, peek.modelStamp, peek.projectorStamp))
+  details = [_inspectionDetails(peek, "en"), _inspectionDetails(peek, "de")]
+  warning = len(peek.report.problems) > 0
+  request.events.Send(HubCheckEvent("checked", details, warning, peek.modelStamp, peek.projectorStamp))
   return true
 end function
 
@@ -2868,8 +2418,8 @@ function _startHubDownload()
   if gHub.downloading then
     if gHub.operation == "catalog_search" or gHub.operation == "catalog_files" then return end if
     gHub.worker.Stop()
-    if gHub.operation == "inspect" then _settingsStatus("Prüfung wird abgebrochen ...")
-    else _settingsStatus("Download wird abgebrochen ...") end if
+    if gHub.operation == "inspect" then _settingsStatus(["Canceling check …", "Prüfung wird abgebrochen ..."])
+    else _settingsStatus(["Canceling download …", "Download wird abgebrochen ..."]) end if
     return
   end if
   repo = ""
@@ -2879,35 +2429,35 @@ function _startHubDownload()
   projectorRevision = ""
   source = hub.HUGGING_FACE
   if gLayout.drawerPage == 3 then
-    index = SendMessageW(gCatalog.variant, CB_GETCURSEL, 0, 0)
+    index = gui.Control.getSelectedIndex(gCatalog.variant)
     if gCatalog.selected is void or index < 0 or index >= len(gCatalog.variants) then return end if
     repo = gCatalog.selected.repo
     source = gCatalog.selected.source
     revision = gCatalog.variants[index].revision
     filename = gCatalog.variants[index].name
-    selection = SendMessageW(gCatalog.projector, CB_GETCURSEL, 0, 0)
+    selection = gui.Control.getSelectedIndex(gCatalog.projector)
     if selection > 0 and selection <= len(gCatalog.projectors) then
       projector = gCatalog.projectors[selection - 1].name
       projectorRevision = gCatalog.projectors[selection - 1].revision
     end if
   else
-    repo = strings.trim(_readText(gHub.repoEdit))
-    filename = strings.trim(_readText(gHub.fileEdit))
-    projector = strings.trim(_readText(gHub.projectorEdit))
+    repo = strings.trim(gui.Control.getText(gHub.repoEdit))
+    filename = strings.trim(gui.Control.getText(gHub.fileEdit))
+    projector = strings.trim(gui.Control.getText(gHub.projectorEdit))
     preset = hub.matchingPreset(repo, filename)
     if preset is not void then revision = preset.revision end if
   end if
   if projectorRevision == "" then projectorRevision = revision end if
-  if projector == filename then _error("Projektor und Modell brauchen unterschiedliche Dateien.") return end if
+  if projector == filename then _error(["Choose different files for the projector and the model.", "Projektor und Modell brauchen unterschiedliche Dateien."]) return end if
   modelTarget = try(hub.modelPath(repo, filename, source))
-  if typeof(modelTarget) == "error" then _error(modelTarget.message) return end if
+  if typeof(modelTarget) == "error" then _error(_hubErrorCaption(modelTarget.message)) return end if
   projectorTarget = ""
   if projector != "" then
     projectorTarget = try(hub.modelPath(repo, projector, source))
-    if typeof(projectorTarget) == "error" then _error(projectorTarget.message) return end if
+    if typeof(projectorTarget) == "error" then _error(_hubErrorCaption(projectorTarget.message)) return end if
   end if
-  context = toNumber(strings.trim(_readText(gApp.contextEdit)))
-  if typeof(context) != "int" or context < 64 or context > 131072 then _error("Bitte eine gültige Kontextgröße in den Modelleinstellungen wählen.") return end if
+  context = toNumber(strings.trim(gui.Control.getText(gApp.contextEdit)))
+  if typeof(context) != "int" or context < 64 or context > 131072 then _error(["Choose a valid context size in the model settings.", "Bitte eine gültige Kontextgröße in den Modelleinstellungen wählen."]) return end if
   key = source + "|" + repo + "|" + filename + "|" + projector + "|" + revision + "|" + projectorRevision + "|" + str(context)
   inspect = key != gHub.previewKey
   events = try(channels.Channel.new(128))
@@ -2921,7 +2471,7 @@ function _startHubDownload()
   else
     worker = Thread(_downloadHubWorker, "MiniLLMGui-huggingface")
   end if
-  if not worker.Start(request) then events.Dispose() _error("Hugging-Face-Thread konnte nicht starten.") return end if
+  if not worker.Start(request) then events.Dispose() _error(["Could not start the download worker.", "Hugging-Face-Thread konnte nicht starten."]) return end if
   gHub.events = events
   gHub.worker = worker
   gHub.downloading = true
@@ -2929,15 +2479,19 @@ function _startHubDownload()
   gHub.pendingKey = key
   if inspect then
     gHub.previewKey = ""
-    SetWindowTextW(gHub.previewEdit, "GGUF-Index wird gelesen ...")
-    SetWindowTextW(gHub.downloadButton, "Prüfung abbrechen")
+    _setCaption(gHub.previewEdit, ["Reading the GGUF index …", "GGUF-Index wird gelesen ..."])
+    _setCaption(gHub.downloadButton, ["Cancel check", "Prüfung abbrechen"])
   else
     gHub.modelTarget = modelTarget
     gHub.projectorTarget = projectorTarget
-    SetWindowTextW(gHub.downloadButton, "Download abbrechen")
+    _setCaption(gHub.downloadButton, ["Cancel download", "Download abbrechen"])
   end if
   _syncHubControls()
-  if inspect then _settingsStatus("Modell wird geprüft ...") else _settingsStatus("Download von " + hub.sourceLabel(source) + " gestartet ...") end if
+  if inspect then _settingsStatus(["Checking the model …", "Modell wird geprüft ..."])
+  else
+    label = hub.sourceLabel(source)
+    _settingsStatus(["Download from " + label + " started …", "Download von " + label + " gestartet ..."])
+  end if
 end function
 
 function _handleHubEvent(event)
@@ -2951,20 +2505,21 @@ function _handleHubEvent(event)
     return
   end if
   if event.kind == "error" then
+    message = _hubErrorCaption(event.message)
     if gHub.operation == "catalog_search" then
-      SetWindowTextW(gCatalog.status, "Katalogsuche fehlgeschlagen.")
-      SetWindowTextW(gCatalog.details, event.message)
+      _setCaption(gCatalog.status, ["Catalog search failed.", "Katalogsuche fehlgeschlagen."])
+      _setCaption(gCatalog.details, message)
     else if gHub.operation == "catalog_files" then
-      SetWindowTextW(gHub.previewEdit, event.message)
+      _setCaption(gHub.previewEdit, message)
     else if gHub.operation == "inspect" then
-      SetWindowTextW(gHub.previewEdit, event.message)
-      _settingsStatus("Modellprüfung fehlgeschlagen.")
+      _setCaption(gHub.previewEdit, message)
+      _settingsStatus(["Model check failed.", "Modellprüfung fehlgeschlagen."])
     else
       if event.message == hub.FILE_CHANGED then
         gHub.previewKey = ""
-        SetWindowTextW(gHub.previewEdit, event.message)
+        _setCaption(gHub.previewEdit, message)
       end if
-      _settingsStatus("Download fehlgeschlagen: " + event.message)
+      _settingsStatus(["Download failed: " + message[0], "Download fehlgeschlagen: " + message[1]])
     end if
     return
   end if
@@ -2973,8 +2528,8 @@ function _handleHubEvent(event)
     gHub.previewWarning = event.warning
     gHub.modelStamp = event.modelStamp
     gHub.projectorStamp = event.projectorStamp
-    SetWindowTextW(gHub.previewEdit, event.message)
-    _settingsStatus("GGUF-Prüfung abgeschlossen.")
+    _setCaption(gHub.previewEdit, event.message)
+    _settingsStatus(["GGUF check complete.", "GGUF-Prüfung abgeschlossen."])
     return
   end if
   if event.kind == "done" or event.kind == "partial" then
@@ -2984,14 +2539,16 @@ function _handleHubEvent(event)
     _refreshInstalled()
     profileOpened = gApp.smokeMode == "--smoke-hub" or (gLayout.drawerOpen and (gLayout.drawerPage == 3 or gLayout.drawerPage == 8))
     if profileOpened then _fillLocalProfile(event.path, projector) end if
-    if event.kind == "partial" then _settingsStatus("Modell geladen; Projektor fehlgeschlagen: " + event.message)
-    else if profileOpened then _settingsStatus("Download fertig. Speichere das neue Modellprofil.")
-    else _settingsStatus("Download fertig. Das Modell steht unter Lokale Modelle bereit.") end if
+    if event.kind == "partial" then
+      message = _hubErrorCaption(event.message)
+      _settingsStatus(["Model downloaded. Projector download failed: " + message[0], "Modell geladen; Projektor fehlgeschlagen: " + message[1]])
+    else if profileOpened then _settingsStatus(["Download complete. Save the new model profile.", "Download fertig. Speichere das neue Modellprofil."])
+    else _settingsStatus(["Download complete. Find the model under Local Models.", "Download fertig. Das Modell steht unter Lokale Modelle bereit."]) end if
   end if
 end function
 
 function _pollHub()
-  global gApp, gHub, gCatalog
+  global gApp, gHub, gCatalog, gApi
   if not gHub.downloading then return end if
   for i = 0 to 99
     received = gHub.events.TryReceive()
@@ -3020,35 +2577,35 @@ function _pollHub()
   gHub.projectorTarget = ""
   _syncHubControls()
   if workerStatus == "Stopped" then
-    if operation == "catalog_search" then SetWindowTextW(gCatalog.status, "Suche abgebrochen.")
-    else if operation == "catalog_files" then SetWindowTextW(gHub.previewEdit, "Dateiliste abgebrochen.")
-    else if operation == "inspect" then _invalidateHubPreview() _settingsStatus("Prüfung abgebrochen.")
-    else _settingsStatus("Download abgebrochen.") end if
+    if operation == "catalog_search" then _setCaption(gCatalog.status, ["Search canceled.", "Suche abgebrochen."])
+    else if operation == "catalog_files" then _setCaption(gHub.previewEdit, ["File list canceled.", "Dateiliste abgebrochen."])
+    else if operation == "inspect" then _invalidateHubPreview() _settingsStatus(["Check canceled.", "Prüfung abgebrochen."])
+    else _settingsStatus(["Download canceled.", "Download abgebrochen."]) end if
   end if
-  button = "Modell prüfen"
+  button = ["Check model", "Modell prüfen"]
   if gHub.previewKey != "" then
-    button = "GGUF herunterladen"
-    if gHub.previewWarning then button = "Trotzdem herunterladen" end if
+    button = ["Download GGUF", "GGUF herunterladen"]
+    if gHub.previewWarning then button = ["Download anyway", "Trotzdem herunterladen"] end if
   end if
-  SetWindowTextW(gHub.downloadButton, button)
+  _setCaption(gHub.downloadButton, button)
   if gApp.closing then
-    if gApp.worker is void and not _speechActive() then DestroyWindow(gApp.hwnd) end if
+    if gApp.worker is void and not _speechActive() and gApi.worker is void then _closeWindow() end if
     return
   end if
   if gApp.smokeMode == "--smoke-hub" or gApp.smokeMode == "--smoke-hub-preview" then
     if gApp.smokeMode == "--smoke-hub-preview" then
-      fs.writeAllText(gApp.smokeOutput, _readText(gHub.previewEdit))
-      DestroyWindow(gApp.hwnd)
+      fs.writeAllText(gApp.smokeOutput, gui.Control.getText(gHub.previewEdit))
+      _closeWindow()
       return
     end if
     if operation == "inspect" and gHub.previewKey != "" then
       _startHubDownload()
       if gHub.downloading then return end if
     end if
-    result = _readText(gApp.modelEdit)
-    if result == "" then result = "download failed: " + _readText(gApp.statusLabel) end if
-    fs.writeAllText(gApp.smokeOutput, _readText(gHub.previewEdit) + "\n" + result)
-    DestroyWindow(gApp.hwnd)
+    result = gui.Control.getText(gApp.modelEdit)
+    if result == "" then result = "download failed: " + gui.Control.getText(gApp.statusLabel) end if
+    fs.writeAllText(gApp.smokeOutput, gui.Control.getText(gHub.previewEdit) + "\n" + result)
+    _closeWindow()
     return
   end if
 end function
@@ -3261,55 +2818,55 @@ function _settingsFromControls()
   settings.chatProfile = gApp.settings.chatProfile
   settings.maxToolArgumentChars = gApp.settings.maxToolArgumentChars
   settings.maxToolResultChars = gApp.settings.maxToolResultChars
-  settings.modelPath = strings.trim(_readText(gApp.modelEdit))
-  settings.projectorPath = strings.trim(_readText(gApp.projectorEdit))
-  settings.contextTokens = toNumber(strings.trim(_readText(gApp.contextEdit)))
-  maxText = strings.trim(_readText(gApp.maxEdit))
+  settings.modelPath = strings.trim(gui.Control.getText(gApp.modelEdit))
+  settings.projectorPath = strings.trim(gui.Control.getText(gApp.projectorEdit))
+  settings.contextTokens = toNumber(strings.trim(gui.Control.getText(gApp.contextEdit)))
+  maxText = strings.trim(gui.Control.getText(gApp.maxEdit))
   if maxText != "" then settings.maxTokens = toNumber(maxText) end if
-  settings.temperature = toNumber(_numericText(strings.trim(_readText(gApp.tempEdit))))
-  settings.gpuLayers = toNumber(strings.trim(_readText(gApp.tuning.gpuLayers)))
-  settings.batchTokens = toNumber(strings.trim(_readText(gApp.tuning.batch)))
-  settings.threads = toNumber(strings.trim(_readText(gApp.tuning.threads)))
-  settings.topK = toNumber(strings.trim(_readText(gApp.tuning.topK)))
-  settings.topP = toNumber(_numericText(strings.trim(_readText(gApp.tuning.topP))))
-  settings.seed = toNumber(strings.trim(_readText(gApp.tuning.seed)))
-  settings.repeatPenalty = toNumber(_numericText(strings.trim(_readText(gApp.tuning.repeatPenalty))))
-  settings.stopOnRepetition = SendMessageW(gApp.tuning.stopOnRepetition, BM_GETCHECK, 0, 0) == 1
-  settings.timeoutMs = toNumber(strings.trim(_readText(gApp.tuning.timeout)))
-  stopText = strings.trim(_readText(gApp.tuning.stopSequences))
+  settings.temperature = toNumber(_numericText(strings.trim(gui.Control.getText(gApp.tempEdit))))
+  settings.gpuLayers = toNumber(strings.trim(gui.Control.getText(gApp.tuning.gpuLayers)))
+  settings.batchTokens = toNumber(strings.trim(gui.Control.getText(gApp.tuning.batch)))
+  settings.threads = toNumber(strings.trim(gui.Control.getText(gApp.tuning.threads)))
+  settings.topK = toNumber(strings.trim(gui.Control.getText(gApp.tuning.topK)))
+  settings.topP = toNumber(_numericText(strings.trim(gui.Control.getText(gApp.tuning.topP))))
+  settings.seed = toNumber(strings.trim(gui.Control.getText(gApp.tuning.seed)))
+  settings.repeatPenalty = toNumber(_numericText(strings.trim(gui.Control.getText(gApp.tuning.repeatPenalty))))
+  settings.stopOnRepetition = gui.Control.isChecked(gApp.tuning.stopOnRepetition)
+  settings.timeoutMs = toNumber(strings.trim(gui.Control.getText(gApp.tuning.timeout)))
+  stopText = strings.trim(gui.Control.getText(gApp.tuning.stopSequences))
   if stopText == "" then settings.stopSequences = [] else settings.stopSequences = strings.split(stopText, "|") end if
-  settings.contextOverflow = strings.trim(_readText(gApp.tuning.contextOverflow))
-  settings.maxToolCalls = toNumber(strings.trim(_readText(gApp.tuning.maxToolCalls)))
-  settings.maxSummaryChars = toNumber(strings.trim(_readText(gApp.tuning.maxSummaryChars)))
-  settings.systemPrompt = _readText(gPrompt.systemEdit)
-  reasoningIndex = SendMessageW(gPrompt.reasoningCombo, CB_GETCURSEL, 0, 0)
+  settings.contextOverflow = strings.trim(gui.Control.getText(gApp.tuning.contextOverflow))
+  settings.maxToolCalls = toNumber(strings.trim(gui.Control.getText(gApp.tuning.maxToolCalls)))
+  settings.maxSummaryChars = toNumber(strings.trim(gui.Control.getText(gApp.tuning.maxSummaryChars)))
+  settings.systemPrompt = gui.Control.getText(gPrompt.systemEdit)
+  reasoningIndex = gui.Control.getSelectedIndex(gPrompt.reasoningCombo)
   settings.reasoningMode = "auto"
   if reasoningIndex == 1 then settings.reasoningMode = "off" end if
   if reasoningIndex == 2 then settings.reasoningMode = "on" end if
   if reasoningIndex == 3 then settings.reasoningMode = "low" end if
   if reasoningIndex == 4 then settings.reasoningMode = "medium" end if
   if reasoningIndex == 5 then settings.reasoningMode = "high" end if
-  if SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1 then
-    settings.remoteEndpoint = strings.trim(_readText(gProfileUi.endpoint))
-    settings.remoteModel = strings.trim(_readText(gProfileUi.remoteModel))
-    settings.keyEnvironment = strings.trim(_readText(gProfileUi.keyEnvironment))
-    settings.remoteSampling = SendMessageW(gProfileUi.remoteSampling, BM_GETCHECK, 0, 0) == 1
-    settings.remoteUsage = SendMessageW(gProfileUi.remoteUsage, BM_GETCHECK, 0, 0) == 1
+  if gui.Control.getSelectedIndex(gProfileUi.kindCombo) == 1 then
+    settings.remoteEndpoint = strings.trim(gui.Control.getText(gProfileUi.endpoint))
+    settings.remoteModel = strings.trim(gui.Control.getText(gProfileUi.remoteModel))
+    settings.keyEnvironment = strings.trim(gui.Control.getText(gProfileUi.keyEnvironment))
+    settings.remoteSampling = gui.Control.isChecked(gProfileUi.remoteSampling)
+    settings.remoteUsage = gui.Control.isChecked(gProfileUi.remoteUsage)
     settings.projectorPath = ""
-    if settings.remoteEndpoint == "" then return error(1784, "Bitte eine API-Adresse eingeben.") end if
+    if settings.remoteEndpoint == "" then return error(1784, _tr("Enter an API address.", "Bitte eine API-Adresse eingeben.")) end if
     endpoint = try(remote.endpoint(settings.remoteEndpoint))
     if typeof(endpoint) == "error" then return endpoint end if
     if settings.remoteEndpoint == gApp.settings.remoteEndpoint then settings.protectedApiKey = gApp.settings.protectedApiKey end if
-    key = strings.trim(_readText(gProfileUi.apiKey))
-    if SendMessageW(gProfileUi.clearKey, BM_GETCHECK, 0, 0) == 1 then settings.protectedApiKey = ""
+    key = strings.trim(gui.Control.getText(gProfileUi.apiKey))
+    if gui.Control.isChecked(gProfileUi.clearKey) then settings.protectedApiKey = ""
     else if key != "" then
       cipher = try(remote.protectKey(key))
       if typeof(cipher) == "error" then return cipher end if
       settings.protectedApiKey = cipher
     end if
   else
-    execution = SendMessageW(gProfileUi.backend, CB_GETCURSEL, 0, 0)
-    if execution < 0 then return error(1784, "Wähle unter Erweitert eine verfügbare Ausführung für dieses Profil.") end if
+    execution = gui.Control.getSelectedIndex(gProfileUi.backend)
+    if execution < 0 then return error(1784, _tr("Select an available backend for this profile under Advanced.", "Wähle unter Erweitert eine verfügbare Ausführung für dieses Profil.")) end if
     gpu = backends.availableGpu()
     settings.backend = "auto"
     if execution == 1 then settings.backend = "cpu"
@@ -3347,17 +2904,17 @@ end function
 function _setBusy(busy)
   global gApp, gLayout
   gApp.busy = busy
-  EnableWindow(gApp.sendButton, not busy)
-  EnableWindow(gApp.stopButton, busy)
-  EnableWindow(gApp.saveButton, not busy)
-  EnableWindow(gApp.openButton, gApp.worker is void)
-  EnableWindow(gApp.imageButton, not busy)
-  EnableWindow(gApp.audioButton, not busy)
-  EnableWindow(gApp.fileButton, not busy)
+  gui.Control.setEnabled(gApp.sendButton, not busy)
+  gui.Control.setEnabled(gApp.stopButton, busy)
+  gui.Control.setEnabled(gApp.saveButton, not busy)
+  gui.Control.setEnabled(gApp.openButton, gApp.worker is void)
+  gui.Control.setEnabled(gApp.imageButton, not busy)
+  gui.Control.setEnabled(gApp.audioButton, not busy)
+  gui.Control.setEnabled(gApp.fileButton, not busy)
   if gLayout.drawerOpen then return end if
   _syncComposer()
-  if busy then ShowWindow(gApp.sendButton, 0) ShowWindow(gApp.stopButton, 5)
-  else ShowWindow(gApp.stopButton, 0) ShowWindow(gApp.sendButton, 5) end if
+  if busy then gui.Control.setVisible(gApp.sendButton, false) gui.Control.setVisible(gApp.stopButton, true)
+  else gui.Control.setVisible(gApp.stopButton, false) gui.Control.setVisible(gApp.sendButton, true) end if
 end function
 
 // Generator selections are built in. Imported histories can select a known
@@ -3376,40 +2933,40 @@ end function
 
 function _syncComposer()
   global gApp, gLayout, gWorkspace, gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput
-  if gLayout.drawerOpen or gOpenResult == 0 then return end if
+  if gLayout.drawerOpen or _handle(gOpenResult) == 0 then return end if
   generator = _selectedGenerator()
-  chatVisible = 5
-  resultsVisible = 0
-  caption = "Senden  >"
+  chatVisible = true
+  resultsVisible = false
+  caption = ["Send  >", "Senden  >"]
   if generator is not void then
-    chatVisible = 0
-    resultsVisible = 5
-    caption = "Erzeugen"
-    EnableWindow(gOpenResult, gWorkspace.activeChatId != "" and not gApp.busy)
+    chatVisible = false
+    resultsVisible = true
+    caption = ["Generate", "Erzeugen"]
+    gui.Control.setEnabled(gOpenResult, gWorkspace.activeChatId != "" and not gApp.busy)
   end if
-  SetWindowTextW(gApp.sendButton, caption)
+  _setCaption(gApp.sendButton, caption)
   for each control in [gApp.imageButton, gApp.audioButton, gApp.fileButton]
-    ShowWindow(control, chatVisible)
+    gui.Control.setVisible(control, chatVisible)
   end for
-  ShowWindow(gReadLast, chatVisible)
-  EnableWindow(gReadLast, not gApp.busy and gWorkspace.activeChatId != "")
+  gui.Control.setVisible(gReadLast, chatVisible)
+  gui.Control.setEnabled(gReadLast, not gApp.busy and gWorkspace.activeChatId != "")
   recording = gSpeechInput.recorder is not void
-  SetWindowTextW(gSpeechInput.dictate, "Diktieren")
-  SetWindowTextW(gSpeechInput.voiceChat, "Sprachchat")
+  _setCaption(gSpeechInput.dictate, ["Dictate", "Diktieren"])
+  _setCaption(gSpeechInput.voiceChat, ["Voice chat", "Sprachchat"])
   if recording then
-    if gSpeechInput.voiceTurn then SetWindowTextW(gSpeechInput.voiceChat, "Fertig")
-    else SetWindowTextW(gSpeechInput.dictate, "Fertig") end if
+    if gSpeechInput.voiceTurn then _setCaption(gSpeechInput.voiceChat, ["Done", "Fertig"])
+    else _setCaption(gSpeechInput.dictate, ["Done", "Fertig"]) end if
   end if
-  ShowWindow(gSpeechInput.dictate, chatVisible)
-  ShowWindow(gSpeechInput.voiceChat, chatVisible)
-  EnableWindow(gSpeechInput.dictate, not gApp.busy or (recording and not gSpeechInput.voiceTurn))
-  EnableWindow(gSpeechInput.voiceChat, not gApp.busy or (recording and gSpeechInput.voiceTurn))
-  ShowWindow(gOpenResult, resultsVisible)
-  ShowWindow(gOutputFolder, resultsVisible)
+  gui.Control.setVisible(gSpeechInput.dictate, chatVisible)
+  gui.Control.setVisible(gSpeechInput.voiceChat, chatVisible)
+  gui.Control.setEnabled(gSpeechInput.dictate, not gApp.busy or (recording and not gSpeechInput.voiceTurn))
+  gui.Control.setEnabled(gSpeechInput.voiceChat, not gApp.busy or (recording and gSpeechInput.voiceTurn))
+  gui.Control.setVisible(gOpenResult, resultsVisible)
+  gui.Control.setVisible(gOutputFolder, resultsVisible)
   if generator is not void and generator.key == "drama3" then
-    EnableWindow(gLiveSpeech, not gApp.busy)
-    ShowWindow(gLiveSpeech, 5)
-  else ShowWindow(gLiveSpeech, 0) end if
+    gui.Control.setEnabled(gLiveSpeech, not gApp.busy)
+    gui.Control.setVisible(gLiveSpeech, true)
+  else gui.Control.setVisible(gLiveSpeech, false) end if
 end function
 
 function _generatedDirectory()
@@ -3422,9 +2979,9 @@ end function
 
 function _generatorJob(generator, text)
   global gApp, gWorkspace
-  if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, "Bitte wähle für Anhänge ein Chatmodell.") end if
+  if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, _tr("Select a chat model to use attachments.", "Bitte wähle für Anhänge ein Chatmodell.")) end if
   missing = generator.missing(generation.directory())
-  if missing != "" then return error(1785, "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing) end if
+  if missing != "" then return error(1785, _tr("Run scripts/windows/setup-generators.ps1 -Model " + generator.key + " to install " + missing + ".", "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing)) end if
   folder = try(_generatedDirectory())
   if typeof(folder) == "error" then return folder end if
   name = generator.key + "-" + uuid.v4() + generator.extension
@@ -3452,17 +3009,17 @@ function _openGenerated(lastFile)
   target = folder
   if lastFile then
     history = try(chat.readHistory(gWorkspace.chatPath(gWorkspace.activeChatId)))
-    if typeof(history) == "error" or len(history.messages) == 0 then _status("Noch keine Ausgabe vorhanden.") return end if
+    if typeof(history) == "error" or len(history.messages) == 0 then _status(["No output yet.", "Noch keine Ausgabe vorhanden."]) return end if
     last = history.messages[len(history.messages) - 1]
-    if last.role != "assistant" or len(last.filePaths) != 1 then _status("Keine Ausgabedatei gefunden.") return end if
+    if last.role != "assistant" or len(last.filePaths) != 1 then _status(["No output file found.", "Keine Ausgabedatei gefunden."]) return end if
     target = last.filePaths[0]
     prefix = paths.join(folder, generator.key + "-")
     if not strings.startsWith(target, prefix) or len(target) != len(prefix) + 36 + len(generator.extension) or not strings.endsWith(target, generator.extension) or not uuid.isValid(strings.substr(target, len(prefix), 36)) or not fs.isFile(target) then
-      _error("Die Datei fehlt im Ausgabeordner.")
+      _error(["The file is missing from the output folder.", "Die Datei fehlt im Ausgabeordner."])
       return
     end if
   end if
-  if ShellExecuteW(gApp.hwnd, "open", target, 0, 0, 1) <= 32 then _error("Öffnen fehlgeschlagen: " + target) end if
+  if not winui.openDocument(gApp.hwnd, target) then _error(_tr("Could not open: ", "Öffnen fehlgeschlagen: ") + target) end if
 end function
 
 function _saveGenerated(turn)
@@ -3474,7 +3031,7 @@ function _saveGenerated(turn)
   if fs.isFile(path) then
     history = try(chat.readHistory(path))
     if typeof(history) == "error" then return history end if
-    if history.profile != "generation" or history.modelPath != modelId then return error(1785, "Unpassender Generator im Verlauf.") end if
+    if history.profile != "generation" or history.modelPath != modelId then return error(1785, _tr("The chat history uses a different generator.", "Unpassender Generator im Verlauf.")) end if
   end if
   user = chat.Message("user", job.prompt, [], job.prompt, [])
   reply = chat.Message("assistant", job.model.name, [], job.model.name, [job.output])
@@ -3490,17 +3047,17 @@ function _appendGenerated(path)
 end function
 
 function _loadModel()
-  global gApp, gLayout, gHub, gWorkspace, gPrompt, gInference
-  if gApp.worker is not void then return end if
-  if gHub.downloading then _error("Bitte Download abwarten.") return end if
+  global gApp, gLayout, gHub, gWorkspace, gPrompt, gInference, gApi
+  if gApp.worker is not void or gApi.busy then return end if
+  if gHub.downloading then _error(["Wait for the download to finish.", "Bitte Download abwarten."]) return end if
   savedPrevious = try(_autosaveChat())
   if typeof(savedPrevious) == "error" then _error(savedPrevious.message) return end if
   valid = try(_settingsFromControls())
   if typeof(valid) == "error" then _error(valid.message) return end if
   gApp.settings = valid
-  if gApp.settings.remoteEndpoint == "" and not fs.exists(gApp.settings.modelPath) then _error("GGUF-Datei nicht gefunden.") return end if
-  _status("Modell wird geladen ...")
-  UpdateWindow(gApp.hwnd)
+  if gApp.settings.remoteEndpoint == "" and not fs.exists(gApp.settings.modelPath) then _error(["GGUF file not found.", "GGUF-Datei nicht gefunden."]) return end if
+  _status(["Loading model …", "Modell wird geladen ..."])
+  winui.refresh(gApp.hwnd)
   _closeQwenSpeechModel()
   gInference.images.close()
   if gApp.conversation is not void then gApp.conversation.close() end if
@@ -3512,35 +3069,35 @@ function _loadModel()
   gInference.boundChatId = ""
   gInference.modelKey = _runtimeKey(gApp.settings)
   _showHistory()
-  _status("Geladen: " + opened.model.device + " / " + opened.profile)
+  _status(_tr("Loaded: ", "Geladen: ") + opened.model.device + " / " + opened.profile)
   saved = try(_persistAppSettings())
   if gLayout.drawerOpen then _toggleDrawer() end if
-  SetFocus(gApp.inputEdit)
+  gui.Control.focus(gApp.inputEdit)
 end function
 
 function _attachMedia(kind, path)
   global gApp
   settings = try(_activeModelSettings())
   if typeof(settings) == "error" then return settings end if
-  if settings.projectorPath == "" then return error(1785, "Für Bild und Audio braucht das lokale Modellprofil einen passenden Projektor.") end if
+  if settings.projectorPath == "" then return error(1785, _tr("This local model profile needs a compatible projector for images and audio.", "Für Bild und Audio braucht das lokale Modellprofil einen passenden Projektor.")) end if
   if path != "" then
-    if not fs.exists(path) then return error(1785, "Anhang nicht gefunden: " + path) end if
+    if not fs.exists(path) then return error(1785, _tr("Attachment not found: ", "Anhang nicht gefunden: ") + path) end if
     gApp.mediaPath = path
     gApp.filePath = ""
     _updatePendingLabel()
-    _status("Anhang: " + path)
+    _status(_tr("Attachment: ", "Anhang: ") + path)
   end if
   return true
 end function
 
 function _attachFile(path)
   global gApp
-  if not fs.isFile(path) then return error(1785, "Datei nicht gefunden: " + path) end if
+  if not fs.isFile(path) then return error(1785, _tr("File not found: ", "Datei nicht gefunden: ") + path) end if
   if _isImageFile(path) then return _attachMedia("image", path) end if
   gApp.filePath = path
   gApp.mediaPath = ""
   _updatePendingLabel()
-  _status("Datei angehängt: " + path)
+  _status(_tr("File attached: ", "Datei angehängt: ") + path)
   return true
 end function
 
@@ -3625,6 +3182,139 @@ function _prepareTurn(turn)
   return gApp.agent
 end function
 
+function _apiAsk(state, request)
+  if not state[0].Send(request) then return error(503, "Desktop server is stopping") end if
+  while not threadStopRequested()
+    reply = state[1].ReceiveFor(100)
+    if reply.received then return reply.value end if
+  end while
+  return error(503, "Desktop server is stopping")
+end function
+
+function _apiCatalog(state)
+  return _apiAsk(state, ["models"])
+end function
+
+function _apiComplete(client, model, body, id, state)
+  global gInference
+  settings = try(_apiAsk(state, ["chat", model]))
+  if typeof(settings) == "error" then return server.sendError(client, 503, settings.message, "server_unavailable") end if
+  if settings is void then return server.sendError(client, 404, "Unknown model ID", "model_not_found") end if
+  gInference.images.close()
+  conversation = try(_prepareRuntime(settings))
+  result = void
+  if typeof(conversation) == "error" then
+    result = try(server.sendError(client, 503, "Desktop could not load the model profile", "model_unavailable"))
+  else if conversation.profile == "qwen3asr" then
+    result = try(server.sendError(client, 400, "The model profile requires audio input", "unsupported_model"))
+  else result = try(server.complete(client, body, id, conversation, settings)) end if
+  state[0].Send(["done"])
+  return result
+end function
+
+function _apiWorker(startup)
+  return server.serve(startup[0], startup[1], _apiCatalog, _apiComplete, startup[2], true)
+end function
+
+function _toggleApiServer()
+  global gApi
+  if gApi.worker is not void then
+    gApi.stopping = true
+    gApi.worker.Stop()
+    gui.Control.setEnabled(gApi.button, false)
+    _setCaption(gApi.status, ["Stopping server …", "Server wird beendet …"])
+    return
+  end if
+  port = toNumber(gui.Control.getText(gApi.port))
+  key = try(server.apiKey())
+  if typeof(key) == "error" then _setCaption(gApi.status, key.message) return end if
+  listener = try(server.listen("127.0.0.1", port, key))
+  if typeof(listener) == "error" then _setCaption(gApi.status, listener.message) return end if
+  requests = try(channels.Channel.new(2))
+  replies = try(channels.Channel.new(1))
+  worker = Thread(_apiWorker, "MiniLLMGui-server")
+  if typeof(requests) == "error" or typeof(replies) == "error" or not worker.Start([listener, key, [requests, replies]]) then
+    worker.Close()
+    listener.close()
+    if typeof(requests) != "error" then requests.Dispose() end if
+    if typeof(replies) != "error" then replies.Dispose() end if
+    _setCaption(gApi.status, ["Could not start the server.", "Server konnte nicht starten."])
+    return
+  end if
+  gApi.requests = requests
+  gApi.replies = replies
+  gApi.listener = listener
+  gApi.worker = worker
+  _setDrawerEditEnabled(gApi.port, false)
+  _setCaption(gApi.button, ["Stop server", "Server stoppen"])
+  gui.Control.setText(gApi.address, "http://127.0.0.1:" + str(port) + "/v1")
+  _setCaption(gApi.status, ["Server running · Local text model profiles", "Server läuft · Lokale Textmodellprofile"])
+end function
+
+function _apiModels()
+  global gProfiles
+  result = []
+  for each profile in gProfiles.entries
+    settings = profile.settings
+    if settings.remoteEndpoint == "" and settings.chatProfile != "qwen3asr" and fs.isFile(settings.modelPath) then
+      result = result + [server.ModelConfig(profile.id, settings, profile.name)]
+    end if
+  end for
+  return result
+end function
+
+function _pollApi()
+  global gApi, gApp, gHub
+  if gApi.worker is void then return end if
+  if not gApi.worker.IsAlive() then
+    gApi.worker.Join()
+    result = try(gApi.worker.Result())
+    gApi.worker.Close()
+    gApi.listener.close()
+    gApi.requests.Dispose()
+    gApi.replies.Dispose()
+    gApi.listener = void
+    gApi.worker = void
+    gApi.pending = void
+    gApi.busy = false
+    gApi.stopping = false
+    _setDrawerEditEnabled(gApi.port, true)
+    gui.Control.setEnabled(gApi.button, true)
+    _setCaption(gApi.button, ["Start server", "Server starten"])
+    gui.Control.setText(gApi.address, "")
+    if typeof(result) == "error" then _setCaption(gApi.status, result.message)
+    else _setCaption(gApi.status, ["Server off · Local text model profiles", "Server aus · Lokale Textmodellprofile"]) end if
+    if gApp.closing and gApp.worker is void and not _speechActive() and not gHub.downloading then _closeWindow()
+    else _startNextTurn() end if
+    return
+  end if
+  if gApi.stopping then return end if
+  if gApi.pending is void then
+    received = gApi.requests.TryReceive()
+    if not received.received then return end if
+    gApi.pending = received.value
+  end if
+  request = gApi.pending
+  if request[0] == "chat" and (gApp.worker is not void or _speechActive()) then return end if
+  gApi.pending = void
+  if request[0] == "done" then
+    gApi.busy = false
+    _startNextTurn()
+    return
+  end if
+  models = _apiModels()
+  if request[0] == "models" then gApi.replies.Send(models) return end if
+  for each model in models
+    if model.id == request[1] then
+      // The API worker can use the desktop session until it reports completion.
+      gApi.busy = true
+      gApi.replies.Send(model.settings)
+      return
+    end if
+  end for
+  gApi.replies.Send(void)
+end function
+
 // Keep WinMM and the queued sample buffers on the inference thread.
 struct SpeechOutput
   player
@@ -3634,7 +3324,7 @@ struct SpeechOutput
     first = this.player.queued == 0
     this.player.push(block)
     if first and this.player.queued > 0 then
-      this.events.Send(chat.AgentEvent("speech-started", "Live-Wiedergabe · Sprache wird erzeugt …", void, void, this.player.first))
+      this.events.Send(chat.AgentEvent("speech-started", ["Live playback · Generating speech …", "Live-Wiedergabe · Sprache wird erzeugt …"], void, void, this.player.first))
     end if
   end function
 end struct
@@ -3644,10 +3334,10 @@ end struct
 function _queueReading(id, text, voice, questionEndedAt = -1)
   global gInference
   parts = narration.passages(text)
-  if len(parts) == 0 then return error(1785, "Keine vorlesbare Antwort gefunden.") end if
+  if len(parts) == 0 then return error(1785, _tr("No reply can be read aloud.", "Keine vorlesbare Antwort gefunden.")) end if
   missing = generation.find("drama3").missing(generation.directory())
-  if missing != "" then return error(1785, "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
-  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false, -1, -1, questionEndedAt)
+  if missing != "" then return error(1785, _tr("Set up Fish Audio Drama 3 to read replies aloud.", "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.")) end if
+  turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, ["Preparing to read aloud …", "Vorlesen wird vorbereitet …"], void, voice, parts, false, -1, -1, questionEndedAt)
   gInference.pending.add(turn)
   gInference.outcomes.remove(id)
   return true
@@ -3675,7 +3365,7 @@ function _readLastAnswer()
       end if
     end if
   end while
-  return error(1785, "Keine Antwort zum Vorlesen vorhanden.")
+  return error(1785, _tr("No reply to read aloud.", "Keine Antwort zum Vorlesen vorhanden."))
 end function
 
 function _readWorker(turn, events)
@@ -3684,10 +3374,10 @@ function _readWorker(turn, events)
   audio.player.required = true
   result = try(narration.speak(gInference.images, turn.readParts, turn.readVoice, audio, turn.stopSignal))
   audio.player.close(typeof(result) == "error", turn.stopSignal)
-  status = "Antwort vorgelesen"
-  if turn.stopSignal.tryWait() then status = "Vorlesen gestoppt"
-  else if typeof(result) == "error" then status = "Vorlesen fehlgeschlagen · " + result.message
-  else if audio.player.failure != "" then status = "Wiedergabe nicht verfügbar · " + audio.player.failure end if
+  status = ["Reply read aloud", "Antwort vorgelesen"]
+  if turn.stopSignal.tryWait() then status = ["Reading stopped", "Vorlesen gestoppt"]
+  else if typeof(result) == "error" then status = ["Could not read aloud · " + result.message, "Vorlesen fehlgeschlagen · " + result.message]
+  else if audio.player.failure != "" then status = ["Playback unavailable · " + audio.player.failure, "Wiedergabe nicht verfügbar · " + audio.player.failure] end if
   events.Send(chat.AgentEvent("spoken", status, void, void, void))
   return true
 end function
@@ -3705,13 +3395,13 @@ function _worker(request)
     if turn.playSpeech then audio = SpeechOutput(playback.Player.create(), events) end if
     result = try(turn.generator.runWithOutput(gInference.images, audio, turn.stopSignal))
     finishedAt = clock.ticks()
-    warning = ""
+    warning = ["", ""]
     if audio is not void then
       if typeof(result) != "error" and audio.player.failure == "" then
-        events.Send(chat.AgentEvent("playback", "WAV gespeichert · Wiedergabe läuft …", void, void, finishedAt))
+        events.Send(chat.AgentEvent("playback", ["WAV saved · Playing …", "WAV gespeichert · Wiedergabe läuft …"], void, void, finishedAt))
       end if
       audio.player.close(typeof(result) == "error", turn.stopSignal)
-      if audio.player.failure != "" then warning = " · Wiedergabe nicht verfügbar (" + audio.player.failure + ")" end if
+      if audio.player.failure != "" then warning = [" · Playback unavailable (" + audio.player.failure + ")", " · Wiedergabe nicht verfügbar (" + audio.player.failure + ")"] end if
     end if
     if typeof(result) != "error" then events.Send(chat.AgentEvent("generated", result, void, warning, finishedAt))
     else if turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("cancelled", "", void, void, void))
@@ -3733,17 +3423,17 @@ function _worker(request)
   end if
   result = try(_chatLoop(turn, events, agent, reader))
   ok = typeof(result) != "error" and result == true
-  if ok and not turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("playback", "Antwort fertig · Vorlesen …", void, void, void)) end if
+  if ok and not turn.stopSignal.tryWait() then events.Send(chat.AgentEvent("playback", ["Reply ready · Reading aloud …", "Antwort fertig · Vorlesen …"], void, void, void)) end if
   spoken = try(reader.finish(ok))
   if ok then
-    status = "Antwort vorgelesen"
+    status = ["Reply read aloud", "Antwort vorgelesen"]
     action = "ok"
-    if turn.stopSignal.tryWait() then status = "Vorlesen gestoppt"
+    if turn.stopSignal.tryWait() then status = ["Reading stopped", "Vorlesen gestoppt"]
     else if typeof(spoken) == "error" then
-      status = "Vorlesen fehlgeschlagen · " + spoken.message
+      status = ["Could not read aloud · " + spoken.message, "Vorlesen fehlgeschlagen · " + spoken.message]
       // Only retry after unloading the LLM if no samples have been played.
       if audio.player.queued == 0 and audio.player.failure == "" then action = "retry" end if
-    else if audio.player.queued == 0 then status = "Kein vorlesbarer Text in dieser Antwort." end if
+    else if audio.player.queued == 0 then status = ["This reply has no text to read aloud.", "Kein vorlesbarer Text in dieser Antwort."] end if
     events.Send(chat.AgentEvent("narrated", status, void, action, void))
   end if
   return result
@@ -3782,7 +3472,7 @@ end function
 function _send(questionEndedAt = -1)
   global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech
   if gApp.busy or gApp.closing then return end if
-  text = strings.trim(_readText(gApp.inputEdit))
+  text = strings.trim(gui.Control.getText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
   generator = _selectedGenerator()
   settings = void
@@ -3794,8 +3484,8 @@ function _send(questionEndedAt = -1)
     settings = try(_activeModelSettings())
     if typeof(settings) == "error" then _error(settings.message) return end if
   end if
-  if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error("Anhang nicht gefunden: " + gApp.mediaPath) return end if
-  if gApp.filePath != "" and not fs.isFile(gApp.filePath) then _error("Datei nicht gefunden: " + gApp.filePath) return end if
+  if gApp.mediaPath != "" and not fs.exists(gApp.mediaPath) then _error(_tr("Attachment not found: ", "Anhang nicht gefunden: ") + gApp.mediaPath) return end if
+  if gApp.filePath != "" and not fs.isFile(gApp.filePath) then _error(_tr("File not found: ", "Datei nicht gefunden: ") + gApp.filePath) return end if
   if text == "" then
     if gApp.filePath != "" then text = "Fasse die angehängte Datei zusammen."
     else
@@ -3811,7 +3501,7 @@ function _send(questionEndedAt = -1)
     if excerpt == "" then modelText = text + "\n\nDatei: " + fileName + ". Der Inhalt ist kein lesbarer UTF-8-Text."
     else modelText = text + "\n\nDatei " + fileName + ":\n" + excerpt end if
   end if
-  if not chat._safeContent(modelText) then _error("Die Nachricht oder Datei enthält reservierte Modell-Steuerzeichen.") return end if
+  if not chat._safeContent(modelText) then _error(_tr("The message or file contains reserved model control characters.", "Die Nachricht oder Datei enthält reservierte Modell-Steuerzeichen.")) return end if
   oldDraft = _draftKey()
   if gWorkspace.activeChatId == "" then
     if gApp.smokeOutput == "" and job is void then
@@ -3833,7 +3523,7 @@ function _send(questionEndedAt = -1)
       if typeof(saved) == "error" then record.modelId = "" _error(saved.message) return end if
     end if
   end if
-  play = generator is not void and generator.key == "drama3" and SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) == 1
+  play = generator is not void and generator.key == "drama3" and gui.Control.isChecked(gLiveSpeech)
   voiceTurn = questionEndedAt >= 0
   readVoice = ""
   if generator is void and (gWorkspace.readReplies or voiceTurn) then readVoice = gWorkspace.speechVoice end if
@@ -3876,25 +3566,25 @@ function _syncSpeechInputSettings()
   global gSpeechInput, gWorkspace
   selection = 0
   if gWorkspace.asrEngine == "nemotron" then selection = 1 end if
-  SendMessageW(gSpeechInput.engine, CB_SETCURSEL, selection, 0)
-  status = "Nemotron einrichten mit\nscripts/windows/install-nemotron.ps1"
-  if nemotron.installed(nemotron.directory(gWorkspace.root)) then status = "Bereit · Lokale Live-Transkription" end if
-  SetWindowTextW(gSpeechInput.nemotronStatus, status)
+  gui.Control.setSelectedIndex(gSpeechInput.engine, selection)
+  status = ["Set up Nemotron with\nscripts/windows/install-nemotron.ps1", "Nemotron einrichten mit\nscripts/windows/install-nemotron.ps1"]
+  if nemotron.installed(nemotron.directory(gWorkspace.root)) then status = ["Ready · Local live transcription", "Bereit · Lokale Live-Transkription"] end if
+  _setCaption(gSpeechInput.nemotronStatus, status)
   modelPaths = _speechPaths()
-  model = "ASR-Modell auswählen …"
-  projector = "Audioprojektor auswählen …"
+  model = ["Select ASR model …", "ASR-Modell auswählen …"]
+  projector = ["Select audio projector …", "Audioprojektor auswählen …"]
   if modelPaths[0] != "" then model = paths.fileName(modelPaths[0]) end if
   if modelPaths[1] != "" then projector = paths.fileName(modelPaths[1]) end if
-  SetWindowTextW(gSpeechInput.model, model)
-  SetWindowTextW(gSpeechInput.projector, projector)
-  InvalidateRect(gSpeechInput.model, 0, true)
-  InvalidateRect(gSpeechInput.projector, 0, true)
+  _setCaption(gSpeechInput.model, model)
+  _setCaption(gSpeechInput.projector, projector)
+  winui.invalidate(gSpeechInput.model.handle, true)
+  winui.invalidate(gSpeechInput.projector.handle, true)
 end function
 
 function _chooseSpeechEngine()
   global gSpeechInput, gWorkspace
   engine = "qwen3asr"
-  if SendMessageW(gSpeechInput.engine, CB_GETCURSEL, 0, 0) == 1 then engine = "nemotron" end if
+  if gui.Control.getSelectedIndex(gSpeechInput.engine) == 1 then engine = "nemotron" end if
   previous = gWorkspace.asrEngine
   if engine == previous then return true end if
   gWorkspace.asrEngine = engine
@@ -3904,17 +3594,17 @@ function _chooseSpeechEngine()
   _showDrawerItems()
   if typeof(saved) == "error" then return saved end if
   _closeSpeechModel()
-  _settingsStatus("Spracheingabe gespeichert.")
+  _settingsStatus(["Speech input settings saved.", "Spracheingabe gespeichert."])
   return true
 end function
 
 function _chooseSpeechInput(id)
   global gWorkspace
-  title = "Qwen3-ASR-Modell auswählen"
-  if id == ID_ASR_PROJECTOR then title = "Qwen3-ASR-Audioprojektor auswählen" end if
+  title = _tr("Select Qwen3 ASR model", "Qwen3-ASR-Modell auswählen")
+  if id == ID_ASR_PROJECTOR then title = _tr("Select Qwen3 ASR audio projector", "Qwen3-ASR-Audioprojektor auswählen") end if
   path = _fileDialog(false, title)
   if path == "" then return true end if
-  if not strings.endsWith(strings.toLowerAscii(path), ".gguf") or not fs.isFile(path) then return error(1785, "Bitte eine vorhandene GGUF-Datei auswählen.") end if
+  if not strings.endsWith(strings.toLowerAscii(path), ".gguf") or not fs.isFile(path) then return error(1785, _tr("Select an existing GGUF file.", "Bitte eine vorhandene GGUF-Datei auswählen.")) end if
   previousModel = gWorkspace.asrModelPath
   previousProjector = gWorkspace.asrProjectorPath
   if id == ID_ASR_MODEL then gWorkspace.asrModelPath = path
@@ -3927,44 +3617,44 @@ function _chooseSpeechInput(id)
   end if
   _syncSpeechInputSettings()
   _closeQwenSpeechModel()
-  _settingsStatus("Spracheingabe gespeichert.")
+  _settingsStatus(["Speech input settings saved.", "Spracheingabe gespeichert."])
   return true
 end function
 
 function _setSpeechLock(active)
   global gApp, gNav, gLayout, gProfileUi, gWorkspace
   for each control in [gApp.inputEdit, gApp.clearButton, gNav.newProjectButton, gNav.projectList, gNav.chatList, gProfileUi.filterEdit, gLayout.drawerButton]
-    EnableWindow(control, not active)
+    gui.Control.setEnabled(control, not active)
   end for
-  EnableWindow(gNav.memoryButton, not active and gWorkspace.activeProjectId != "")
-  EnableWindow(gProfileUi.chatCombo, not active and gWorkspace.activeChatId == "")
+  gui.Control.setEnabled(gNav.memoryButton, not active and gWorkspace.activeProjectId != "")
+  gui.Control.setEnabled(gProfileUi.chatCombo, not active and gWorkspace.activeChatId == "")
   _setBusy(active)
-  EnableWindow(gApp.openButton, not active and gApp.worker is void)
+  gui.Control.setEnabled(gApp.openButton, not active and gApp.worker is void)
 end function
 
 function _startSpeech(voiceTurn)
-  global gApp, gLayout, gSpeechInput, gInference, gWorkspace
+  global gApp, gLayout, gSpeechInput, gInference, gApi, gWorkspace
   if gApp.closing or gLayout.drawerOpen or _selectedGenerator() is not void then return end if
-  if gApp.worker is not void or gInference.pending.len() > 0 then return error(1785, "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.") end if
+  if gApp.worker is not void or gInference.pending.len() > 0 or gApi.busy then return error(1785, _tr("Speech input is available after the current inference completes.", "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.")) end if
   modelPaths = _speechPaths()
   live = gWorkspace.asrEngine == "nemotron"
   folder = nemotron.directory(gWorkspace.root)
   if live then
-    if not nemotron.installed(folder) then return error(1785, "Nemotron fehlt. Führe scripts/windows/install-nemotron.ps1 aus.") end if
+    if not nemotron.installed(folder) then return error(1785, _tr("Nemotron is missing. Run scripts/windows/install-nemotron.ps1.", "Nemotron fehlt. Führe scripts/windows/install-nemotron.ps1 aus.")) end if
   else
-    if backends.availableGpu() == "" then return error(1785, "Qwen3-ASR benötigt einen GPU-Build.") end if
+    if backends.availableGpu() == "" then return error(1785, _tr("Qwen3 ASR requires a GPU build.", "Qwen3-ASR benötigt einen GPU-Build.")) end if
     if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
-      return error(1785, "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen.")
+      return error(1785, _tr("Select the Qwen3 ASR model and audio projector under Settings → General.", "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen."))
     end if
   end if
-  draft = _readText(gApp.inputEdit)
+  draft = gui.Control.getText(gApp.inputEdit)
   if voiceTurn then
     if strings.trim(draft) != "" or gApp.mediaPath != "" or gApp.filePath != "" then
-      return error(1785, "Bitte den aktuellen Entwurf zuerst abschließen. Diktieren kann ihn ergänzen.")
+      return error(1785, _tr("Finish the current draft first. You can use dictation to add to it.", "Bitte den aktuellen Entwurf zuerst abschließen. Diktieren kann ihn ergänzen."))
     end if
     settings = _activeModelSettings()
-    if settings.chatProfile == "qwen3asr" or settings.modelPath == modelPaths[0] then return error(1785, "Wähle für den Sprachchat ein Textmodellprofil.") end if
-    if generation.find("drama3").missing(generation.directory()) != "" then return error(1785, "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.") end if
+    if settings.chatProfile == "qwen3asr" or settings.modelPath == modelPaths[0] then return error(1785, _tr("Select a text model profile for voice chat.", "Wähle für den Sprachchat ein Textmodellprofil.")) end if
+    if generation.find("drama3").missing(generation.directory()) != "" then return error(1785, _tr("Set up Fish Audio Drama 3 for voice chat.", "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.")) end if
   end if
   _autosaveChat()
   recorder = capture.Recorder.start(live)
@@ -3980,8 +3670,8 @@ function _startSpeech(voiceTurn)
   gSpeechInput.questionEndedAt = -1
   gSpeechInput.draft = draft
   _setSpeechLock(true)
-  if live then _status("Live-Transkription · bis zu 30 Sekunden · mit „Fertig“ bestätigen")
-  else _status("Mikrofon aktiv · bis zu 30 Sekunden · mit „Fertig“ bestätigen") end if
+  if live then _status(["Live transcription · Up to 30 seconds · Select Done to finish", "Live-Transkription · bis zu 30 Sekunden · mit „Fertig“ bestätigen"])
+  else _status(["Microphone active · Up to 30 seconds · Select Done to finish", "Mikrofon aktiv · bis zu 30 Sekunden · mit „Fertig“ bestätigen"]) end if
 end function
 
 function _disposeSpeechChannel(channel)
@@ -4005,7 +3695,7 @@ function _startLiveSpeech(folder)
     _disposeSpeechChannel(input)
     _disposeSpeechChannel(partials)
     signal.close()
-    return error(1785, "Live-Transkription konnte nicht starten.")
+    return error(1785, _tr("Could not start live transcription.", "Live-Transkription konnte nicht starten."))
   end if
   gSpeechInput.live = live
   gSpeechInput.worker = worker
@@ -4093,18 +3783,18 @@ function _finishSpeech(keep)
     live = gSpeechInput.live
     if typeof(pcm) == "error" then live.failure = pcm end if
     if keep and typeof(pcm) != "error" and len(pcm) > 0 and not live.input.trySend(pcm) then
-      live.failure = error(1785, "Der letzte Audioblock konnte nicht übergeben werden.")
+      live.failure = error(1785, _tr("Could not submit the last audio block.", "Der letzte Audioblock konnte nicht übergeben werden."))
     end if
     if not keep or live.failure is not void then gSpeechInput.stopSignal.set() end if
     live.input.close()
     _syncComposer()
-    _status("Live-Transkription wird abgeschlossen …")
+    _status(["Finishing live transcription …", "Live-Transkription wird abgeschlossen …"])
     return
   end if
   if not keep or typeof(pcm) == "error" then
     _setSpeechLock(false)
     if typeof(pcm) == "error" then return pcm end if
-    _status("Aufnahme verworfen.")
+    _status(["Recording discarded.", "Aufnahme verworfen."])
     return
   end if
   modelPaths = _speechPaths()
@@ -4115,19 +3805,19 @@ function _finishSpeech(keep)
     signal.close()
     worker.Close()
     _setSpeechLock(false)
-    return error(1785, "Spracherkennung konnte nicht starten.")
+    return error(1785, _tr("Could not start transcription.", "Spracherkennung konnte nicht starten."))
   end if
   gSpeechInput.worker = worker
   gSpeechInput.stopSignal = signal
   _syncComposer()
-  _status("Aufnahme beendet · Spracherkennung läuft …")
+  _status(["Recording finished · Transcribing …", "Aufnahme beendet · Spracherkennung läuft …"])
 end function
 
 function _cancelSpeech()
   global gSpeechInput
   if gSpeechInput.recorder is not void then return _finishSpeech(false) end if
   gSpeechInput.stopSignal.set()
-  _status("Spracherkennung wird abgebrochen …")
+  _status(["Cancelling transcription …", "Spracherkennung wird abgebrochen …"])
 end function
 
 function _showSpeechDraft(text)
@@ -4137,8 +3827,8 @@ function _showSpeechDraft(text)
     if strings.trim(draft) != "" then draft = draft + " " + text
     else draft = text end if
   end if
-  SetWindowTextW(gApp.inputEdit, draft)
-  _selectTextEnd(gApp.inputEdit)
+  gui.Control.setText(gApp.inputEdit, draft)
+  winui.selectEnd(gApp.inputEdit.handle)
 end function
 
 function _pollLiveSpeech()
@@ -4147,7 +3837,7 @@ function _pollLiveSpeech()
   if gSpeechInput.recorder is not void and gSpeechInput.worker.IsAlive() then
     pcm = try(gSpeechInput.recorder.read())
     if typeof(pcm) == "error" then live.failure = pcm
-    else if len(pcm) > 0 and not live.input.trySend(pcm) then live.failure = error(1785, "Audioblock konnte nicht übergeben werden.") end if
+    else if len(pcm) > 0 and not live.input.trySend(pcm) then live.failure = error(1785, _tr("Could not submit the audio block.", "Audioblock konnte nicht übergeben werden.")) end if
     if live.failure is not void then _finishSpeech(false) end if
   end if
   if not gSpeechInput.stopSignal.tryWait() then
@@ -4162,7 +3852,7 @@ function _pollLiveSpeech()
 end function
 
 function _pollSpeech()
-  global gSpeechInput, gApp, gHub
+  global gSpeechInput, gApp, gHub, gApi
   if gSpeechInput.live is not void then _pollLiveSpeech() end if
   if gSpeechInput.recorder is not void and gSpeechInput.recorder.full() then
     result = try(_finishSpeech(true))
@@ -4193,16 +3883,16 @@ function _pollSpeech()
   _showSpeechDraft("")
   _setSpeechLock(false)
   if gApp.closing then
-    if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
+    if not gHub.downloading and gApi.worker is void then _closeWindow() end if
     return
   end if
-  if cancelled then _status("Spracherkennung abgebrochen.") return end if
+  if cancelled then _status(["Transcription cancelled.", "Spracherkennung abgebrochen."]) return end if
   if typeof(result) == "error" then _status(result.message) return end if
-  if typeof(result) != "string" or result == "" then _status("Keine Sprache erkannt.") return end if
+  if typeof(result) != "string" or result == "" then _status(["No speech detected.", "Keine Sprache erkannt."]) return end if
   _showSpeechDraft(result)
-  SetFocus(gApp.inputEdit)
+  gui.Control.focus(gApp.inputEdit)
   if gSpeechInput.voiceTurn then _send(questionEndedAt)
-  else _status("Diktat eingefügt.") end if
+  else _status(["Dictation inserted.", "Diktat eingefügt."]) end if
 end function
 
 function _defaultModelId()
@@ -4232,7 +3922,7 @@ end function
 
 function _syncChatModel()
   global gProfiles, gProfileUi, gWorkspace
-  if gProfileUi.chatCombo == 0 then return end if
+  if _handle(gProfileUi.chatCombo) == 0 then return end if
   record = gWorkspace.findChat(gWorkspace.activeChatId)
   selected = _chatModel(gWorkspace.activeChatId)
   index = -1
@@ -4249,24 +3939,24 @@ function _syncChatModel()
       index += 1
     end for
   end if
-  SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
-  EnableWindow(gProfileUi.chatCombo, record is void)
+  gui.Control.setSelectedIndex(gProfileUi.chatCombo, index)
+  gui.Control.setEnabled(gProfileUi.chatCombo, record is void)
   _syncComposer()
 end function
 
 function _refreshProfiles()
   global gProfiles, gProfileUi
-  SendMessageW(gProfileUi.listBox, LB_RESETCONTENT, 0, 0)
-  SendMessageW(gProfileUi.chatCombo, CB_RESETCONTENT, 0, 0)
+  gui.Control.clearItems(gProfileUi.listBox)
+  gui.Control.clearItems(gProfileUi.chatCombo)
   selected = -1
   index = 0
   for each profile in gProfiles.entries
-    suffix = " · lokal"
+    suffix = _tr(" · local", " · lokal")
     if profile.settings.remoteEndpoint != "" then suffix = " · remote" end if
     label = profile.name + suffix
     if profile.id == gProfiles.defaultId then label = "★ " + label end if
-    SendMessageTextW(gProfileUi.listBox, LB_ADDSTRING, 0, label)
-    SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, profile.name)
+    gui.Control.addItem(gProfileUi.listBox, label)
+    gui.Control.addItem(gProfileUi.chatCombo, profile.name)
     if profile.id == gProfileUi.editingId then selected = index end if
     index += 1
   end for
@@ -4275,9 +3965,9 @@ function _refreshProfiles()
     label = model.name
     if model.key == "sd35" then label = "Stable Diffusion 3.5" end if
     if model.key == "sd35-int8" then label = "SD 3.5 Medium INT8" end if
-    SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, label)
+    gui.Control.addItem(gProfileUi.chatCombo, label)
   end for
-  SendMessageW(gProfileUi.listBox, LB_SETCURSEL, selected, 0)
+  gui.Control.setSelectedIndex(gProfileUi.listBox, selected)
   _syncChatModel()
 end function
 
@@ -4286,13 +3976,13 @@ function _editProfile(id)
   profile = gProfiles.find(id)
   gProfileUi.editingId = id
   gProfileUi.showPaths = false
-  SetWindowTextW(gProfileUi.showPathsButton, "Pfade anzeigen")
+  _setCaption(gProfileUi.showPathsButton, ["Show paths", "Pfade anzeigen"])
   if profile is void then
     gApp.settings = cfg.Settings.defaults()
-    SetWindowTextW(gProfileUi.nameEdit, "")
+    gui.Control.setText(gProfileUi.nameEdit, "")
   else
     gApp.settings = cfg.Settings.fromJson(profile.settings.toJson())
-    SetWindowTextW(gProfileUi.nameEdit, profile.name)
+    gui.Control.setText(gProfileUi.nameEdit, profile.name)
   end if
   _showSettings()
   _refreshProfiles()
@@ -4301,7 +3991,7 @@ end function
 
 function _selectProfile()
   global gProfiles, gProfileUi
-  index = SendMessageW(gProfileUi.listBox, LB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gProfileUi.listBox)
   if index >= 0 and index < len(gProfiles.entries) then _editProfile(gProfiles.entries[index].id) end if
 end function
 
@@ -4309,12 +3999,12 @@ function _saveProfile(makeDefault)
   global gApp, gProfiles, gProfileUi, gWorkspace
   settings = try(_settingsFromControls())
   if typeof(settings) == "error" then return settings end if
-  name = strings.trim(_readText(gProfileUi.nameEdit))
-  if name == "" or len(name) > 80 then return error(1784, "Bitte einen Profilnamen mit bis zu 80 Zeichen eingeben.") end if
-  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, "GGUF-Datei nicht gefunden.") end if
+  name = strings.trim(gui.Control.getText(gProfileUi.nameEdit))
+  if name == "" or len(name) > 80 then return error(1784, _tr("Enter a profile name of up to 80 characters.", "Bitte einen Profilnamen mit bis zu 80 Zeichen eingeben.")) end if
+  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, _tr("GGUF file not found.", "GGUF-Datei nicht gefunden.")) end if
   previous = gProfiles.find(gProfileUi.editingId)
   if previous is not void and previous.settings.modelPath != settings.modelPath then
-    if _profileInUse(previous) then return error(1784, "Dieses Profil gehört zu bestehenden Chats. Lege für ein anderes Modell ein neues Profil an.") end if
+    if _profileInUse(previous) then return error(1784, _tr("Existing chats use this profile. Create a new profile for a different model.", "Dieses Profil gehört zu bestehenden Chats. Lege für ein anderes Modell ein neues Profil an.")) end if
   end if
   id = gProfileUi.editingId
   if id == "" then id = uuid.v4() end if
@@ -4325,7 +4015,7 @@ function _saveProfile(makeDefault)
   _showSettings()
   if makeDefault or gProfileUi.chosenId == "" then gProfileUi.chosenId = id end if
   _refreshProfiles()
-  if makeDefault then _settingsStatus("Standardmodell gespeichert.") else _settingsStatus("Modellprofil gespeichert.") end if
+  if makeDefault then _settingsStatus(["Default model saved.", "Standardmodell gespeichert."]) else _settingsStatus(["Model profile saved.", "Modellprofil gespeichert."]) end if
   return true
 end function
 
@@ -4343,12 +4033,11 @@ function _profileInUse(profile)
 end function
 
 function _deleteProfile()
-  global gProfiles, gProfileUi, gApp
+  global gProfiles, gProfileUi, gApp, gGui
   profile = gProfiles.find(gProfileUi.editingId)
   if profile is void then return true end if
-  if _profileInUse(profile) then return error(1784, "Dieses Profil wird noch von Chats verwendet.") end if
-  confirmed = MessageBoxW(gApp.hwnd, "Modellprofil „" + profile.name + "“ löschen?", "Profil löschen", 0x134)
-  if confirmed != 6 then return true end if
+  if _profileInUse(profile) then return error(1784, _tr("Chats still use this profile.", "Dieses Profil wird noch von Chats verwendet.")) end if
+  if not guiDialogs.confirm(gGui, _tr("Delete profile", "Profil löschen"), _tr("Delete the model profile ‘" + profile.name + "’?", "Modellprofil „" + profile.name + "“ löschen?")) then return true end if
   oldEntries = gProfiles.entries
   oldDefault = gProfiles.defaultId
   kept = []
@@ -4368,7 +4057,7 @@ function _deleteProfile()
   end if
   if gProfileUi.chosenId == profile.id then gProfileUi.chosenId = gProfiles.defaultId end if
   _editProfile(gProfiles.defaultId)
-  _settingsStatus("Modellprofil gelöscht.")
+  _settingsStatus(["Model profile deleted.", "Modellprofil gelöscht."])
   return true
 end function
 
@@ -4381,14 +4070,14 @@ end function
 function _activeModelSettings()
   global gWorkspace
   profile = _chatModel(gWorkspace.activeChatId)
-  if profile is void then return error(1784, "Für diesen Chat fehlt ein passendes Modellprofil. Lege es in den Einstellungen an.") end if
+  if profile is void then return error(1784, _tr("This chat needs a matching model profile. Create one in Settings.", "Für diesen Chat fehlt ein passendes Modellprofil. Lege es in den Einstellungen an.")) end if
   return cfg.Settings.fromJson(profile.settings.toJson())
 end function
 
 function _paintTurn(turn)
   global gApp
   if turn.readParts is not void then return end if
-  _append("DU\r\n" + turn.displayText + "\r\n")
+  _append(_tr("YOU\r\n", "DU\r\n") + turn.displayText + "\r\n")
   if turn.mediaPath != "" then
     kind = "audio"
     if _isImageFile(turn.mediaPath) then kind = "image" end if
@@ -4397,10 +4086,10 @@ function _paintTurn(turn)
   if turn.filePath != "" then _appendAttachment(turn.filePath, "file") end if
   _append("\r\nMINILLM")
   if turn.generationMs < 0 then
-    hwnd = gApp.transcriptEdit
-    gApp.spinnerOffset = _transcriptEnd(hwnd) + 1
+    hwnd = gApp.transcriptEdit.handle
+    gApp.spinnerOffset = winui.textEnd(hwnd) + 1
     gApp.spinnerFrame = -1
-    _appendTranscriptText(hwnd, "  ")
+    winui.appendText(hwnd, "  ")
   end if
   _append("\r\n")
   if turn.streamResponses then
@@ -4434,21 +4123,21 @@ function _showTurnStatus(id)
   global gInference
   if gInference.running is not void and gInference.running.chatId == id then
     if gInference.running.audioStatus != "" then _status(gInference.running.audioStatus)
-    else _status("Generierung läuft ...") end if
+    else _status(["Generating …", "Generierung läuft ..."]) end if
     return
   end if
   index = 0
   for each turn in gInference.pending.toArray()
     index += 1
-    if turn.chatId == id then _status("In Warteschlange · Position " + str(index)) return end if
+    if turn.chatId == id then _status(_tr("In queue · Position ", "In Warteschlange · Position ") + str(index)) return end if
   end for
   last = gInference.outcomes.get(id)
-  if last is void then _status("Chat bereit") else _status(last) end if
+  if last is void then _status(["Chat ready", "Chat bereit"]) else _status(last) end if
 end function
 
 function _startNextTurn()
-  global gApp, gInference, gWorkspace
-  if gApp.worker is not void or gApp.closing or _speechActive() then return end if
+  global gApp, gInference, gWorkspace, gApi
+  if gApp.worker is not void or gApp.closing or gApi.busy or _speechActive() then return end if
   while gInference.pending.len() > 0
     turn = gInference.pending.removeAt(0)
     if turn.generator is not void or turn.readParts is not void or turn.readDuring then
@@ -4478,7 +4167,7 @@ function _startNextTurn()
     end if
     if turn.stopSignal is not void then turn.stopSignal.close() end if
     _restoreTurnDraft(turn)
-    gInference.outcomes.set(turn.chatId, "Inferenz-Thread konnte nicht starten.")
+    gInference.outcomes.set(turn.chatId, ["Could not start the inference worker.", "Inferenz-Thread konnte nicht starten."])
     if gWorkspace.activeChatId == turn.chatId then _showHistory(_transcriptView()) _restoreDraft() _setBusy(false) _showTurnStatus(turn.chatId) end if
   end while
 end function
@@ -4503,7 +4192,7 @@ function _stopSelectedTurn()
   id = gWorkspace.activeChatId
   if gInference.running is not void and gInference.running.chatId == id then
     _cancelRunning()
-    _status("Abbruch angefordert ...")
+    _status(["Cancellation requested …", "Abbruch angefordert ..."])
     return
   end if
   count = gInference.pending.len()
@@ -4516,7 +4205,7 @@ function _stopSelectedTurn()
       if turn.readParts is void then _restoreDraft() end if
       _setBusy(false)
       _refreshSidebar()
-      _status("Aus Warteschlange entfernt.")
+      _status(["Removed from queue.", "Aus Warteschlange entfernt."])
       return
     end if
   end for
@@ -4566,9 +4255,9 @@ function _receiveTurnEvent(turn, event)
   end if
   if event.kind == "done" then
     gInference.outcomes.set(turn.chatId, _doneStatus(event.response.stats))
-  else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, "Gespeichert · " + turn.generator.model.name + event.result)
+  else if event.kind == "generated" then gInference.outcomes.set(turn.chatId, ["Saved · " + turn.generator.model.name + event.result[0], "Gespeichert · " + turn.generator.model.name + event.result[1]])
   else if event.kind == "error" then gInference.outcomes.set(turn.chatId, event.text)
-  else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, "Generierung abgebrochen")
+  else if event.kind == "cancelled" then gInference.outcomes.set(turn.chatId, ["Generation cancelled", "Generierung abgebrochen"])
   end if
   if gWorkspace.activeChatId == turn.chatId and not gLayout.drawerOpen then
     if turn.streamResponses then _handleEvent(event)
@@ -4578,9 +4267,9 @@ function _receiveTurnEvent(turn, event)
 end function
 
 function _poll()
-  global gApp, gHub, gInference, gWorkspace, gSpeechInput, gSpeedLabel
+  global gApp, gHub, gInference, gWorkspace, gApi, gSpeechInput, gSpeedLabel
   if gApp.worker is void then
-    if not _speechActive() then
+    if not gApi.busy and not _speechActive() then
       gInference.images.releaseIdle()
       if gSpeechInput.recognizer is not void and clock.ticks() - gSpeechInput.lastQwenUse >= 60000 then _closeQwenSpeechModel() end if
     end if
@@ -4605,7 +4294,7 @@ function _poll()
   if workerStatus == "Stopped" and gApp.agent is not void then gApp.agent.cancelStream() end if
   if gInference.outcomes.get(turn.chatId) is void then
     if workerStatus == "Stopped" then _receiveTurnEvent(turn, chat.AgentEvent("cancelled", "", void, void, void))
-    else _receiveTurnEvent(turn, chat.AgentEvent("error", "Inferenz ohne Antwort beendet.", void, void, void)) end if
+    else _receiveTurnEvent(turn, chat.AgentEvent("error", ["Inference ended without a reply.", "Inferenz ohne Antwort beendet."], void, void, void)) end if
   end if
   retryable = turn.readParts is void and gInference.boundChatId != turn.chatId
   tail = turn.journal.get(turn.journal.len() - 1)
@@ -4613,12 +4302,12 @@ function _poll()
   if tail is not void and tail.kind == "generated" then
     retryable = false
     persisted = try(_saveGenerated(turn))
-    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Datei erzeugt, Verlauf nicht gespeichert: " + persisted.message) end if
+    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, ["File created, but the history could not be saved: " + persisted.message, "Datei erzeugt, Verlauf nicht gespeichert: " + persisted.message]) end if
   end if
   if retryable then _restoreTurnDraft(turn) end if
   if gInference.boundChatId == turn.chatId then
     persisted = try(gApp.conversation.save(gWorkspace.chatPath(turn.chatId)))
-    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, "Chat konnte nicht gespeichert werden: " + persisted.message)
+    if typeof(persisted) == "error" then gInference.outcomes.set(turn.chatId, ["Could not save chat: " + persisted.message, "Chat konnte nicht gespeichert werden: " + persisted.message])
     else if not gApp.closing and tail is not void and tail.kind == "done" and turn.readVoice != "" and not turn.readDuring then
       queued = try(_queueReading(turn.chatId, tail.response.text, turn.readVoice, turn.questionEndedAt))
       if typeof(queued) == "error" then gInference.outcomes.set(turn.chatId, queued.message) end if
@@ -4638,20 +4327,20 @@ function _poll()
   end if
   _showTurnStatus(gWorkspace.activeChatId)
   if gApp.closing then
-    if not gHub.downloading then DestroyWindow(gApp.hwnd) end if
+    if not gHub.downloading and gApi.worker is void then _closeWindow() end if
     return
   end if
   if gApp.smokeMode == "--smoke-live-read" then
-    status = gInference.outcomes.get(turn.chatId)
+    status = _localized(gInference.outcomes.get(turn.chatId))
     history = try(chat.readHistory(gWorkspace.chatPath(turn.chatId)))
     record = gWorkspace.findChat(turn.chatId)
     measured = record is not void and record.lastVoiceReplyMs >= 150
-    if measured then measured = strings.endsWith(_readText(gSpeedLabel), "Bis Sprachausgabe " + _durationLabel(record.lastVoiceReplyMs)) end if
+    if measured then measured = strings.endsWith(gSpeedLabel.text, _tr("Time to speech ", "Bis Sprachausgabe ") + _durationLabel(record.lastVoiceReplyMs)) end if
     if not measured then fs.writeAllText(gApp.smokeOutput, "voice reply timing missing")
-    else if turn.readDuring and status == "Antwort vorgelesen" and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
+    else if turn.readDuring and status == _tr("Reply read aloud", "Antwort vorgelesen") and turn.readVoice == "2" and gInference.pending.len() == 0 and typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
       fs.writeAllText(gApp.smokeOutput, "live read ok")
     else fs.writeAllText(gApp.smokeOutput, "live read failed · " + str(status)) end if
-    DestroyWindow(gApp.hwnd)
+    _closeWindow()
     return
   end if
   if gApp.smokeMode == "--smoke-read" and gInference.pending.len() > 0 then
@@ -4659,24 +4348,24 @@ function _poll()
     return
   end if
   if gApp.smokeMode == "--smoke-read" or gApp.smokeMode == "--smoke-replay" then
-    status = gInference.outcomes.get(turn.chatId)
-    if turn.readVoice == "2" and turn.audioStatus != "Vorlesen wird vorbereitet …" and status == "Antwort vorgelesen" then
+    status = _localized(gInference.outcomes.get(turn.chatId))
+    if turn.readVoice == "2" and _localized(turn.audioStatus) != _tr("Preparing to read aloud …", "Vorlesen wird vorbereitet …") and status == _tr("Reply read aloud", "Antwort vorgelesen") then
       if gApp.smokeMode == "--smoke-read" then
         gApp.smokeMode = "--smoke-replay"
-        SetWindowTextW(gApp.inputEdit, "Ungesendeter Entwurf")
+        gui.Control.setText(gApp.inputEdit, "Ungesendeter Entwurf")
         _command(ID_READ_LAST)
         if gApp.worker is not void then return end if
-      else if _readText(gApp.inputEdit) == "Ungesendeter Entwurf" then
+      else if gui.Control.getText(gApp.inputEdit) == "Ungesendeter Entwurf" then
         history = try(chat.readHistory(gWorkspace.chatPath(turn.chatId)))
         if typeof(history) != "error" and len(history.messages) == 2 and history.messages[1].role == "assistant" then
           fs.writeAllText(gApp.smokeOutput, "read aloud ok")
-          DestroyWindow(gApp.hwnd)
+          _closeWindow()
           return
         end if
       end if
     end if
     fs.writeAllText(gApp.smokeOutput, "Read aloud failed · " + str(status))
-    DestroyWindow(gApp.hwnd)
+    _closeWindow()
     return
   end if
   if gApp.smokeMode == "--smoke-queue" then
@@ -4684,18 +4373,18 @@ function _poll()
     result = try(_checkQueueSmoke())
     if typeof(result) == "error" then result = result.message end if
     fs.writeAllText(gApp.smokeOutput, result)
-    DestroyWindow(gApp.hwnd)
+    _closeWindow()
     return
   end if
   if gApp.smokeOutput != "" then
     if gApp.smokeMode == "--smoke-generate" and tail is not void and tail.kind == "generated" then
       _showHistory()
       if not strings.contains(gApp.transcript, tail.text) then gApp.transcript = "Generator history failed" end if
-      if turn.playSpeech and (turn.audioStatus == "" or tail.result != "") then gApp.transcript = "Playback failed" + tail.result end if
+      if turn.playSpeech and (turn.audioStatus == "" or _localized(tail.result) != "") then gApp.transcript = "Playback failed" + _localized(tail.result) end if
     end if
     if gApp.smokeMode == "--smoke-cancel" then
       gApp.smokeMode = "--smoke"
-      SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+      gui.Control.setText(gApp.inputEdit, "Say only the word sunrise.")
       _send()
       return
     end if
@@ -4716,9 +4405,9 @@ function _poll()
       end if
     end if
     output = gApp.transcript
-    if gApp.smokeMode == "--smoke" then output = _readText(gApp.transcriptEdit) end if
+    if gApp.smokeMode == "--smoke" then output = gui.Control.getText(gApp.transcriptEdit) end if
     fs.writeAllText(gApp.smokeOutput, output)
-    DestroyWindow(gApp.hwnd)
+    _closeWindow()
     return
   end if
   _startNextTurn()
@@ -4729,14 +4418,14 @@ function _setupRemoteSmoke(settings)
   _toggleDrawer()
   _selectDrawerPage(1)
   _editProfile("")
-  SetWindowTextW(gProfileUi.nameEdit, "Remote test")
-  SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
+  gui.Control.setText(gProfileUi.nameEdit, "Remote test")
+  gui.Control.setSelectedIndex(gProfileUi.kindCombo, 1)
   _showDrawerItems()
-  if not IsWindowVisible(gProfileUi.endpoint) or IsWindowVisible(gApp.modelEdit) then return error(1785, "wrong remote controls") end if
-  SetWindowTextW(gProfileUi.endpoint, settings.remoteEndpoint)
-  SetWindowTextW(gProfileUi.remoteModel, settings.remoteModel)
-  SetWindowTextW(gProfileUi.apiKey, "minillm-smoke-key")
-  if settings.maxTokens > 0 then SetWindowTextW(gApp.maxEdit, str(settings.maxTokens)) end if
+  if not _visible(gProfileUi.endpoint) or _visible(gApp.modelEdit) then return error(1785, "wrong remote controls") end if
+  gui.Control.setText(gProfileUi.endpoint, settings.remoteEndpoint)
+  gui.Control.setText(gProfileUi.remoteModel, settings.remoteModel)
+  gui.Control.setText(gProfileUi.apiKey, "minillm-smoke-key")
+  if settings.maxTokens > 0 then gui.Control.setText(gApp.maxEdit, str(settings.maxTokens)) end if
   saved = try(_saveProfile(true))
   if typeof(saved) == "error" then return saved end if
   reloaded = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
@@ -4750,31 +4439,31 @@ end function
 
 function _startQueueSmoke()
   global gApp, gWorkspace, gInference, gSpeedLabel
-  SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+  gui.Control.setText(gApp.inputEdit, "Say only the word sunrise.")
   _send()
   first = gWorkspace.activeChatId
   if gApp.worker is void or first == "" then return error(1785, "first turn failed to start") end if
   started = gInference.running.startedAt
   _updateGenerationUi(started + 110)
-  spinning = _readText(gApp.transcriptEdit)
+  spinning = gui.Control.getText(gApp.transcriptEdit)
   _updateGenerationUi(started + 220)
-  if gApp.spinnerFrame < 0 or not strings.contains(spinning, "MINILLM ") or spinning == _readText(gApp.transcriptEdit) then return error(1785, "spinner did not animate beside the assistant heading") end if
-  if not strings.endsWith(_readText(gSpeedLabel), "220 ms") then return error(1785, "generation timer did not advance") end if
+  if gApp.spinnerFrame < 0 or not strings.contains(spinning, "MINILLM ") or spinning == gui.Control.getText(gApp.transcriptEdit) then return error(1785, "spinner did not animate beside the assistant heading") end if
+  if not strings.endsWith(gui.Control.getText(gSpeedLabel), "220 ms") then return error(1785, "generation timer did not advance") end if
   _newChat()
-  SetWindowTextW(gApp.inputEdit, "Say only the word moonlight.")
+  gui.Control.setText(gApp.inputEdit, "Say only the word moonlight.")
   _send()
   second = gWorkspace.activeChatId
   if second == "" or second == first or gInference.pending.len() != 1 then return error(1785, "second turn did not queue") end if
   _newChat()
-  SetWindowTextW(gApp.inputEdit, "Cancel this queued prompt.")
+  gui.Control.setText(gApp.inputEdit, "Cancel this queued prompt.")
   _send()
   if gInference.pending.len() != 2 then return error(1785, "third turn did not queue") end if
   _stopSelectedTurn()
-  if gInference.pending.len() != 1 or _readText(gApp.inputEdit) != "Cancel this queued prompt." then return error(1785, "queued cancellation lost its draft") end if
+  if gInference.pending.len() != 1 or gui.Control.getText(gApp.inputEdit) != "Cancel this queued prompt." then return error(1785, "queued cancellation lost its draft") end if
   _selectChatById(first)
-  if not strings.contains(_readText(gApp.transcriptEdit), "sunrise") or not gApp.busy then return error(1785, "first active chat did not repaint") end if
+  if not strings.contains(gui.Control.getText(gApp.transcriptEdit), "sunrise") or not gApp.busy then return error(1785, "first active chat did not repaint") end if
   _selectChatById(second)
-  if not strings.contains(_readText(gApp.transcriptEdit), "moonlight") or not gApp.busy then return error(1785, "queued chat did not repaint") end if
+  if not strings.contains(gui.Control.getText(gApp.transcriptEdit), "moonlight") or not gApp.busy then return error(1785, "queued chat did not repaint") end if
   return true
 end function
 
@@ -4789,20 +4478,23 @@ function _checkQueueSmoke()
     if record.lastTokensPerSecond <= 0 or record.lastGenerationMs < 0 then return "missing generation stats" end if
   end for
   if fs.isFile(gWorkspace.chatPath(gWorkspace.chats[2].id)) then return "cancelled chat was executed" end if
-  response = _readText(gApp.transcriptEdit)
+  response = gui.Control.getText(gApp.transcriptEdit)
   if not strings.contains(response, "moonlight") or strings.contains(response, "sunrise") then return "visible transcript switched incorrectly" end if
-  if gApp.spinnerFrame >= 0 or not strings.endsWith(_readText(gSpeedLabel), _durationLabel(gWorkspace.chats[1].lastGenerationMs)) then return "generation indicators did not settle" end if
+  if gApp.spinnerFrame >= 0 or not strings.endsWith(gui.Control.getText(gSpeedLabel), _durationLabel(gWorkspace.chats[1].lastGenerationMs)) then return "generation indicators did not settle" end if
   return "queue ok"
 end function
 
 function _doneStatus(stats)
-  reason = stats.finishReason
-  if reason == "repetition" then reason = "Wiederholung gestoppt" end if
-  if reason == "context_limit" then reason = "Kontextfenster voll" end if
-  if reason == "max_tokens" then reason = "Ausgabelimit erreicht" end if
-  if reason == "length" then reason = "Anbieterlimit erreicht" end if
-  if stats.outputTokens <= 0 then return "Fertig · " + str(stats.elapsedMs) + " ms · " + reason end if
-  return "Fertig: " + str(stats.outputTokens) + " Tokens, " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + str(stats.elapsedMs) + " ms, " + reason
+  reason = [stats.finishReason, stats.finishReason]
+  if stats.finishReason == "repetition" then reason = ["Repetition stopped", "Wiederholung gestoppt"] end if
+  if stats.finishReason == "context_limit" then reason = ["Context window full", "Kontextfenster voll"] end if
+  if stats.finishReason == "max_tokens" then reason = ["Output limit reached", "Ausgabelimit erreicht"] end if
+  if stats.finishReason == "length" then reason = ["Provider limit reached", "Anbieterlimit erreicht"] end if
+  elapsed = str(stats.elapsedMs) + " ms"
+  if stats.outputTokens <= 0 then return ["Done · " + elapsed + " · " + reason[0], "Fertig · " + elapsed + " · " + reason[1]] end if
+  count = str(stats.outputTokens)
+  tail = ", " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + elapsed + ", "
+  return ["Done: " + count + " tokens" + tail + reason[0], "Fertig: " + count + " Tokens" + tail + reason[1]]
 end function
 
 function _handleEvent(event)
@@ -4811,9 +4503,9 @@ function _handleEvent(event)
   _finishMarkdown()
   if event.kind == "generated" then _appendGenerated(event.text) return end if
   if event.kind == "tool_call" then _append("\r\n[Tool: " + event.call.name + "]\r\n") return end if
-  if event.kind == "tool_result" then _append("[Ergebnis: " + event.result + "]\r\n") return end if
-  if event.kind == "error" then _append("\r\nFehler: " + event.text + "\r\n") _status(event.text) return end if
-  if event.kind == "cancelled" then _append("\r\n[Abgebrochen]\r\n") _status("Generierung abgebrochen") return end if
+  if event.kind == "tool_result" then _append(_tr("[Result: ", "[Ergebnis: ") + event.result + "]\r\n") return end if
+  if event.kind == "error" then _append(_tr("\r\nError: ", "\r\nFehler: ") + _localized(event.text) + "\r\n") _status(event.text) return end if
+  if event.kind == "cancelled" then _append(_tr("\r\n[Cancelled]\r\n", "\r\n[Abgebrochen]\r\n")) _status(["Generation cancelled", "Generierung abgebrochen"]) return end if
   if event.kind == "done" then
     _append("\r\n\r\n")
     _updateSpeedLabel()
@@ -4828,21 +4520,21 @@ function _showHistory(view = void)
   gApp.spinnerOffset = -1
   gApp.spinnerFrame = -1
   gApp.transcript = ""
-  SetWindowTextW(gApp.transcriptEdit, "")
-  ShowWindow(gApp.transcriptEdit, 0)
-  InvalidateRect(gApp.hwnd, 0, false)
+  gui.Control.setText(gApp.transcriptEdit, "")
+  gui.Control.setVisible(gApp.transcriptEdit, false)
+  winui.invalidate(gApp.hwnd, false)
   if gLayout.drawerOpen then return end if
   id = gWorkspace.activeChatId
   if id == "" then return end if
   location = try(gWorkspace.chatPath(id))
   if typeof(location) == "string" and fs.isFile(location) then
     history = try(chat.readHistory(location))
-    if typeof(history) == "error" then _append("Verlauf konnte nicht geladen werden: " + history.message) return end if
+    if typeof(history) == "error" then _append(_tr("Could not load chat history: ", "Verlauf konnte nicht geladen werden: ") + history.message) return end if
     for each message in history.messages
       content = message.displayContent
       if message.role == "assistant" then content = chat._visible(message.content, history.profile, "auto") end if
       if message.role == "user" then
-        _append("DU\r\n" + content + "\r\n")
+        _append(_tr("YOU\r\n", "DU\r\n") + content + "\r\n")
         if len(message.mediaPaths) > 0 then
           for j = 0 to len(message.mediaPaths) - 1
             kind = "audio"
@@ -4868,24 +4560,24 @@ function _showHistory(view = void)
         _finishMarkdown()
         _append("\r\n\r\n")
       end if
-      if message.role == "tool" then _append("[Tool-Ergebnis: " + content + "]\r\n") end if
+      if message.role == "tool" then _append(_tr("[Tool result: ", "[Tool-Ergebnis: ") + content + "]\r\n") end if
     end for
   end if
   turn = _chatTurn(id)
   if turn is not void then _paintTurn(turn) end if
   if view is void then _scrollTranscript()
-  else _restoreTranscriptView(gApp.transcriptEdit, view) end if
+  else winui.restoreRichTextView(gApp.transcriptEdit.handle, view) end if
 end function
 
 function _saveChat(path)
   global gWorkspace
-  if gWorkspace.activeChatId == "" then return error(1785, "Kein Chat ausgewählt.") end if
+  if gWorkspace.activeChatId == "" then return error(1785, _tr("No chat selected.", "Kein Chat ausgewählt.")) end if
   return _exportSidebarChat(gWorkspace.activeChatId, path)
 end function
 
 function _openChat(path)
   global gApp, gWorkspace, gProfiles, gInference
-  if not fs.isFile(path) then return error(1785, "Chat-Datei nicht gefunden.") end if
+  if not fs.isFile(path) then return error(1785, _tr("Chat file not found.", "Chat-Datei nicht gefunden.")) end if
   history = try(chat.readHistory(path))
   if typeof(history) == "error" then return history end if
   profileId = ""
@@ -4893,7 +4585,7 @@ function _openChat(path)
     if profile.settings.modelPath == history.modelPath then profileId = profile.id break end if
   end for
   if history.profile == "generation" then
-    if _generatorById(history.modelPath) is void then return error(1785, "Unbekannter Generator.") end if
+    if _generatorById(history.modelPath) is void then return error(1785, _tr("Unknown generator.", "Unbekannter Generator.")) end if
     profileId = history.modelPath
   end if
   _rememberDraft()
@@ -4911,7 +4603,7 @@ function _openChat(path)
   _refreshSidebar()
   _updateSpeedLabel()
   _setBusy(false)
-  _status("Chat geladen: " + path)
+  _status(_tr("Chat loaded: ", "Chat geladen: ") + path)
   return true
 end function
 
@@ -4919,28 +4611,28 @@ function _syncSpeechSettings()
   global gWorkspace, gVoice, gReadReplies, gReadDuring
   index = 3
   if gWorkspace.speechVoice != "random" then index = toNumber(gWorkspace.speechVoice) - 1 end if
-  SendMessageW(gVoice, CB_SETCURSEL, index, 0)
+  gui.Control.setSelectedIndex(gVoice, index)
   checked = 0
   if gWorkspace.readReplies then checked = 1 end if
-  SendMessageW(gReadReplies, BM_SETCHECK, checked, 0)
+  gui.Control.setChecked(gReadReplies, checked == 1)
   checked = 0
   if gWorkspace.readDuringReply then checked = 1 end if
-  SendMessageW(gReadDuring, BM_SETCHECK, checked, 0)
-  EnableWindow(gReadDuring, gWorkspace.readReplies)
+  gui.Control.setChecked(gReadDuring, checked == 1)
+  gui.Control.setEnabled(gReadDuring, gWorkspace.readReplies)
 end function
 
 function _saveSpeechSettings()
   global gWorkspace, gVoice, gReadReplies, gReadDuring
-  index = SendMessageW(gVoice, CB_GETCURSEL, 0, 0)
+  index = gui.Control.getSelectedIndex(gVoice)
   if index < 0 or index > 3 then return end if
   previous = gWorkspace.speechVoice
   enabled = gWorkspace.readReplies
   during = gWorkspace.readDuringReply
   gWorkspace.speechVoice = str(index + 1)
   if index == 3 then gWorkspace.speechVoice = "random" end if
-  gWorkspace.readReplies = SendMessageW(gReadReplies, BM_GETCHECK, 0, 0) == 1
-  gWorkspace.readDuringReply = SendMessageW(gReadDuring, BM_GETCHECK, 0, 0) == 1
-  EnableWindow(gReadDuring, gWorkspace.readReplies)
+  gWorkspace.readReplies = gui.Control.isChecked(gReadReplies)
+  gWorkspace.readDuringReply = gui.Control.isChecked(gReadDuring)
+  gui.Control.setEnabled(gReadDuring, gWorkspace.readReplies)
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then
     gWorkspace.speechVoice = previous
@@ -4948,12 +4640,12 @@ function _saveSpeechSettings()
     gWorkspace.readDuringReply = during
     _syncSpeechSettings()
     _error(saved.message)
-  else _settingsStatus("Sprachausgabe gespeichert. Gilt ab der nächsten Anfrage.") end if
+  else _settingsStatus(["Speech output settings saved. Applies to the next request.", "Sprachausgabe gespeichert. Gilt ab der nächsten Anfrage."]) end if
 end function
 
 function _command(id)
   global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
-  global gSpeechInput
+  global gSpeechInput, gGui
   if id == 0 then return end if
   if id == ID_DICTATE or id == ID_VOICE_CHAT then
     result = void
@@ -4981,6 +4673,7 @@ function _command(id)
     if typeof(result) == "error" then _settingsStatus(result.message) end if
     return
   end if
+  if id == ID_API_SERVER then _toggleApiServer() return end if
   if id == ID_VOICE or id == ID_READ_REPLIES or id == ID_READ_DURING then _saveSpeechSettings() return end if
   if id == ID_READ_LAST then
     read = try(_readLastAnswer())
@@ -5006,31 +4699,32 @@ function _command(id)
     added = try(gWorkspace.addProject(folder))
     if typeof(added) == "error" then _error(added.message) return end if
     _refreshSidebar()
-    _status("Projekt angelegt: " + added.name)
-    InvalidateRect(gApp.hwnd, 0, false)
+    _status(["Project created: " + added.name, "Projekt angelegt: " + added.name])
+    winui.invalidate(gApp.hwnd, false)
     return
   end if
   if id == ID_PROJECT_MEMORY then
-    if gWorkspace.activeProjectId == "" then _error("Bitte ein Projekt auswählen.") return end if
+    if gWorkspace.activeProjectId == "" then _error(["Select a project first.", "Bitte ein Projekt auswählen."]) return end if
     if not gLayout.drawerOpen then _toggleDrawer() end if
     _selectDrawerPage(4)
     return
   end if
   if id == ID_SAVE_MEMORY then
-    written = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, _readText(gNav.memoryEdit)))
-    if typeof(written) == "error" then _error(written.message) else _settingsStatus("Projektgedächtnis gespeichert.") end if
+    written = try(gWorkspace.writeMemory(gWorkspace.activeProjectId, gui.Control.getText(gNav.memoryEdit)))
+    if typeof(written) == "error" then _error(written.message) else _settingsStatus(["Project memory saved.", "Projektgedächtnis gespeichert."]) end if
     return
   end if
   if id == ID_THEME then
     theme = "light"
     if gWorkspace.theme == "light" then theme = "dark" end if
     _setTheme(theme)
-    SetWindowTextW(gNav.themeButton, _themeLabel())
-    _settingsStatus("Design gespeichert.")
+    _setCaption(gNav.themeButton, _themeLabel())
+    _settingsStatus(["Appearance saved.", "Design gespeichert."])
     return
   end if
+  if id == ID_GUI_LANGUAGE then _changeLanguage() return end if
   if id == ID_RESPONSE_DISPLAY then
-    selection = SendMessageW(gLayout.responseDisplay, CB_GETCURSEL, 0, 0)
+    selection = gui.Control.getSelectedIndex(gLayout.responseDisplay)
     if selection < 0 then return end if
     previous = gWorkspace.streamResponses
     if previous == (selection == 0) then return end if
@@ -5038,9 +4732,9 @@ function _command(id)
     saved = try(gWorkspace.save())
     if typeof(saved) == "error" then
       gWorkspace.streamResponses = previous
-      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, 1 - selection, 0)
+      gui.Control.setSelectedIndex(gLayout.responseDisplay, 1 - selection)
       _error(saved.message)
-    else _settingsStatus("Antwortanzeige gespeichert. Gilt ab der nächsten Anfrage.") end if
+    else _settingsStatus(["Response display saved. It applies to the next request.", "Antwortanzeige gespeichert. Gilt ab der nächsten Anfrage."]) end if
     return
   end if
   if id == ID_DRAWER or id == ID_DRAWER_CLOSE then _toggleDrawer() return end if
@@ -5058,55 +4752,55 @@ function _command(id)
   if id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then _catalogChoiceChanged() return end if
   if id == ID_RIGHTS_SAVE then
     savedRights = try(_applyRightsControls())
-    if typeof(savedRights) == "error" then _error(savedRights.message) else _settingsStatus("Werkzeugrechte gespeichert.") end if
+    if typeof(savedRights) == "error" then _error(savedRights.message) else _settingsStatus(["Tool permissions saved.", "Werkzeugrechte gespeichert."]) end if
     return
   end if
   if id == ID_ADD_READ_FOLDER or id == ID_ADD_WRITE_FOLDER then
     addedFolder = try(_changeFolderGrant(id == ID_ADD_WRITE_FOLDER))
-    if typeof(addedFolder) == "error" then _error(addedFolder.message) else _settingsStatus("Ordnerfreigaben aktualisiert.") end if
+    if typeof(addedFolder) == "error" then _error(addedFolder.message) else _settingsStatus(["Folder permissions updated.", "Ordnerfreigaben aktualisiert."]) end if
     return
   end if
   if id == ID_REMOVE_FOLDER then
     removedFolder = try(_removeFolderGrant())
-    if typeof(removedFolder) == "error" then _error(removedFolder.message) else _settingsStatus("Ordnerfreigabe entfernt.") end if
+    if typeof(removedFolder) == "error" then _error(removedFolder.message) else _settingsStatus(["Folder permission removed.", "Ordnerfreigabe entfernt."]) end if
     return
   end if
   if id == ID_MODULE_INSTALL then
-    manifestPath = _fileDialog(false, "MiniLang-Modul: module.json wählen")
+    manifestPath = _fileDialog(false, ["Choose the MiniLang module manifest (module.json)", "MiniLang-Modul: module.json wählen"])
     if manifestPath == "" then return end if
     installed = try(modules.install(manifestPath))
     if typeof(installed) == "error" then _error(installed.message) return end if
     gInstalledModules = try(modules.loadInstalled())
     if typeof(gInstalledModules) == "error" then _error(gInstalledModules.message) return end if
     _refreshModuleList()
-    _settingsStatus("Modul installiert: " + installed.name + ". Werkzeug separat freigeben.")
+    _settingsStatus(["Module installed: " + installed.name + ". Allow its tools separately.", "Modul installiert: " + installed.name + ". Werkzeug separat freigeben."])
     return
   end if
   if id == ID_MODULE_TOGGLE then
     changed = try(_toggleModuleTool())
-    if typeof(changed) == "error" then _error(changed.message) else _settingsStatus("Modulrecht aktualisiert.") end if
+    if typeof(changed) == "error" then _error(changed.message) else _settingsStatus(["Module permission updated.", "Modulrecht aktualisiert."]) end if
     return
   end if
   if id == ID_HUB_INSTALLED then return end if
-  if id == ID_HUB_CATALOG then _applyHubPreset(SendMessageW(gHub.catalogCombo, CB_GETCURSEL, 0, 0)) return end if
+  if id == ID_HUB_CATALOG then _applyHubPreset(gui.Control.getSelectedIndex(gHub.catalogCombo)) return end if
   if id == ID_HUB_SELECT then _selectInstalled() return end if
   if id == ID_HUB_DOWNLOAD then _startHubDownload() return end if
   if id == ID_BROWSE_MODEL then
-    path = _fileDialog(false, "GGUF-Modell auswaehlen")
-    if path != "" then SetWindowTextW(gApp.modelEdit, path) _syncProfilePaths() end if
+    path = _fileDialog(false, ["Choose a GGUF model", "GGUF-Modell auswaehlen"])
+    if path != "" then gui.Control.setText(gApp.modelEdit, path) _syncProfilePaths() end if
     return
   end if
   if id == ID_BROWSE_PROJECTOR then
-    path = _fileDialog(false, "Multimodalen Projektor auswaehlen")
-    if path != "" then SetWindowTextW(gApp.projectorEdit, path) _syncProfilePaths() end if
+    path = _fileDialog(false, ["Choose a multimodal projector", "Multimodalen Projektor auswaehlen"])
+    if path != "" then gui.Control.setText(gApp.projectorEdit, path) _syncProfilePaths() end if
     return
   end if
   if id == ID_PROFILE_PICK then _selectProfile() return end if
   if id == ID_PROFILE_NEW then _editProfile("") return end if
   if id == ID_PROFILE_KIND then
-    selected = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0)
+    selected = gui.Control.getSelectedIndex(gProfileUi.kindCombo)
     if selected == 2 then
-      SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, gProfileUi.draftKind, 0)
+      gui.Control.setSelectedIndex(gProfileUi.kindCombo, gProfileUi.draftKind)
       _selectDrawerPage(3)
     else
       gProfileUi.draftKind = selected
@@ -5116,9 +4810,9 @@ function _command(id)
   end if
   if id == ID_PROFILE_PATHS then
     gProfileUi.showPaths = not gProfileUi.showPaths
-    caption = "Pfade anzeigen"
-    if gProfileUi.showPaths then caption = "Dateinamen anzeigen" end if
-    SetWindowTextW(gProfileUi.showPathsButton, caption)
+    caption = ["Show paths", "Pfade anzeigen"]
+    if gProfileUi.showPaths then caption = ["Show file names", "Dateinamen anzeigen"] end if
+    _setCaption(gProfileUi.showPathsButton, caption)
     _syncProfilePaths()
     _showDrawerItems()
     return
@@ -5129,17 +4823,17 @@ function _command(id)
     return
   end if
   if id == ID_CHAT_MODEL then
-    index = SendMessageW(gProfileUi.chatCombo, CB_GETCURSEL, 0, 0)
+    index = gui.Control.getSelectedIndex(gProfileUi.chatCombo)
     if index < 0 or gWorkspace.activeChatId != "" then return end if
     if index < len(gProfiles.entries) then
       gProfileUi.chosenId = gProfiles.entries[index].id
-      _status("Chat bereit")
+      _status(["Chat ready", "Chat bereit"])
     else
       models = generation.catalog()
       index -= len(gProfiles.entries)
       if index >= len(models) then return end if
       if gApp.mediaPath != "" or gApp.filePath != "" then
-        if MessageBoxW(gApp.hwnd, "Dieser Generator nutzt nur Text. Anhang aus dem Entwurf entfernen?", "Generator auswählen", 0x124) != 6 then
+        if not guiDialogs.confirm(gGui, _tr("Choose generator", "Generator auswählen"), _tr("This generator accepts text only. Remove the attachment from the draft?", "Dieser Generator nutzt nur Text. Anhang aus dem Entwurf entfernen?"), false) then
           _syncChatModel()
           return
         end if
@@ -5149,45 +4843,44 @@ function _command(id)
       end if
       generator = models[index]
       gProfileUi.chosenId = "generator:" + generator.key
-      if generator.missing(generation.directory()) == "" then _status(generator.name + " · Lokal bereit")
-      else _status("Einrichten mit scripts/windows/setup-generators.ps1 -Model " + generator.key) end if
+      if generator.missing(generation.directory()) == "" then _status([generator.name + " · Ready locally", generator.name + " · Lokal bereit"])
+      else _status(["Set up with scripts/windows/setup-generators.ps1 -Model " + generator.key, "Einrichten mit scripts/windows/setup-generators.ps1 -Model " + generator.key]) end if
     end if
     _syncComposer()
-    InvalidateRect(gApp.hwnd, 0, false)
+    winui.invalidate(gApp.hwnd, false)
     return
   end if
   if id == ID_OPEN_RESULT or id == ID_OUTPUT_FOLDER then _openGenerated(id == ID_OPEN_RESULT) return end if
   if id == ID_LOAD_MODEL then
-    standard = SendMessageW(gProfileUi.defaultCheck, BM_GETCHECK, 0, 0) == 1 and gProfileUi.editingId != gProfiles.defaultId
+    standard = gui.Control.isChecked(gProfileUi.defaultCheck) and gProfileUi.editingId != gProfiles.defaultId
     saved = try(_saveProfile(standard))
     if typeof(saved) == "error" then _error(saved.message) end if
     return
   end if
   if id == ID_DEMO then
-    enabled = SendMessageW(gApp.demoCheck, BM_GETCHECK, 0, 0) == 1
+    enabled = gui.Control.isChecked(gApp.demoCheck)
     policy = gWorkspace.activePolicy()
     changed = try(policy.setTool("add_numbers", enabled))
     if typeof(changed) == "error" then _error(changed.message) return end if
     saved = try(gWorkspace.save())
     if typeof(saved) == "error" then _error(saved.message) return end if
     _syncRightsControls()
-    label = "deaktiviert"
-    if enabled then label = "aktiviert" end if
-    _settingsStatus("Demo-Tool " + label + ".")
+    if enabled then _settingsStatus(["Demo tool enabled.", "Demo-Tool aktiviert."])
+    else _settingsStatus(["Demo tool disabled.", "Demo-Tool deaktiviert."]) end if
     return
   end if
   if id == ID_SEND then _send() return end if
   if id == ID_SETTINGS then
-    path = _fileDialog(false, "JSON- oder XML-Settings laden")
+    path = _fileDialog(false, ["Load JSON or XML settings", "JSON- oder XML-Settings laden"])
     if path == "" then return end if
     loaded = try(cfg.Settings.load(path))
     if typeof(loaded) == "error" then _error(loaded.message) return end if
     _editProfile("")
     gApp.settings = loaded
-    SetWindowTextW(gProfileUi.nameEdit, paths.fileName(path))
+    gui.Control.setText(gProfileUi.nameEdit, paths.fileName(path))
     _showSettings()
     _selectDrawerPage(1)
-    _settingsStatus("Importiert. Speichere das neue Profil.")
+    _settingsStatus(["Imported. Save the new profile.", "Importiert. Speichere das neue Profil."])
     return
   end if
   if id == ID_IMAGE or id == ID_AUDIO then
@@ -5195,8 +4888,8 @@ function _command(id)
     if id == ID_AUDIO then kind = "audio" end if
     available = try(_attachMedia(kind, ""))
     if typeof(available) == "error" then _error(available.message) return end if
-    title = "Bild auswaehlen"
-    if id == ID_AUDIO then title = "Audio auswaehlen" end if
+    title = ["Choose an image", "Bild auswaehlen"]
+    if id == ID_AUDIO then title = ["Choose an audio file", "Audio auswaehlen"] end if
     path = _fileDialog(false, title)
     if path != "" then
       attached = try(_attachMedia(kind, path))
@@ -5205,7 +4898,7 @@ function _command(id)
     return
   end if
   if id == ID_FILE then
-    path = _fileDialog(false, "Datei auswählen")
+    path = _fileDialog(false, ["Choose a file", "Datei auswählen"])
     if path != "" then
       attached = try(_attachFile(path))
       if typeof(attached) == "error" then _error(attached.message) end if
@@ -5214,18 +4907,18 @@ function _command(id)
   end if
   if id == ID_CLEAR then
     cleared = try(_newChat())
-    if typeof(cleared) == "error" then _error(cleared.message) else _status("Neuer Chat") end if
+    if typeof(cleared) == "error" then _error(cleared.message) else _status(["New chat", "Neuer Chat"]) end if
     return
   end if
   if id == ID_SAVE then
-    path = _fileDialog(true, "Chat als JSON speichern")
+    path = _fileDialog(true, ["Save chat as JSON", "Chat als JSON speichern"])
     if path == "" then return end if
     saved = try(_saveChat(path))
     if typeof(saved) == "error" then _error(saved.message) end if
     return
   end if
   if id == ID_OPEN then
-    path = _fileDialog(false, "Chat-JSON laden")
+    path = _fileDialog(false, ["Load chat JSON", "Chat-JSON laden"])
     if path == "" then return end if
     loaded = try(_openChat(path))
     if typeof(loaded) == "error" then _error(loaded.message) end if
@@ -5233,79 +4926,73 @@ function _command(id)
   end if
 end function
 
-function _wndproc(hwnd, message, wParam, lParam)
-  global gApp, gHub, gGdiToken, gNav, gInference, gSpeechInput
-  if message == WM_CREATE then _buildControls(hwnd) return 0 end if
-  if message == WM_SIZE then _layout() return 0 end if
-  if message == WM_PAINT then _paint() return 0 end if
-  if message == WM_ERASEBKGND then return 1 end if
-  if message == WM_DRAWITEM then
-    kind = bytes(4, 0)
-    MoveNativeBytes(kind, lParam, 4)
-    if rawbytes.readU32LE(kind, 0) == 3 then _drawCombo(lParam)
-    else if rawbytes.readU32LE(kind, 0) == 2 then _drawList(lParam)
-    else _drawButton(lParam) end if
-    return 1
+function _resized(context, event)
+  _layout()
+  return 0
+end function
+
+function _submitPrompt()
+  _send()
+end function
+
+function _pollUi()
+  global gApp, gApi, gInference
+  _pollHub()
+  if not gApp.closing or gApp.worker is not void then _poll() end if
+  if gApi.worker is not void then _pollApi() end if
+  if _speechActive() then _pollSpeech() end if
+  if gInference.running is not void or gApp.spinnerFrame >= 0 then _updateGenerationUi(clock.ticks()) end if
+end function
+
+function _closeRequested(context, event)
+  global gApp, gHub, gInference, gApi, gSpeechInput
+  event.cancel = true
+  gInference.pending.clear()
+  if gApi.worker is not void and not gApi.stopping then _toggleApiServer() end if
+  if gSpeechInput.recorder is not void then result = try(_cancelSpeech()) end if
+  if gApp.worker is not void then
+    gApp.closing = true
+    _cancelRunning()
+    if gHub.downloading then gHub.worker.Stop() end if
+    _status(["Closing after cancellation …", "Beenden nach Abbruch ..."])
+  else if _speechActive() then
+    gApp.closing = true
+    _cancelSpeech()
+    if gHub.downloading then gHub.worker.Stop() end if
+  else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status(["Stopping download …", "Download wird beendet ..."])
+  else if gApi.worker is not void then gApp.closing = true _status(["Stopping server …", "Server wird beendet …"])
+  else
+    archived = try(_autosaveChat())
+    if typeof(archived) == "error" then _error(archived.message) return end if
+    event.cancel = false
   end if
-  if message == WM_MEASUREITEM then _measureCombo(lParam) return 1 end if
-  if message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORSTATIC or message == WM_CTLCOLORBTN then return _controlColor(wParam, lParam, message) end if
-  if message == WM_CONTEXTMENU and wParam == gNav.chatList and not _speechActive() then
-    result = try(_showChatContextMenu(lParam))
-    if typeof(result) == "error" then _error(result.message) _refreshSidebar() end if
-    return 0
-  end if
-  if message == WM_COMMAND then
-    id = wParam & 0xFFFF
-    notification = (wParam >> 16) & 0xFFFF
-    if id == ID_HUB_REPO or id == ID_HUB_FILE or id == ID_HUB_PROJECTOR then
-      if notification == EN_CHANGE then _invalidateHubPreview() end if
-    else if id == ID_CHAT_FILTER then
-      if notification == EN_CHANGE then _refreshSidebar() end if
-    else if id == ID_PROFILE_KIND or id == ID_CHAT_MODEL or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
-      if notification == 1 then _command(id) end if
-    else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
-      if notification == 1 then _command(id) end if
-    else _command(id) end if
-    return 0
-  end if
-  if message == WM_TIMER then
-    _pollHub()
-    if not gApp.closing or gApp.worker is not void then _poll() end if
-    if _speechActive() then _pollSpeech() end if
-    if gInference.running is not void or gApp.spinnerFrame >= 0 then _updateGenerationUi(clock.ticks()) end if
-    return 0
-  end if
-  if message == WM_CLOSE then
-    gInference.pending.clear()
-    if gSpeechInput.recorder is not void then result = try(_cancelSpeech()) end if
-    if gApp.worker is not void then
-      gApp.closing = true
-      _cancelRunning()
-      if gHub.downloading then gHub.worker.Stop() end if
-      _status("Beenden nach Abbruch ...")
-    else if _speechActive() then
-      gApp.closing = true
-      _cancelSpeech()
-      if gHub.downloading then gHub.worker.Stop() end if
-    else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
-    else
-      archived = try(_autosaveChat())
-      if typeof(archived) == "error" then _error(archived.message) return 0 end if
-      DestroyWindow(hwnd)
-    end if
-    return 0
-  end if
-  if message == WM_DESTROY then
-    KillTimer(hwnd, 1)
-    _closeSpeechModel()
-    gInference.images.close()
-    if gApp.conversation is not void then gApp.conversation.close() end if
-    if gGdiToken != 0 then GdiplusShutdown(gGdiToken) end if
-    _freeSkin()
-    PostQuitMessage(0)
-    return 0
-  end if
-  return DefWindowProcW(hwnd, message, wParam, lParam)
+end function
+
+function _closeWindow()
+  global gMainWindow
+  gui.Window.close(gMainWindow)
+end function
+
+function _drawItem(pointer)
+  global gSkin, gPalette
+  winui.drawItem(pointer, gSkin, gPalette, _buttonStyle, _listRow)
+end function
+
+function _contextMenu(owner, position)
+  global gNav
+  if owner != _handle(gNav.chatList) or _speechActive() then return false end if
+  result = try(_showChatContextMenu(position))
+  if typeof(result) == "error" then _error(result.message) _refreshSidebar() end if
+  return true
+end function
+
+function _windowClosed()
+  global gApp, gSkin, gInference, gImagePreview
+  _closeSpeechModel()
+  gInference.images.close()
+  if gApp.conversation is not void then gApp.conversation.close() end if
+  gImagePreview.close()
+  gSkin.close()
 end function
 
 function _profileForLaunch(settings)
@@ -5315,7 +5002,7 @@ function _profileForLaunch(settings)
   for each profile in gProfiles.entries
     if profile.settings.modelPath == settings.modelPath and profile.settings.projectorPath == settings.projectorPath then return profile.id end if
   end for
-  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, "GGUF-Datei für den Programmstart nicht gefunden.") end if
+  if settings.remoteEndpoint == "" and not fs.isFile(settings.modelPath) then return error(1784, _tr("Could not find the GGUF file passed at launch.", "GGUF-Datei für den Programmstart nicht gefunden.")) end if
   name = paths.fileName(settings.modelPath)
   if settings.remoteEndpoint != "" then name = settings.remoteModel end if
   id = try(uuid.v4())
@@ -5326,8 +5013,9 @@ function _profileForLaunch(settings)
 end function
 
 function main(args)
-  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gGdiToken, gPreviewCounter, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring
-  global gSpeechInput
+  global gApp, gLayout, gHub, gCatalog, gNav, gWorkspace, gPalette, gPrompt, gAccess, gSpeedLabel, gPendingLabel, gPendingPreview, gImagePreview, gInstalledModules, gInference, gProfiles, gProfileUi, gLiveSpeech, gVoice, gReadReplies, gReadDuring
+  global gApi, gSpeechInput, gGui, gMainWindow, gSkin, gCaptions, gPlaceholders, gChoiceLabels
+  gGui = gui.Application.create()
   settings = cfg.Settings.defaults()
   if len(args) == 0 or not strings.startsWith(args[0], "--smoke") then
     storedPath = hub.settingsPath()
@@ -5400,22 +5088,22 @@ function main(args)
   end if
   if len(args) > 1 and smokeOutput == "" then
     loaded = try(cfg.Settings.load(args[1]))
-    if typeof(loaded) == "error" then MessageBoxW(0, loaded.message, "MiniLLMGui", 0x10) return 2 end if
+    if typeof(loaded) == "error" then gui.Dialog.errorMessage(void, "MiniLLMGui", loaded.message) return 2 end if
     settings = loaded
     if len(args) > 0 and args[0] != "" then settings.modelPath = args[0] end if
   end if
-  instance = GetModuleHandleW(0)
   gWorkspace = try(projects.Workspace.load())
-  if typeof(gWorkspace) == "error" then MessageBoxW(0, gWorkspace.message, "MiniLLMGui", 0x10) return 2 end if
+  if typeof(gWorkspace) == "error" then gui.Dialog.errorMessage(void, "MiniLLMGui", gWorkspace.message) return 2 end if
   if smokeMode == "--smoke-layout" and smokeMediaPath != "" then
     installedExample = try(modules.install(smokeMediaPath))
     if typeof(installedExample) == "error" then return 2 end if
   end if
   gInstalledModules = try(modules.loadInstalled())
-  if typeof(gInstalledModules) == "error" then MessageBoxW(0, gInstalledModules.message, "MiniLLMGui", 0x10) return 2 end if
-  gPalette = _palette(gWorkspace.theme)
-  _createSkin()
-  gLayout = UiLayout(false, false, 930, [], 0, 5, 0, 0, 0, 0, 0, 0)
+  if typeof(gInstalledModules) == "error" then gui.Dialog.errorMessage(void, "MiniLLMGui", gInstalledModules.message) return 2 end if
+  gLayout = UiLayout(false, false, 930, [], [], 0, 5, 0, 0, 0, 0, 0, 0, 0)
+  gCaptions = map.HashMap.new()
+  gPlaceholders = map.HashMap.new()
+  gChoiceLabels = map.HashMap.new()
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "", 0, "", "", "", false, void, void)
   gCatalog = CatalogControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], [], void, false, hub.HUGGING_FACE)
   gNav = NavControls(0, 0, 0, 0, 0, 0, 0, [])
@@ -5424,24 +5112,18 @@ function main(args)
   gSpeedLabel = 0
   gPendingLabel = 0
   gPendingPreview = 0
-  gPreviewCounter = 0
-  gGdiToken = 0
-  gdiInput = bytes(24, 0)
-  rawbytes.writeU32LE(gdiInput, 0, 1)
-  gdiSlot = bytes(8, 0)
-  if GdiplusStartup(gdiSlot, gdiInput, 0) == 0 then gGdiToken = _readPointer(gdiSlot, 0) end if
   legacySettings = settings
   if smokeMode == "--smoke-remote" then legacySettings = cfg.Settings.defaults() end if
   gProfiles = try(profiles.ModelProfiles.load(gWorkspace.root, legacySettings))
   if typeof(gProfiles) == "error" then
-    MessageBoxW(0, "Modellprofile konnten nicht gelesen werden: " + gProfiles.message, "MiniLLM", 0x10)
+    gui.Dialog.errorMessage(void, "MiniLLM", _tr("Could not read model profiles: ", "Modellprofile konnten nicht gelesen werden: ") + gProfiles.message)
     return 1
   end if
   initialProfileId = gProfiles.defaultId
   if len(args) > 0 and smokeOutput == "" and settings.modelPath != "" then
     requested = try(_profileForLaunch(settings))
     if typeof(requested) == "error" then
-      MessageBoxW(0, requested.message, "MiniLLM", 0x10)
+      gui.Dialog.errorMessage(void, "MiniLLM", requested.message)
       return 2
     end if
     initialProfileId = requested
@@ -5450,64 +5132,85 @@ function main(args)
   chosen = gProfiles.find(initialProfileId)
   if chosen is not void then settings = chosen.settings end if
   gInference = InferenceQueue(list.List.new(), void, "", "", map.HashMap.new(), map.HashMap.new(), generation.ImageSession.create())
+  gApi = ApiServerControls(0, 0, 0, 0, void, void, void, void, void, false, false)
   gSpeechInput = SpeechInput(0, 0, 0, 0, 0, 0, void, void, void, false, "", void, void, void, 0, -1)
-  gApp = GuiState(0, instance, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1, void)
-  name = _wideAscii("MiniLLMGuiWindow")
-  definition = bytes(72, 0)
-  rawbytes.writeU32LE(definition, 0, 0)
-  _putPointer(definition, 8, nativeCallback(_wndproc, "wndproc"))
-  _putPointer(definition, 24, instance)
-  _putPointer(definition, 40, LoadCursorW(0, 32512))
-  _putPointer(definition, 48, 16)
-  _putPointer(definition, 64, nativeBytesPtr(name))
-  registered = RegisterClassW(definition)
-  hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
-  if hwnd == 0 then MessageBoxW(0, "Fenster konnte nicht erstellt werden (class=" + str(registered) + ", win32=" + str(GetLastError()) + ").", "MiniLLMGui", 0x10) return 1 end if
-  dark = bytes(4, 0)
-  if gWorkspace.theme == "dark" then rawbytes.writeU32LE(dark, 0, 1) end if
-  DwmSetWindowAttribute(hwnd, 20, dark, 4)
-  ShowWindow(hwnd, 5)
-  UpdateWindow(hwnd)
+  gApp = GuiState(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, TuningControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), "", settings, void, void, void, void, false, false, "", "", smokeOutput, smokeMode, smokeChatPath, -1, "", -1, -1, void)
+  gMainWindow = gui.Window.create(gGui, "main", "MiniLLM · Chat", 1280, 760, true)
+  if gMainWindow.handle == 0 then
+    gui.Dialog.errorMessage(gGui, "MiniLLMGui", _tr("Could not create the window.", "Fenster konnte nicht erstellt werden."))
+    return 1
+  end if
+  gApp.hwnd = gMainWindow.handle
+  gPalette = winui.palette(gWorkspace.theme)
+  gSkin = winui.Skin.create(gPalette)
+  gImagePreview = winui.ImagePreview.create()
+  if not winui.installPresentation(gMainWindow, _paint, _drawItem, _contextMenu, _windowClosed) then
+    gui.Dialog.errorMessage(gGui, "MiniLLMGui", _tr("Could not initialize window rendering.", "Fensterdarstellung konnte nicht initialisiert werden."))
+    _closeWindow()
+    _windowClosed()
+    return 1
+  end if
+  gui.Events.bindClose(gGui, gMainWindow, _closeRequested, void)
+  built = try(_buildControls())
+  if typeof(built) == "error" then
+    gui.Dialog.errorMessage(gGui, "MiniLLMGui", built.message)
+    _closeWindow()
+    return 1
+  end if
+  _applyControlPalette()
+  gui.Events.bindResized(gGui, gMainWindow, _resized, void)
+  if not winui.bindEnter(gApp.inputEdit, _submitPrompt) or not winui.bindEnter(gCatalog.query, _startCatalogSearch) then
+    gui.Dialog.errorMessage(gGui, "MiniLLMGui", _tr("Could not initialize keyboard controls.", "Tastatursteuerung konnte nicht initialisiert werden."))
+    _closeWindow()
+    return 1
+  end if
+  winui.setDarkFrame(gApp.hwnd, gWorkspace.theme == "dark")
+  gui.Window.show(gMainWindow)
+  // The smoke checks inspect native child visibility even when launched hidden.
+  if smokeOutput != "" and not winui.isVisible(gApp.hwnd) then gui.Window.show(gMainWindow) end if
+  if not winui.startPolling(gApp.hwnd, _pollUi) then
+    gui.Dialog.errorMessage(gGui, "MiniLLMGui", _tr("Could not initialize background events.", "Hintergrundereignisse konnten nicht initialisiert werden."))
+    _closeWindow()
+    return 1
+  end if
   _layout()
   if smokeOutput != "" then
     if smokeMode == "--smoke-chat-menu" then
       result = try(_smokeChatMenu(smokeMediaPath))
       if typeof(result) == "error" then result = result.message end if
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "chat menu ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-markdown" then
       result = _smokeMarkdown()
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "markdown ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-scroll" then
       result = _smokeScroll()
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "scroll ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-preview" or smokeMode == "--smoke-file" then
       if smokeMode == "--smoke-preview" then gApp.mediaPath = smokeMediaPath else gApp.filePath = smokeMediaPath end if
       _updatePendingLabel()
-      labelRect = bytes(16)
-      inputRect = bytes(16)
-      labelMeasured = GetWindowRect(gPendingLabel, labelRect)
-      inputMeasured = GetWindowRect(gApp.inputEdit, inputRect)
-      labelClear = IsWindowVisible(gPendingLabel) and labelMeasured and inputMeasured and rawbytes.readU32LE(labelRect, 12) < rawbytes.readU32LE(inputRect, 4) - 18
-      pendingShown = labelClear and IsWindowVisible(gPendingPreview) and GetWindowTextLengthW(gPendingPreview) > 0
-      if smokeMode == "--smoke-preview" then pendingShown = pendingShown and GetWindowTextLengthW(gPendingPreview) == 1 end if
+      labelRect = winui.windowRect(gPendingLabel.handle)
+      inputRect = winui.windowRect(gApp.inputEdit.handle)
+      labelClear = _visible(gPendingLabel) and labelRect is not void and inputRect is not void and labelRect[3] < inputRect[1] - 18
+      pendingShown = labelClear and _visible(gPendingPreview) and winui.textLength(gPendingPreview.handle) > 0
+      if smokeMode == "--smoke-preview" then pendingShown = pendingShown and winui.textLength(gPendingPreview.handle) == 1 end if
       _append("DU\r\nTest\r\n")
       kind = "file"
       if smokeMode == "--smoke-preview" then kind = "image" end if
       inserted = _appendAttachment(smokeMediaPath, kind)
-      result = "attachment failed"
-      if inserted and pendingShown and strings.contains(gApp.transcript, paths.fileName(smokeMediaPath)) and GetWindowTextLengthW(gApp.transcriptEdit) > 10 then result = "attachment ok" end if
+      result = "attachment failed, inserted=" + str(inserted) + ", pending=" + str(pendingShown) + ", preview length=" + str(winui.textLength(gPendingPreview.handle))
+      if inserted and pendingShown and strings.contains(gApp.transcript, paths.fileName(smokeMediaPath)) and winui.textLength(gApp.transcriptEdit.handle) > 10 then result = "attachment ok" end if
       if kind == "file" and not strings.contains(_fileExcerpt(smokeMediaPath), "Project file") then result = "attachment failed" end if
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "attachment ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-appdata" then
@@ -5519,17 +5222,17 @@ function main(args)
         if typeof(loaded) != "error" and loaded.modelPath == settings.modelPath then result = "appdata ok" end if
       end if
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "appdata ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-hub" or smokeMode == "--smoke-hub-preview" then
       _command(ID_DRAWER)
       _command(ID_LOCAL_MODELS_TAB)
-      SetWindowTextW(gHub.repoEdit, smokeRepo)
-      SetWindowTextW(gHub.fileEdit, smokeFilename)
-      SetWindowTextW(gHub.projectorEdit, smokeMediaPath)
+      gui.Control.setText(gHub.repoEdit, smokeRepo)
+      gui.Control.setText(gHub.fileEdit, smokeFilename)
+      gui.Control.setText(gHub.projectorEdit, smokeMediaPath)
       _startHubDownload()
-      if not gHub.downloading then fs.writeAllText(smokeOutput, "download failed") DestroyWindow(hwnd) return 1 end if
+      if not gHub.downloading then fs.writeAllText(smokeOutput, "download failed") _closeWindow() return 1 end if
     end if
     if smokeMode == "--smoke-layout" then
       initialTheme = gWorkspace.theme
@@ -5540,36 +5243,36 @@ function main(args)
       _command(ID_THEME)
       themeRestored = gWorkspace.theme == initialTheme
       _command(ID_DRAWER)
-      initialDisplay = SendMessageW(gLayout.responseDisplay, CB_GETCURSEL, 0, 0)
-      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, 1 - initialDisplay, 0)
+      initialDisplay = gui.Control.getSelectedIndex(gLayout.responseDisplay)
+      gui.Control.setSelectedIndex(gLayout.responseDisplay, 1 - initialDisplay)
       _command(ID_RESPONSE_DISPLAY)
       reloaded = try(projects.Workspace.load())
-      displayPersisted = initialDisplay >= 0 and IsWindowVisible(gLayout.responseDisplay) and typeof(reloaded) != "error" and reloaded.streamResponses == (initialDisplay == 1)
-      SendMessageW(gLayout.responseDisplay, CB_SETCURSEL, initialDisplay, 0)
+      displayPersisted = initialDisplay >= 0 and _visible(gLayout.responseDisplay) and typeof(reloaded) != "error" and reloaded.streamResponses == (initialDisplay == 1)
+      gui.Control.setSelectedIndex(gLayout.responseDisplay, initialDisplay)
       _command(ID_RESPONSE_DISPLAY)
-      generalPage = not IsWindowVisible(gProfileUi.listBox) and IsWindowVisible(gNav.themeButton)
+      generalPage = not _visible(gProfileUi.listBox) and _visible(gNav.themeButton)
       _command(ID_MODEL_TAB)
-      firstPage = IsWindowVisible(gProfileUi.modelName) and IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gApp.maxEdit) and not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.contextEdit) and not IsWindowVisible(gNav.chatList) and not IsWindowVisible(gApp.inputEdit)
+      firstPage = _visible(gProfileUi.modelName) and _visible(gPrompt.systemEdit) and _visible(gApp.maxEdit) and not _visible(gApp.modelEdit) and not _visible(gApp.contextEdit) and not _visible(gNav.chatList) and not _visible(gApp.inputEdit)
       path = paths.join(gWorkspace.root, "fixture.gguf")
-      SetWindowTextW(gApp.modelEdit, path)
+      gui.Control.setText(gApp.modelEdit, path)
       _command(ID_PROFILE_PATHS)
-      pathsVisible = IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gProfileUi.modelName) and _readText(gApp.modelEdit) == path
+      pathsVisible = _visible(gApp.modelEdit) and not _visible(gProfileUi.modelName) and gui.Control.getText(gApp.modelEdit) == path
       _command(ID_PROFILE_PATHS)
-      pathsHidden = not IsWindowVisible(gApp.modelEdit) and _readText(gProfileUi.modelName) == "fixture.gguf"
+      pathsHidden = not _visible(gApp.modelEdit) and gui.Control.getText(gProfileUi.modelName) == "fixture.gguf"
       _command(ID_TUNING_TAB)
-      secondPage = not IsWindowVisible(gPrompt.systemEdit) and IsWindowVisible(gProfileUi.backend) and IsWindowVisible(gApp.contextEdit) and IsWindowVisible(gApp.tuning.gpuLayers) and IsWindowVisible(gApp.modelLoad) and IsWindowVisible(gApp.tuning.stopOnRepetition)
-      SendMessageW(gApp.tuning.stopOnRepetition, BM_SETCHECK, 0, 0)
+      secondPage = not _visible(gPrompt.systemEdit) and _visible(gProfileUi.backend) and _visible(gApp.contextEdit) and _visible(gApp.tuning.gpuLayers) and _visible(gApp.modelLoad) and _visible(gApp.tuning.stopOnRepetition)
+      gui.Control.setChecked(gApp.tuning.stopOnRepetition, false)
       _command(ID_PROFILE_BASIC)
-      SetWindowTextW(gPrompt.systemEdit, "Smoke system prompt")
-      SetWindowTextW(gProfileUi.nameEdit, "Smoke remote")
-      SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
+      gui.Control.setText(gPrompt.systemEdit, "Smoke system prompt")
+      gui.Control.setText(gProfileUi.nameEdit, "Smoke remote")
+      gui.Control.setSelectedIndex(gProfileUi.kindCombo, 1)
       _command(ID_PROFILE_KIND)
-      SetWindowTextW(gProfileUi.endpoint, "http://127.0.0.1:4321/v1")
-      SetWindowTextW(gProfileUi.remoteModel, "test-model")
-      SetWindowTextW(gApp.maxEdit, "128")
+      gui.Control.setText(gProfileUi.endpoint, "http://127.0.0.1:4321/v1")
+      gui.Control.setText(gProfileUi.remoteModel, "test-model")
+      gui.Control.setText(gApp.maxEdit, "128")
       _command(ID_LOAD_MODEL)
       optionalLimit = gApp.settings.maxTokens == 128
-      SetWindowTextW(gApp.maxEdit, "")
+      gui.Control.setText(gApp.maxEdit, "")
       _command(ID_LOAD_MODEL)
       stored = try(profiles.ModelProfiles.load(gWorkspace.root, cfg.Settings.defaults()))
       profileSaved = typeof(stored) != "error" and stored.defaultId != ""
@@ -5578,29 +5281,29 @@ function main(args)
         profileSaved = applied.systemPrompt == "Smoke system prompt" and not applied.stopOnRepetition and optionalLimit and applied.maxTokens == 0
       end if
       _command(ID_HUB_TAB)
-      catalogPage = IsWindowVisible(gCatalog.query) and IsWindowVisible(gCatalog.results) and not IsWindowVisible(gHub.repoEdit)
+      catalogPage = _visible(gCatalog.query) and _visible(gCatalog.results) and not _visible(gHub.repoEdit)
       _command(ID_LOCAL_MODELS_TAB)
-      thirdPage = catalogPage and IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      thirdPage = catalogPage and _visible(gHub.repoEdit) and not _visible(gApp.tuning.gpuLayers)
       _command(ID_RIGHTS_TAB)
-      rightsPage = IsWindowVisible(gAccess.folderList) and IsWindowVisible(gAccess.apply) and not IsWindowVisible(gHub.repoEdit)
+      rightsPage = _visible(gAccess.folderList) and _visible(gAccess.apply) and not _visible(gHub.repoEdit)
       defaultSafe = gWorkspace.defaultPolicy.allows("read_project_file") and not gWorkspace.defaultPolicy.allows("write_project_file")
-      SendMessageW(gAccess.toggles[2][1], BM_SETCHECK, 1, 0)
+      gui.Control.setChecked(gAccess.toggles[2][1], true)
       _command(ID_RIGHTS_SAVE)
       rightsSaved = gWorkspace.defaultPolicy.allows("write_project_file")
       _command(ID_MODULES_TAB)
-      modulesPage = IsWindowVisible(gAccess.moduleList) and IsWindowVisible(gAccess.install) and not IsWindowVisible(gAccess.folderList)
+      modulesPage = _visible(gAccess.moduleList) and _visible(gAccess.install) and not _visible(gAccess.folderList)
       moduleGranted = smokeMediaPath == ""
       if smokeMediaPath != "" and len(gAccess.moduleEntries) > 0 then
-        SendMessageW(gAccess.moduleList, LB_SETCURSEL, 0, 0)
+        gui.Control.setSelectedIndex(gAccess.moduleList, 0)
         _command(ID_MODULE_TOGGLE)
         moduleGranted = gWorkspace.activePolicy().allowsModule("text_stats") and gWorkspace.activePolicy().allows("module_text_stats_analyze")
       end if
       _command(ID_DRAWER)
-      closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)
+      closed = not _visible(gApp.modelEdit) and not _visible(gApp.tuning.gpuLayers) and not _visible(gHub.repoEdit) and not _visible(gAccess.moduleList)
       result = "drawer failed"
-      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and profileSaved and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and profileSaved and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and _visible(gNav.projectList) and _visible(gNav.chatList) and _visible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
-      DestroyWindow(hwnd)
+      _closeWindow()
       if result == "drawer ok" then return 0 else return 1 end if
     end if
     if smokeMode == "--smoke-generate" then
@@ -5610,56 +5313,56 @@ function main(args)
         index += 1
       end for
       _newChat()
-      SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
+      gui.Control.setSelectedIndex(gProfileUi.chatCombo, index)
       _command(ID_CHAT_MODEL)
-      if _selectedGenerator() is void or not IsWindowVisible(gOutputFolder) or IsWindowVisible(gApp.imageButton) then DestroyWindow(hwnd) return 1 end if
-      if IsWindowVisible(gLiveSpeech) != (smokeMediaPath == "drama3") then DestroyWindow(hwnd) return 1 end if
+      if _selectedGenerator() is void or not _visible(gOutputFolder) or _visible(gApp.imageButton) then _closeWindow() return 1 end if
+      if _visible(gLiveSpeech) != (smokeMediaPath == "drama3") then _closeWindow() return 1 end if
       if smokeMediaPath == "drama3" then
-        if SendMessageW(gLiveSpeech, BM_GETCHECK, 0, 0) != 1 then DestroyWindow(hwnd) return 1 end if
-        if len(args) == 3 then SendMessageW(gLiveSpeech, BM_SETCHECK, 0, 0) end if
+        if not gui.Control.isChecked(gLiveSpeech) then _closeWindow() return 1 end if
+        if len(args) == 3 then gui.Control.setChecked(gLiveSpeech, false) end if
       end if
-      if smokeMediaPath == "drama3" and len(args) == 4 then SetWindowTextW(gApp.inputEdit, "Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.")
-      else SetWindowTextW(gApp.inputEdit, "A little red fox in the snow.") end if
+      if smokeMediaPath == "drama3" and len(args) == 4 then gui.Control.setText(gApp.inputEdit, "Hallo, hier spricht Mini L L M. Der Leuchtturm steht am Meer.")
+      else gui.Control.setText(gApp.inputEdit, "A little red fox in the snow.") end if
       _send()
-      if gApp.worker is void then DestroyWindow(hwnd) return 1 end if
+      if gApp.worker is void then _closeWindow() return 1 end if
     else if smokeMode == "--smoke-remote" then
       saved = try(_setupRemoteSmoke(settings))
       if typeof(saved) == "error" then
         fs.writeAllText(smokeOutput, saved.message)
-        DestroyWindow(hwnd)
+        _closeWindow()
         return 1
       end if
-      SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
+      gui.Control.setText(gApp.inputEdit, "Say only the word sunrise.")
       _send()
     else if smokeMode == "--smoke-queue" then
       started = try(_startQueueSmoke())
       if typeof(started) == "error" then
         fs.writeAllText(smokeOutput, started.message)
         if gApp.worker is not void then gApp.worker.Stop() gApp.worker.Join() end if
-        DestroyWindow(hwnd)
+        _closeWindow()
         return 1
       end if
     else if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" then
-      if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) _command(ID_DEMO) end if
+      if smokeMode == "--smoke-tool" then gui.Control.setChecked(gApp.demoCheck, true) _command(ID_DEMO) end if
       _loadModel()
-      if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if
+      if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") _closeWindow() return 1 end if
       prompt = "Say only the word sunrise."
       if smokeMode == "--smoke-read" or smokeMode == "--smoke-live-read" then
         _toggleDrawer()
         _selectDrawerPage(5)
-        SendMessageW(gVoice, CB_SETCURSEL, 1, 0)
+        gui.Control.setSelectedIndex(gVoice, 1)
         _command(ID_VOICE)
-        SendMessageW(gReadReplies, BM_SETCHECK, 1, 0)
+        gui.Control.setChecked(gReadReplies, true)
         _command(ID_READ_REPLIES)
         early = smokeMode == "--smoke-live-read"
         if early then
-          SendMessageW(gReadDuring, BM_SETCHECK, 1, 0)
+          gui.Control.setChecked(gReadDuring, true)
           _command(ID_READ_DURING)
         end if
         restored = try(projects.Workspace.load())
-        if not IsWindowVisible(gVoice) or not IsWindowVisible(gReadReplies) or typeof(restored) == "error" or not restored.readReplies or restored.speechVoice != "2" or restored.readDuringReply != early or not IsWindowVisible(gReadDuring) then
+        if not _visible(gVoice) or not _visible(gReadReplies) or typeof(restored) == "error" or not restored.readReplies or restored.speechVoice != "2" or restored.readDuringReply != early or not _visible(gReadDuring) then
           fs.writeAllText(smokeOutput, "speech settings failed")
-          DestroyWindow(hwnd)
+          _closeWindow()
           return 1
         end if
         _toggleDrawer()
@@ -5668,7 +5371,7 @@ function main(args)
       end if
       if smokeMode == "--smoke-file-chat" then
         attached = try(_attachFile(smokeMediaPath))
-        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if
+        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) _closeWindow() return 1 end if
         prompt = "Which words are in the attached file? Answer briefly."
       end if
       if smokeMode == "--smoke-tool" then prompt = "Use the add_numbers tool to add 17.5 and 23.25. Then state only the result." end if
@@ -5678,9 +5381,9 @@ function main(args)
         prompt = "What color is the square? Answer with one word."
         if smokeMode == "--smoke-audio" then kind = "audio" prompt = "Transcribe this audio." end if
         attached = try(_attachMedia(kind, smokeMediaPath))
-        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) DestroyWindow(hwnd) return 1 end if
+        if typeof(attached) == "error" then fs.writeAllText(smokeOutput, attached.message) _closeWindow() return 1 end if
       end if
-      SetWindowTextW(gApp.inputEdit, prompt)
+      gui.Control.setText(gApp.inputEdit, prompt)
       if smokeMode == "--smoke-live-read" then _send(clock.ticks() - 150)
       else _send() end if
       if smokeMode == "--smoke-cancel" and gApp.busy then gApp.worker.Stop() end if
@@ -5691,15 +5394,5 @@ function main(args)
     _setBusy(false)
     _showTurnStatus(gWorkspace.activeChatId)
   end if
-  message = bytes(48, 0)
-  while GetMessageW(message, 0, 0, 0) > 0
-    if rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 13 and (GetKeyState(16) & 0x8000) == 0 then
-      focus = GetFocus()
-      if focus == gApp.inputEdit then _send() continue end if
-      if focus == gCatalog.query then _startCatalogSearch() continue end if
-    end if
-    TranslateMessage(message)
-    DispatchMessageW(message)
-  end while
-  return 0
+  return gui.Application.run(gGui)
 end function

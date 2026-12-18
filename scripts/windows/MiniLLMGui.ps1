@@ -4,6 +4,7 @@ param(
   [string]$ModelPath = '',
   [string]$SettingsPath = '',
   [string]$CompilerRoot = '',
+  [string]$MiniGuiRoot = '',
   [switch]$DownloadTestModel,
   [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
   [string]$Backend = 'Vulkan',
@@ -17,7 +18,7 @@ if ($DownloadTestModel) {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   if ($ModelPath -eq '') { $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf' }
 }
-& (Join-Path $PSScriptRoot 'build.ps1') -App Gui -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
+& (Join-Path $PSScriptRoot 'build.ps1') -App Gui -CompilerRoot $CompilerRoot -MiniGuiRoot $MiniGuiRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
 $outputFolder = 'build/windows-x64'
 if ($CpuOnly) { $Backend = 'CPU' }
 if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }

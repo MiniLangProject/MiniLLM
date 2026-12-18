@@ -183,13 +183,13 @@ struct ImageSession
   function matches(job, root)
     if this.graph is void or this.root != root or this.key != job.model.key then return false end if
     if this.key == "drama3" then return this.offload == job.cpuExpertLayers and this.voice == job.voice and this.reservedBytes == job.reservedBytes end if
-    return this.prompt == job.prompt and this.width == job.width and this.height == job.height
+    return this.width == job.width and this.height == job.height and (this.prompt == job.prompt or this.graph.memory >= 15 * 1073741824)
   end function
 end struct
 
-function _generate(job, root, target, session, sink, stopSignal)
+function _generate(job, root, target, session, sink, stopSignal, started = -1)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-  started = clock.ticks()
+  if started < 0 then started = clock.ticks() end if
   capacity = 128000000
   if job.model.extension == ".png" then
     pixels = job.width * job.height
@@ -199,8 +199,15 @@ function _generate(job, root, target, session, sink, stopSignal)
   if seed == -1 and job.voice != "random" then seed = 23 end if
   if seed == -1 then seed = started & 0x7FFFFFFF end if
   g = void
+  promptChanged = false
   if session is not void then
-    if session.matches(job, root) then g = session.graph
+    if session.matches(job, root) then
+      g = session.graph
+      if job.model.extension == ".png" and session.prompt != job.prompt then
+        promptChanged = true
+        g.cache.conditioning = void
+        session.prompt = job.prompt
+      end if
     else session.close() end if
   end if
   if g is void then
@@ -227,8 +234,15 @@ function _generate(job, root, target, session, sink, stopSignal)
   g.stopSignal = stopSignal
   data = try(_infer(g, job, root, seed, sink))
   if session is void or session.graph is void then g.close()
+  else if typeof(data) == "error" then session.close()
   else session.lastUse = clock.ticks() end if
-  if typeof(data) == "error" then return data end if
+  if typeof(data) == "error" then
+    // On a display GPU the available memory can fall between requests.
+    if promptChanged and strings.contains(data.message, "clCreateBuffer failed") then
+      return _generate(job, root, target, session, sink, stopSignal, started)
+    end if
+    return data
+  end if
   g.check()
   if target == "" then return true end if
   return generatedMedia.save(target, data)

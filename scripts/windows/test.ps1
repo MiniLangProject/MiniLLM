@@ -1,17 +1,18 @@
 # Opt-in Windows GPU integration test. Downloads a small model when needed.
 [CmdletBinding()]
-param([string]$ModelPath = '', [string]$CompilerRoot = '', [switch]$WithMedia, [switch]$WithHubDownload, [switch]$WithQwen3, [ValidateSet('Vulkan','CUDA','OpenCL')] [string]$Backend = 'Vulkan', [string]$NvrtcBin = '')
+param([string]$ModelPath = '', [string]$CompilerRoot = '', [switch]$WithMedia, [switch]$WithHubDownload, [switch]$WithQwen3, [ValidateSet('Vulkan','CUDA','OpenCL')] [string]$Backend = 'Vulkan', [string]$NvrtcBin = '', [string]$MiniGuiRoot = '')
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+. (Join-Path $PSScriptRoot 'compiler.ps1')
+$compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
+$compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
+$MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot
 if ($ModelPath -eq '') {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
 }
 if (-not (Test-Path -LiteralPath $ModelPath)) { throw "Missing GGUF model: $ModelPath" }
-. (Join-Path $PSScriptRoot 'compiler.ps1')
-$compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
-$compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $outputFolder = 'build/windows-x64'
 if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
@@ -142,8 +143,9 @@ if ($WithQwen3) {
   if ($LASTEXITCODE -ne 0) { throw 'Qwen3 Q5_0 threaded CPU inference failed.' }
 }
 $gui = Join-Path $repo "$outputFolder/MiniLLMGui.exe"
-& $compiler (Join-Path $repo 'apps/MiniLLMGui.ml') $gui -I $imports --target windows-x64 --subsystem windows @gpuOptions
-if ($LASTEXITCODE -ne 0) { throw 'MiniLLMGui compilation failed.' }
+Build-MiniLLMGui -RepositoryRoot $repo -Compiler $compiler -Imports $imports -MiniGuiRoot $MiniGuiRoot `
+  -Executable $gui -Options $gpuOptions
+& (Join-Path $repo 'tests/llm_gui_events.ps1') -Gui $gui -OutputDirectory (Join-Path $repo $outputFolder)
 $guiLayoutOutput = Join-Path $repo "$outputFolder/gui_layout_smoke_test.txt"
 Remove-Item -LiteralPath $guiLayoutOutput -ErrorAction SilentlyContinue
 $layoutAppData = Join-Path $repo ("$outputFolder/layout-appdata-" + [guid]::NewGuid().ToString('N'))
@@ -247,7 +249,7 @@ if ($WithHubDownload) {
     if ($LASTEXITCODE -ne 0) { throw 'MiniLang ModelScope catalog smoke test failed.' }
     $previewProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-hub-preview', 'bartowski/Qwen_Qwen3.5-2B-GGUF', 'Qwen_Qwen3.5-2B-Q4_K_M.gguf', ('"' + $previewOutput + '"'), 'mmproj-Qwen_Qwen3.5-2B-bf16.gguf') -Wait -PassThru -WindowStyle Hidden
     if ($previewProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $previewOutput) -or
-        (Get-Content -LiteralPath $previewOutput -Raw) -notmatch '(?s)GGUF-Index geprüft.*qwen35.*Projektor.*Q4_K.*VRAM.*Bildfragen') {
+        (Get-Content -LiteralPath $previewOutput -Raw) -notmatch '(?s)(?:GGUF-Index geprüft|GGUF index checked).*qwen35.*(?:Projektor|projector).*Q4_K.*VRAM.*(?:Bildfragen|image questions)') {
       throw 'MiniLLMGui Hugging Face model preview failed.'
     }
     $previewFolder = Join-Path $hubAppData 'MiniLLM/Models/bartowski--Qwen_Qwen3.5-2B-GGUF'
@@ -266,11 +268,23 @@ if ($WithHubDownload) {
     throw 'MiniLLMGui Hugging Face download smoke test failed.'
   }
 }
+function Invoke-IsolatedGuiSmoke([string[]]$SmokeArguments) {
+  $appData = Join-Path $repo "$outputFolder/gui-smoke-appdata-$([guid]::NewGuid().ToString('N'))"
+  [IO.Directory]::CreateDirectory($appData) | Out-Null
+  $originalAppData = $env:APPDATA
+  try {
+    $env:APPDATA = $appData
+    Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList $SmokeArguments -Wait -PassThru -WindowStyle Hidden
+  } finally {
+    $env:APPDATA = $originalAppData
+  }
+}
+
 $guiOutput = Join-Path $repo "$outputFolder/gui_smoke_test.txt"
 Remove-Item -LiteralPath $guiOutput -ErrorAction SilentlyContinue
-$guiProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+$guiProcess = Invoke-IsolatedGuiSmoke @('--smoke', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiOutput + '"'))
 if ($guiProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiOutput) -or
-    (Get-Content -LiteralPath $guiOutput -Raw) -notmatch '(?s)DU\s+Say only the word sunrise\.\s+MINILLM\s+.*?\bsunrise\b') {
+    (Get-Content -LiteralPath $guiOutput -Raw) -notmatch '(?s)YOU\s+Say only the word sunrise\.\s+MINILLM\s+.*?\bsunrise\b') {
   throw 'MiniLLMGui chat smoke test failed.'
 }
 $fileChatOutput = Join-Path $repo "$outputFolder/gui_file_chat_smoke.txt"
@@ -287,7 +301,7 @@ try {
 }
 if ($fileChatProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $fileChatOutput) -or
     -not (Test-Path -LiteralPath $fileChatSave) -or
-    -not ((Get-Content -LiteralPath $fileChatOutput -Raw).Contains('Datei: notes.txt'))) {
+    -not ((Get-Content -LiteralPath $fileChatOutput -Raw).Contains('File: notes.txt'))) {
   throw 'MiniLLMGui file chat smoke test failed.'
 }
 $fileChatDocument = Get-Content -LiteralPath $fileChatSave -Raw | ConvertFrom-Json
@@ -298,20 +312,20 @@ if ($fileChatDocument.messages[0].filePaths[0] -ne (Join-Path $fixture 'notes.tx
 }
 $guiToolOutput = Join-Path $repo "$outputFolder/gui_tool_smoke_test.txt"
 Remove-Item -LiteralPath $guiToolOutput -ErrorAction SilentlyContinue
-$guiToolProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-tool', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiToolOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+$guiToolProcess = Invoke-IsolatedGuiSmoke @('--smoke-tool', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiToolOutput + '"'))
 if ($guiToolProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiToolOutput)) {
   throw 'MiniLLMGui tool-call smoke test failed.'
 }
 $guiToolTranscript = Get-Content -LiteralPath $guiToolOutput -Raw
 if (-not $guiToolTranscript.Contains('[Tool: add_numbers]') -or
-    $guiToolTranscript -notmatch '(?s)\[Ergebnis: 40\.75\].*40\.75') {
+    $guiToolTranscript -notmatch '(?s)\[Result: 40\.75\].*40\.75') {
   throw 'MiniLLMGui did not execute the MiniLang tool and use its result.'
 }
 $guiCancelOutput = Join-Path $repo "$outputFolder/gui_cancel_smoke_test.txt"
 Remove-Item -LiteralPath $guiCancelOutput -ErrorAction SilentlyContinue
-$guiCancelProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-cancel', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiCancelOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+$guiCancelProcess = Invoke-IsolatedGuiSmoke @('--smoke-cancel', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + $guiCancelOutput + '"'))
 if ($guiCancelProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $guiCancelOutput) -or
-    -not ((Get-Content -LiteralPath $guiCancelOutput -Raw).Contains('[Abgebrochen]')) -or
+    -not ((Get-Content -LiteralPath $guiCancelOutput -Raw).Contains('[Cancelled]')) -or
     -not ((Get-Content -LiteralPath $guiCancelOutput -Raw).Contains('sunrise'))) {
   throw 'MiniLLMGui cancel/resume smoke test failed.'
 }

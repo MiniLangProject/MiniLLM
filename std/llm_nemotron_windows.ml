@@ -12,7 +12,7 @@ extern function _load(path as wstr, file as ptr, flags as u32) from "kernel32.dl
 extern function _free(module as ptr) from "kernel32.dll" symbol "FreeLibrary" returns bool
 extern function _symbol(module as ptr, name as cstr) from "kernel32.dll" symbol "GetProcAddress" returns ptr
 extern function _length(text as ptr) from "kernel32.dll" symbol "lstrlenA" returns i32
-extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 extern function _invoke(instance as ptr, address as u64, convention as i32, returnType as u32, count as u32, types as bytes, arguments as bytes, result as bytes) from "oleaut32.dll" symbol "DispCallFunc" returns i32
 
 const NEMOTRON_ERROR = 1797

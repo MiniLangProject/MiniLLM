@@ -6,6 +6,7 @@ import std.llm_generation as generation
 import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_transcription as transcription
+import std.llm_server as server
 import std.string as strings
 import std.time as clock
 import std.threading as threads
@@ -40,6 +41,9 @@ function _usage()
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
   print "       [--projector FILE.gguf] [--chat-profile auto|qwen3|qwen35|qwen25|chatml|llama3|qwen3asr|harmony|mistral]"
   print "       [--context-overflow drop_oldest|summarize|error] [--read-aloud|--read-aloud-live] [--voice 1|2|3|random]"
+  print "       MiniLLCli --serve --model MODEL.gguf [--model-id ID] [--model OTHER.gguf]"
+  print "       [--host IPv4] [--port N] (default: 127.0.0.1:8080)"
+  print "       MINILLM_API_KEY enables Bearer authentication and is required outside loopback."
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
   print "         /system TEXT, /reasoning MODE"
 end function
@@ -225,7 +229,13 @@ function main(args)
   readAloud = false
   readDuring = false
   voice = ""
-  modelPath = void
+  serve = false
+  host = "127.0.0.1"
+  port = 8080
+  serverOptions = false
+  paths = []
+  ids = []
+  settingsId = ""
   options = []
   i = 0
   while i < len(args)
@@ -234,19 +244,33 @@ function main(args)
     if option == "--demo-tools" then demoTools = true i = i + 1
     else if option == "--read-aloud" then readAloud = true i = i + 1
     else if option == "--read-aloud-live" then readAloud = true readDuring = true i = i + 1
+    else if option == "--serve" then serve = true i = i + 1
     else if option == "--cpu" then options = options + [[option, void]] i = i + 1
     else
       if i + 1 >= len(args) then _usage() return 2 end if
       value = args[i + 1]
       if option == "--settings" then settingsPath = value
       else if option == "--voice" then voice = value
-      else if option == "--model" then modelPath = value
+      else if option == "--model" then paths = paths + [value] ids = ids + [""]
+      else if option == "--model-id" then
+        serverOptions = true
+        if value == "" then print "Model ID cannot be empty." return 2 end if
+        if len(ids) == 0 then settingsId = value
+        else ids[len(ids) - 1] = value end if
+      else if option == "--host" then serverOptions = true host = value
+      else if option == "--port" then serverOptions = true port = toNumber(value)
       else options = options + [[option, value]]
       end if
       i = i + 2
     end if
   end while
+  if len(paths) == 0 then paths = [void] ids = [settingsId]
+  else if settingsId != "" then
+    if ids[0] != "" then print "Specify one ID per model." return 2 end if
+    ids[0] = settingsId
+  end if
   if readAloud then
+    if serve then print "Reading replies is only available in interactive chat." return 2 end if
     if voice == "" then voice = "1" end if
     if voice != "1" and voice != "2" and voice != "3" and voice != "random" then print "Choose voice 1, 2, 3 or random." return 2 end if
     if not generation.available() or generation.find("drama3").missing(generation.directory()) != "" then
@@ -254,7 +278,20 @@ function main(args)
       return 2
     end if
   else if voice != "" then print "Use --voice with --read-aloud, --read-aloud-live or --generate drama3." return 2 end if
-  settings = try(_chatSettings(settingsPath, modelPath, options))
+  if serve then
+    if demoTools then print "--demo-tools is unavailable in server mode." return 2 end if
+    models = []
+    for i = 0 to len(paths) - 1
+      settings = try(_chatSettings(settingsPath, paths[i], options))
+      if typeof(settings) == "error" then print settings.message return 2 end if
+      models = models + [server.ModelConfig(ids[i], settings, "")]
+    end for
+    result = try(server.run(host, port, models))
+    if typeof(result) == "error" then print result.message return 1 end if
+    return 0
+  end if
+  if serverOptions then print "--host, --port and --model-id require --serve." return 2 end if
+  settings = try(_chatSettings(settingsPath, paths[len(paths) - 1], options))
   if typeof(settings) == "error" then print settings.message return 2 end if
   conversation = try(chat.Chat.open(settings))
   if typeof(conversation) == "error" then print conversation.message return 1 end if

@@ -24,3 +24,41 @@ function Prepare-MiniLLMImports {
   [IO.File]::WriteAllText((Join-Path $standard 'llm_generation_source.ml'), "package std.llm_generation_source`nfunction source() return $literal end function`n")
   return $importRoot
 }
+
+function Resolve-MiniGuiRoot {
+  param([string]$Path = '')
+
+  if (!$Path) { $Path = $env:MINIGUI_HOME }
+  $candidates = @($Path)
+  if (!$Path) {
+    $candidates = @(
+      (Join-Path $PSScriptRoot '../../../MiniGui')
+      (Join-Path $PSScriptRoot '../../build/minigui-sdk')
+      (Join-Path $PSScriptRoot '../../../MiniLangCompilerOptimization/MiniGui')
+    )
+  }
+  foreach ($candidate in $candidates) {
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
+    $versionFile = Join-Path $resolved 'VERSION'
+    if ((Test-Path -LiteralPath $versionFile -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $resolved 'MiniGuiLib/minigui.ml') -PathType Leaf)) {
+      $version = [IO.File]::ReadAllText($versionFile).Trim() -as [version]
+      if ($version -ge [version]'0.3.0') { return $resolved }
+    }
+  }
+  throw "MiniGui ab Version 0.3.0 fehlt unter '$($candidates -join "', '")'. Setze MINIGUI_HOME oder -MiniGuiRoot auf das MiniGui-Verzeichnis."
+}
+
+function Build-MiniLLMGui {
+  param(
+    [string]$RepositoryRoot,
+    [string]$Compiler,
+    [string]$Imports,
+    [string]$MiniGuiRoot,
+    [string]$Executable,
+    [string[]]$Options
+  )
+
+  & $Compiler (Join-Path $RepositoryRoot 'apps/MiniLLMGui.ml') $Executable -I $Imports -I $MiniGuiRoot --target windows-x64 --subsystem windows -DMINIGUI_SYSTEM_ONLY=1 @Options
+  if ($LASTEXITCODE -ne 0) { throw 'MiniLLMGui compilation failed.' }
+}

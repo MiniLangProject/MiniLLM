@@ -9,7 +9,8 @@ param(
   [string]$Backend = 'Vulkan',
   [string]$NvrtcBin = '',
   [ValidatePattern('^compute_[0-9]+$')]
-  [string]$CudaArchitecture = 'compute_52'
+  [string]$CudaArchitecture = 'compute_52',
+  [string]$MiniGuiRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 . (Join-Path $PSScriptRoot 'compiler.ps1')
 $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
+if ($App -in @('All', 'Gui')) { $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot }
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
 $options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
@@ -59,6 +61,6 @@ if ($App -in @('All', 'Cli')) {
   if ($LASTEXITCODE -ne 0) { throw 'MiniLLCli compilation failed.' }
 }
 if ($App -in @('All', 'Gui')) {
-  & $compiler (Join-Path $repo 'apps/MiniLLMGui.ml') (Join-Path $output 'MiniLLMGui.exe') -I $imports --target windows-x64 --subsystem windows @options
-  if ($LASTEXITCODE -ne 0) { throw 'MiniLLMGui compilation failed.' }
+  Build-MiniLLMGui -RepositoryRoot $repo -Compiler $compiler -Imports $imports -MiniGuiRoot $MiniGuiRoot `
+    -Executable (Join-Path $output 'MiniLLMGui.exe') -Options $options
 }

@@ -38,6 +38,7 @@ struct Parser
   failed
   /// Stores the message value associated with parser.
   message
+  sourceBytes
 end struct
 
 /// Performs the value operation for the LLM JSON module.
@@ -74,7 +75,7 @@ function object(keys, vals) return value("object", "", 0, false, [], keys, vals)
 /// Performs the parser operation for the LLM JSON module.
 /// @param text Text consumed by the operation.
 function parser(text)
-  return Parser(text, 0, false, "")
+  return Parser(text, 0, false, "", bytes(text))
 end function
 
 /// Returns whether digit satisfies the required condition.
@@ -238,9 +239,8 @@ function parseStringValue(p)
       if esc == "\"" then result.appendString("\"")
       else if esc == "\\" then result.appendString("\\")
       else if esc == "/" then result.appendString("/")
-      else if esc == "b" or esc == "f" then
-        setError(p, "unsupported JSON control escape")
-        return
+      else if esc == "b" then result.appendString(_scalarText(8))
+      else if esc == "f" then result.appendString(_scalarText(12))
       else if esc == "n" then result.appendString("\n")
       else if esc == "r" then result.appendString("\r")
       else if esc == "t" then result.appendString("\t")
@@ -253,6 +253,10 @@ function parseStringValue(p)
         return
       end if
     else
+      if p.sourceBytes[p.pos - 1] < 32 then
+        setError(p, "unescaped control character")
+        return
+      end if
       result.appendString(ch)
     end if
   end while
@@ -323,7 +327,7 @@ end function
 
 /// Parses array value for the LLM JSON workflow.
 /// @param p p value consumed by this operation.
-function parseArrayValue(p)
+function parseArrayValue(p, depth = 0)
   expect(p, "[", "expected array")
   items = list.List.new()
   skipWhitespace(p)
@@ -332,7 +336,7 @@ function parseArrayValue(p)
     return array(items.toArray())
   end if
   while p.failed == false
-    item = parseValue(p)
+    item = parseValue(p, depth + 1)
     if p.failed then return end if
     items.add(item)
     skipWhitespace(p)
@@ -353,7 +357,7 @@ end function
 
 /// Parses object value for the LLM JSON workflow.
 /// @param p p value consumed by this operation.
-function parseObjectValue(p)
+function parseObjectValue(p, depth = 0)
   expect(p, "{", "expected object")
   keys = list.List.new()
   vals = list.List.new()
@@ -368,7 +372,7 @@ function parseObjectValue(p)
     skipWhitespace(p)
     if expect(p, ":", "expected ':' after object key") == false then return end if
     skipWhitespace(p)
-    val = parseValue(p)
+    val = parseValue(p, depth + 1)
     if p.failed then return end if
     keys.add(key.stringValue)
     vals.add(val)
@@ -390,12 +394,16 @@ end function
 
 /// Parses value for the LLM JSON workflow.
 /// @param p p value consumed by this operation.
-function parseValue(p)
+function parseValue(p, depth = 0)
+  if depth > 64 then
+    setError(p, "JSON nesting exceeds 64 levels")
+    return
+  end if
   skipWhitespace(p)
   ch = peek(p)
   if ch == "\"" then return parseStringValue(p) end if
-  if ch == "{" then return parseObjectValue(p) end if
-  if ch == "[" then return parseArrayValue(p) end if
+  if ch == "{" then return parseObjectValue(p, depth) end if
+  if ch == "[" then return parseArrayValue(p, depth) end if
   if ch == "-" or isDigit(ch) then return parseNumberValue(p) end if
   if matchLiteral(p, "true") then return bool(true) end if
   if matchLiteral(p, "false") then return bool(false) end if
@@ -527,6 +535,7 @@ function quote(value)
   if typeof(value) != "string" then return error(9100, "quote: expected string") end if
   output = sb.StringBuilder.new()
   output.appendString("\"")
+  data = bytes(value)
   if len(value) > 0 then
   for i = 0 to len(value) - 1
     ch = value[i]
@@ -535,6 +544,9 @@ function quote(value)
     else if ch == "\n" then output.appendString("\\n")
     else if ch == "\r" then output.appendString("\\r")
     else if ch == "\t" then output.appendString("\\t")
+    else if data[i] < 32 then
+      hex = "0123456789abcdef"
+      output.appendString("\\u00" + hex[data[i] >> 4] + hex[data[i] & 15])
     else output.appendString(ch)
     end if
   end for

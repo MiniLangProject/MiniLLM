@@ -4,6 +4,7 @@ package std.llm_flux3
 import std.llm_generation_compute as op
 import std.llm_image_int8 as i8
 import std.llm_tokenizer as tokenizer
+import std.ds.hashmap as map
 import std.path as paths
 
 // Qwen3-VL text-only pass. Padding participates in the diffusion attention,
@@ -117,6 +118,24 @@ function _step(g, context, latents, n, width, t, target)
   op.point(g, op.AXPY, latents, n * 128, velocity, 0, 1, op.bits(target - t))
 end function
 
+function _condition(g, path, prompt)
+  denoiser = g.model
+  weights = g.resident
+  mixed = g.mma
+  g.model = op.openWeights(path)
+  g.resident = map.HashMap.new()
+  g.mma = false
+  result = try(_encode(g, prompt))
+  flushed = try(g.flush())
+  closed = try(g.model.close())
+  g.model = denoiser
+  g.resident = weights
+  g.mma = mixed
+  if typeof(flushed) == "error" then return flushed end if
+  if typeof(closed) == "error" then return closed end if
+  return result
+end function
+
 function sample(g, job, root, seed)
   names = job.model.weights
   n = job.width * job.height div 256
@@ -127,12 +146,8 @@ function sample(g, job, root, seed)
     context = g.cache.conditioning
     g.top = g.cache.top
   else
-    g.load(paths.join(root, names[1]))
-    mixed = g.mma
-    g.mma = false
-    context = _encode(g, job.prompt)
-    g.mma = mixed
-    g.load(paths.join(root, names[0]))
+    context = _condition(g, paths.join(root, names[1]), job.prompt)
+    if g.model is void then g.load(paths.join(root, names[0])) end if
     if g.cache is not void then
       g.cache.conditioning = context
       g.cache.top = g.top
