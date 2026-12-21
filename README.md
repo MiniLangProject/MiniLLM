@@ -808,7 +808,47 @@ in `std/llm_hub.ml`.
 
 ## Packages
 
-Build the CLI before packaging. The Windows package also includes the GUI.
+Download the Windows x64 setup or Linux amd64 package from
+[GitHub Releases](https://github.com/MiniLangProject/MiniLLM/releases).
+Each release includes a `SHA256SUMS.txt` file for checking downloads.
+Model weights and projectors are obtained separately.
+
+On Windows, run `MiniLLM-<version>-win-x64-setup.exe`. The installer adds
+the GUI to the Start menu and installs `MiniLLCli.exe` alongside it in
+`%LOCALAPPDATA%\Programs\MiniLLM`. It runs without administrator rights.
+Uninstall it from Windows Settings. App data under `%APPDATA%\MiniLLM`
+and downloaded model files are kept. This build uses Vulkan for GPU chat
+and also offers CPU mode. Local image and speech generation requires OpenCL.
+
+On Ubuntu 24.04 or another amd64 Debian-based distribution with glibc 2.39
+or newer, install the `.deb` and launch the CPU CLI.
+
+```bash
+sudo apt install ./minillm_1.0.0_amd64.deb
+minillm --help
+minillm --model /path/to/model.gguf --cpu
+```
+
+### Build packages
+
+Set the MiniLang compiler location as described above. To build the Windows
+setup, install Inno Setup 6. The versioned setup uses the version from `VERSION`.
+
+```powershell
+.\scripts\windows\build.ps1 -Backend Vulkan
+.\scripts\windows\build-installer.ps1
+```
+
+To build the Linux `.deb`, use an amd64 Linux environment with `dpkg-deb`
+and `readelf`.
+
+```bash
+MLLM_BACKEND=cpu bash scripts/linux/build.sh
+bash scripts/linux/package-deb.sh
+```
+
+The existing portable package commands use binaries built with the selected
+backend.
 
 ```powershell
 .\scripts\windows\package.ps1
@@ -821,8 +861,7 @@ MLLM_BACKEND=cuda bash scripts/linux/package.sh    # CUDA build
 MLLM_BACKEND=opencl bash scripts/linux/package.sh  # OpenCL build
 ```
 
-Archives under `build/packages/` contain the programs and the MiniLLM license.
-Model weights and projectors are obtained separately.
+Packages under `build/packages/` contain the programs and the MiniLLM license.
 
 The chat projector handles image input and audio transcription from files.
 The MiniLang generators create images and speech from text.

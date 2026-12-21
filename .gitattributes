@@ -4,3 +4,4 @@ scripts/generators.csv text eol=lf
 *.cpp text eol=lf
 *.h text eol=lf
 *.ps1 text eol=crlf
+VERSION text eol=lf
