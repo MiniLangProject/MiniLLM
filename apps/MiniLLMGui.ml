@@ -21,6 +21,7 @@ import std.io.file as files
 import std.path as paths
 import std.llm_projects as projects
 import std.math as math
+import std.time as clock
 import std.llm_access as access
 import std.llm_modules as modules
 import std.llm_json as json
@@ -93,8 +94,7 @@ extern function CreateCompatibleBitmap(hdc as ptr, width as i32, height as i32) 
 extern function BitBlt(destination as ptr, x as i32, y as i32, width as i32, height as i32, source as ptr, sourceX as i32, sourceY as i32, operation as u32) from "gdi32.dll" returns bool
 extern function DeleteDC(hdc as ptr) from "gdi32.dll" returns bool
 extern function RedrawWindow(hwnd as ptr, rect as ptr, region as ptr, flags as u32) from "user32.dll" returns bool
-extern function MoveNativeBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
-extern function CopyNativeBytes(destination as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function MoveNativeBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 extern function DwmSetWindowAttribute(hwnd as ptr, attribute as u32, value as bytes, size as u32) from "dwmapi.dll" returns i32
 extern function GetFocus() from "user32.dll" returns ptr
 extern function GetKeyState(key as i32) from "user32.dll" returns i32
@@ -978,7 +978,7 @@ end function
 function _drawButton(pointer)
   global gSkin, gLayout, gPalette, gCatalog
   item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
+  MoveNativeBytes(nativeBytesPtr(item), pointer, 64)
   id = rawbytes.readU32LE(item, 4)
   state = rawbytes.readU32LE(item, 16)
   hwnd = _readPointer(item, 24)
@@ -1018,7 +1018,7 @@ end function
 function _drawCombo(pointer)
   global gSkin, gPalette
   item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
+  MoveNativeBytes(nativeBytesPtr(item), pointer, 64)
   index = rawbytes.readU32LE(item, 8)
   state = rawbytes.readU32LE(item, 16)
   hwnd = _readPointer(item, 24)
@@ -1043,7 +1043,7 @@ end function
 function _drawList(pointer)
   global gSkin, gPalette, gNav, gCatalog
   item = bytes(64, 0)
-  MoveNativeBytes(item, pointer, 64)
+  MoveNativeBytes(nativeBytesPtr(item), pointer, 64)
   index = rawbytes.readU32LE(item, 8)
   state = rawbytes.readU32LE(item, 16)
   hwnd = _readPointer(item, 24)
@@ -1081,9 +1081,9 @@ end function
 
 function _measureCombo(pointer)
   item = bytes(32, 0)
-  MoveNativeBytes(item, pointer, 32)
+  MoveNativeBytes(nativeBytesPtr(item), pointer, 32)
   rawbytes.writeU32LE(item, 16, 29)
-  CopyNativeBytes(pointer, item, 32)
+  MoveNativeBytes(pointer, nativeBytesPtr(item), 32)
 end function
 
 function _controlColor(hdc, child, message)
@@ -1262,7 +1262,7 @@ function _insertRtf(rtf, target = void, replaceFrom = -1)
   if target == gApp.transcriptEdit then view = _transcriptView() end if
   data = bytes(rtf)
   terminated = bytes(len(data) + 1, 0)
-  CopyNativeBytes(nativeBytesPtr(terminated), data, len(data))
+  MoveNativeBytes(nativeBytesPtr(terminated), nativeBytesPtr(data), len(data))
   options = bytes(8, 0)
   rawbytes.writeU32LE(options, 0, 2)
   rawbytes.writeU32LE(options, 4, 65001)
@@ -2810,9 +2810,9 @@ function _refreshModuleList()
       for j = 0 to len(module.tools) - 1
         tool = module.tools[j]
         state = "Aus"
-        if policy.allowsModule(module.id) and policy.allows(tool.name) then state = "An" end if
+        if policy.allowsModuleTool(module.id, module.revision, tool.name) then state = "An" end if
         SendMessageTextW(gAccess.moduleList, LB_ADDSTRING, 0, state + " · " + module.name + " / " + tool.name)
-        gAccess.moduleEntries = gAccess.moduleEntries + [[module.id, tool.name]]
+        gAccess.moduleEntries = gAccess.moduleEntries + [[module.id, module.revision, tool.name]]
       end for
     end for
   end if
@@ -2827,10 +2827,8 @@ function _toggleModuleTool()
   if index < 0 or index >= len(gAccess.moduleEntries) then return error(1789, "Bitte ein Modulwerkzeug auswählen.") end if
   entry = gAccess.moduleEntries[index]
   policy = gWorkspace.activePolicy()
-  enable = not (policy.allowsModule(entry[0]) and policy.allows(entry[1]))
-  setModule = try(policy.setModule(entry[0], true))
-  if typeof(setModule) == "error" then return setModule end if
-  setTool = try(policy.setTool(entry[1], enable))
+  enable = not policy.allowsModuleTool(entry[0], entry[1], entry[2])
+  setTool = try(policy.setModuleTool(entry[0], entry[1], entry[2], enable))
   if typeof(setTool) == "error" then return setTool end if
   saved = try(gWorkspace.save())
   if typeof(saved) == "error" then return saved end if
@@ -3048,7 +3046,7 @@ end function
 
 function _refreshInstalled()
   global gHub
-  pathsFound = hub.installed()
+  pathsFound = try(hub.installed())
   if typeof(pathsFound) == "error" then _settingsStatus(pathsFound.message) return end if
   gHub.installedPaths = pathsFound
   SendMessageW(gHub.installedCombo, CB_RESETCONTENT, 0, 0)
@@ -3056,7 +3054,12 @@ function _refreshInstalled()
   else
     for i = 0 to len(pathsFound) - 1
       directory = paths.directoryName(pathsFound[i])
-      label = paths.fileName(directory) + " / " + paths.fileName(pathsFound[i])
+      folder = paths.fileName(directory)
+      label = folder + " / " + paths.fileName(pathsFound[i])
+      if strings.startsWith(folder, "rev-") then
+        directory = paths.directoryName(directory)
+        label = paths.fileName(directory) + " / " + paths.fileName(pathsFound[i]) + " (" + strings.substr(folder, 4, 8) + ")"
+      end if
       if paths.fileName(paths.directoryName(directory)) == "ModelScope" then label = "ModelScope · " + label end if
       SendMessageTextW(gHub.installedCombo, CB_ADDSTRING, 0, label)
     end for
@@ -3069,18 +3072,7 @@ function _selectInstalled()
   selected = SendMessageW(gHub.installedCombo, CB_GETCURSEL, 0, 0)
   if selected < 0 or selected >= len(gHub.installedPaths) then _error("Noch kein Modell installiert.") return end if
   model = gHub.installedPaths[selected]
-  projector = ""
-  folder = paths.directoryName(model)
-  names = fs.listDir(folder)
-  if typeof(names) == "array" and len(names) > 0 then
-    for i = 0 to len(names) - 1
-      lower = strings.toLowerAscii(names[i])
-      if hub.isProjector(lower) and strings.endsWith(lower, ".gguf") then
-        if projector != "" then projector = "" break end if
-        projector = paths.join(folder, names[i])
-      end if
-    end for
-  end if
+  projector = hub.installedProjector(model)
   _fillLocalProfile(model, projector)
   _settingsStatus("Modell ausgewählt. Speichere das neue Profil.")
 end function
@@ -3105,6 +3097,11 @@ function _downloadHubWorker(request)
     projector = try(hub.download(request.repo, request.projector, request.projectorRevision, request.events, request.projectorStamp, request.source))
     if typeof(projector) == "error" then
       request.events.Send(hub.HubEvent("partial", projector.message, 0, 0, model))
+      return true
+    end if
+    linked = try(hub.linkProjector(model, projector))
+    if typeof(linked) == "error" then
+      request.events.Send(hub.HubEvent("partial", linked.message, 0, 0, model))
       return true
     end if
   end if
@@ -3182,11 +3179,11 @@ function _startHubDownload()
   end if
   if projectorRevision == "" then projectorRevision = revision end if
   if projector == filename then _error("Projektor und Modell brauchen unterschiedliche Dateien.") return end if
-  modelTarget = try(hub.modelPath(repo, filename, source))
+  modelTarget = try(hub.modelPath(repo, filename, source, revision))
   if typeof(modelTarget) == "error" then _error(modelTarget.message) return end if
   projectorTarget = ""
   if projector != "" then
-    projectorTarget = try(hub.modelPath(repo, projector, source))
+    projectorTarget = try(hub.modelPath(repo, projector, source, projectorRevision))
     if typeof(projectorTarget) == "error" then _error(projectorTarget.message) return end if
   end if
   context = toNumber(strings.trim(_readText(gApp.contextEdit)))
@@ -3437,13 +3434,11 @@ function _runModuleTool(call)
   global gInference
   installed = gInference.running.modules
   policy = _toolPolicy()
-  if not policy.allows(call.name) then return error(1788, "Modulwerkzeug im Chat gesperrt.") end if
   if len(installed) > 0 then
     for i = 0 to len(installed) - 1
       module = installed[i]
       definition = module.tool(call.name)
-      if definition is not void then
-        if not policy.allowsModule(module.id) then return error(1788, "Modul im Chat gesperrt.") end if
+      if definition is not void and policy.allowsModuleTool(module.id, module.revision, call.name) then
         keys = []
         values = []
         if len(call.arguments) > 0 then
@@ -3470,7 +3465,7 @@ function _runModuleTool(call)
       end if
     end for
   end if
-  return error(1789, "Modulwerkzeug nicht installiert.")
+  return error(1789, "Modulwerkzeug ist nicht installiert oder im Chat gesperrt.")
 end function
 
 function _setupTurnTools(conversation, turn)
@@ -3512,10 +3507,10 @@ function _setupTurnTools(conversation, turn)
   if len(installed) > 0 then
     for i = 0 to len(installed) - 1
       module = installed[i]
-      if policy.allowsModule(module.id) then
+      if len(module.tools) > 0 then
         for j = 0 to len(module.tools) - 1
           spec = module.tools[j]
-          if policy.allows(spec.name) then
+          if policy.allowsModuleTool(module.id, module.revision, spec.name) then
             parameters = []
             if len(spec.parameters) > 0 then
               for k = 0 to len(spec.parameters) - 1
@@ -4077,6 +4072,11 @@ function _prepareTurn(turn, events)
   settings = turn.settings
   conversation = try(_prepareRuntime(settings, events))
   if typeof(conversation) == "error" then return conversation end if
+  if turn.mediaPath != "" and conversation.profile != "remote" then
+    if _isImageFile(turn.mediaPath) then
+      if not conversation.model.supportsVision() then return error(1785, "Der geladene Projektor unterstützt keine Bilder.") end if
+    else if not conversation.model.supportsAudio() then return error(1785, "Der geladene Projektor unterstützt kein Audio.") end if
+  end if
   conversation.settings = settings
   configured = try(conversation.session.configure(settings.timeoutMs, settings.stopSequences))
   if typeof(configured) == "error" then return configured end if
@@ -4255,7 +4255,7 @@ end function
 
 function _send(questionEndedAt = -1)
   global gApp, gWorkspace, gInference, gInstalledModules, gLiveSpeech, gLoad
-  if gApp.busy or gApp.closing or gLoad.active then return end if
+  if gApp.busy or gApp.closing or (gLoad.active and gLoad.worker is not void) then return end if
   text = strings.trim(_readText(gApp.inputEdit))
   if text == "" and gApp.mediaPath == "" and gApp.filePath == "" then return end if
   generator = _selectedGenerator()
@@ -4336,11 +4336,13 @@ function _speechPaths()
   projector = gWorkspace.asrProjectorPath
   preset = hub.asrPreset()
   if model == "" then
-    installed = try(hub.modelPath(preset.repo, preset.filename))
+    installed = try(hub.modelPath(preset.repo, preset.filename, hub.HUGGING_FACE, preset.revision))
+    if typeof(installed) != "string" or not fs.isFile(installed) then installed = try(hub.modelPath(preset.repo, preset.filename)) end if
     if typeof(installed) == "string" and fs.isFile(installed) then model = installed end if
   end if
   if projector == "" then
-    installed = try(hub.modelPath(preset.repo, preset.projector))
+    installed = try(hub.modelPath(preset.repo, preset.projector, hub.HUGGING_FACE, preset.revision))
+    if typeof(installed) != "string" or not fs.isFile(installed) then installed = try(hub.modelPath(preset.repo, preset.projector)) end if
     if typeof(installed) == "string" and fs.isFile(installed) then projector = installed end if
   end if
   return [model, projector]
@@ -5346,7 +5348,7 @@ end function
 function _startQueueSmoke()
   global gApp, gWorkspace, gInference, gSpeedLabel
   SetWindowTextW(gApp.inputEdit, "Say only the word sunrise.")
-  _send()
+  _command(ID_SEND)
   first = gWorkspace.activeChatId
   if gApp.worker is void or first == "" then return error(1785, "first turn failed to start") end if
   started = gInference.running.startedAt
@@ -5355,14 +5357,14 @@ function _startQueueSmoke()
   _updateGenerationUi(started + 220)
   if gApp.spinnerFrame < 0 or not strings.contains(spinning, "MINILLM ") or spinning == _readText(gApp.transcriptEdit) then return error(1785, "spinner did not animate beside the assistant heading") end if
   if not strings.endsWith(_readText(gSpeedLabel), "220 ms") then return error(1785, "generation timer did not advance") end if
-  _newChat()
+  _command(ID_CLEAR)
   SetWindowTextW(gApp.inputEdit, "Say only the word moonlight.")
-  _send()
+  _command(ID_SEND)
   second = gWorkspace.activeChatId
   if second == "" or second == first or gInference.pending.len() != 1 then return error(1785, "second turn did not queue") end if
-  _newChat()
+  _command(ID_CLEAR)
   SetWindowTextW(gApp.inputEdit, "Cancel this queued prompt.")
-  _send()
+  _command(ID_SEND)
   if gInference.pending.len() != 2 then return error(1785, "third turn did not queue") end if
   _stopSelectedTurn()
   if gInference.pending.len() != 1 or _readText(gApp.inputEdit) != "Cancel this queued prompt." then return error(1785, "queued cancellation lost its draft") end if
@@ -5550,7 +5552,9 @@ function _command(id)
   global gApp, gHub, gNav, gWorkspace, gLayout, gAccess, gInstalledModules, gProfiles, gProfileUi
   global gSpeechInput, gLoad, gChatModelIds
   if id == 0 then return end if
-  if gLoad.active and not (id == ID_STOP and gLoad.worker is void) and id != ID_DRAWER and id != ID_DRAWER_CLOSE and id != ID_RESOURCES_TAB and id != ID_GENERAL_TAB and id != ID_MODEL_TAB and id != ID_TUNING_TAB and id != ID_HUB_TAB and id != ID_RIGHTS_TAB then return end if
+  // The progress view of a running turn still allows other chats to queue work.
+  turnCommand = gLoad.worker is void and (id == ID_STOP or id == ID_SEND or id == ID_CLEAR or id == ID_CHAT_LIST or id == ID_PROJECT_LIST)
+  if gLoad.active and not turnCommand and id != ID_DRAWER and id != ID_DRAWER_CLOSE and id != ID_RESOURCES_TAB and id != ID_GENERAL_TAB and id != ID_MODEL_TAB and id != ID_TUNING_TAB and id != ID_HUB_TAB and id != ID_RIGHTS_TAB then return end if
   if id == ID_DICTATE or id == ID_VOICE_CHAT then
     result = void
     if not _speechActive() then result = try(_startSpeech(id == ID_VOICE_CHAT))
@@ -5840,7 +5844,7 @@ function _wndproc(hwnd, message, wParam, lParam)
   if message == WM_ERASEBKGND then return 1 end if
   if message == WM_DRAWITEM then
     kind = bytes(4, 0)
-    MoveNativeBytes(kind, lParam, 4)
+    MoveNativeBytes(nativeBytesPtr(kind), lParam, 4)
     if rawbytes.readU32LE(kind, 0) == 3 then _drawCombo(lParam)
     else if rawbytes.readU32LE(kind, 0) == 2 then _drawList(lParam)
     else _drawButton(lParam) end if
@@ -6220,7 +6224,8 @@ function main(args)
       if smokeMediaPath != "" and len(gAccess.moduleEntries) > 0 then
         SendMessageW(gAccess.moduleList, LB_SETCURSEL, 0, 0)
         _command(ID_MODULE_TOGGLE)
-        moduleGranted = gWorkspace.activePolicy().allowsModule("text_stats") and gWorkspace.activePolicy().allows("module_text_stats_analyze")
+        entry = gAccess.moduleEntries[0]
+        moduleGranted = gWorkspace.activePolicy().allowsModuleTool(entry[0], entry[1], entry[2])
       end if
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)

@@ -6,6 +6,7 @@ import std.string as strings
 
 struct StreamFixture
   profile
+  settings
   parts
   index
 
@@ -22,8 +23,8 @@ struct StreamFixture
 end struct
 
 function checkStreamText(parts, expected)
-  fixture = StreamFixture("chatml", parts, 0)
-  agent = chat.Agent(fixture, "generating", 0, 0, "", 0, void, 0, void, void)
+  fixture = StreamFixture("chatml", cfg.Settings.defaults("fixture.gguf"), parts, 0)
+  agent = chat.Agent(fixture, "generating", void, 0, "", 0, void, 0, void, void)
   text = ""
   while true
     event = agent.nextEvent()

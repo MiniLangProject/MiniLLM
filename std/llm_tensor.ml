@@ -11,7 +11,7 @@ const CPU_TILE_VALUES = 1048576
 const CPU_GC_HEADROOM = 268435456
 
 #if TARGET_OS == "windows"
-extern function _copyFloatBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copyFloatBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 #else
 extern function _copyFloatBytes(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
 #endif

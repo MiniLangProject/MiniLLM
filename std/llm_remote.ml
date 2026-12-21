@@ -25,7 +25,7 @@ extern function WideCharToMultiByte(codePage as u32, flags as u32, text as wstr,
 extern function CryptProtectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
 extern function CryptUnprotectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
 extern function LocalFree(memory as ptr) from "kernel32.dll" returns ptr
-extern function CopyRemoteBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function CopyRemoteBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 
 const DPAPI_NO_UI = 1
 const SECURE_REQUEST = 0x00800000
@@ -60,7 +60,7 @@ function _takeBlob(blob)
   size = raw.readU32LE(blob, 0)
   pointer = raw.readU32LE(blob, 8) | (raw.readU32LE(blob, 12) << 32)
   content = bytes(size)
-  CopyRemoteBytes(content, pointer, size)
+  CopyRemoteBytes(nativeBytesPtr(content), pointer, size)
   LocalFree(pointer)
   return content
 end function

@@ -13,6 +13,9 @@ import std.llm_loaders as loaders
 import std.llm_json as json
 import std.ds.list as lists
 import std.math as math
+import std.crypto as crypto
+import std.encoding.hex as hex
+import std.uuid as uuid
 
 extern function WinHttpOpen(agent as wstr, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" returns ptr
 extern function WinHttpConnect(session as ptr, server as wstr, port as u32, reserved as u32) from "winhttp.dll" returns ptr
@@ -185,15 +188,20 @@ function _validate(repo, filename, revision)
   return true
 end function
 
-function modelPath(repo, filename, source = HUGGING_FACE)
+function modelPath(repo, filename, source = HUGGING_FACE, revision = "")
   if not _validSource(source) then return _bad("Unbekannte Modellquelle.") end if
   valid = try(_validate(repo, filename, "main"))
+  if revision != "" and not _safeSegment(revision) then return _bad("Ungültige Modellrevision.") end if
   if typeof(valid) == "error" then return valid end if
   models = try(modelsDirectory())
   if typeof(models) == "error" then return models end if
   if source == MODEL_SCOPE then models = path.join(models, "ModelScope") end if
   parts = strings.split(repo, "/")
-  return path.join(path.join(models, parts[0] + "--" + parts[1]), filename)
+  folder = path.join(models, parts[0] + "--" + parts[1])
+  if revision == "" then return path.join(folder, filename) end if
+  // Hex preserves case-sensitive remote revisions on a case-insensitive filesystem.
+  key = hex.encode(crypto.sha256(bytes(repo + "/" + revision)))
+  return path.join(path.join(folder, "rev-" + key), filename)
 end function
 
 function installed()
@@ -215,24 +223,59 @@ end function
 
 function _installedIn(models)
   folders = fs.listDir(models)
-  if typeof(folders) == "error" then return folders end if
-  result = []
-  if len(folders) > 0 then
-    for i = 0 to len(folders) - 1
-      folder = path.join(models, folders[i])
-      if fs.isDir(folder) then
-        names = fs.listDir(folder)
-        if typeof(names) == "array" and len(names) > 0 then
-          for j = 0 to len(names) - 1
-            candidate = path.join(folder, names[j])
-            lower = strings.toLowerAscii(names[j])
-            if strings.endsWith(lower, ".gguf") and not isProjector(lower) and fs.isFile(candidate) then result = result + [candidate] end if
-          end for
-        end if
-      end if
-    end for
+  result = lists.List.new()
+  for each name in folders
+    folder = path.join(models, name)
+    if fs.isDir(folder) then _listModelFiles(folder, result, true) end if
+  end for
+  return result.toArray()
+end function
+
+function _listModelFiles(folder, result, includeRevisions)
+  names = try(fs.listDir(folder))
+  if typeof(names) == "error" then return end if
+  for each name in names
+    lower = strings.toLowerAscii(name)
+    candidate = path.join(folder, name)
+    if strings.endsWith(lower, ".gguf") and not isProjector(lower) and fs.isFile(candidate) then result.add(candidate)
+    else if includeRevisions and strings.startsWith(lower, "rev-") and fs.isDir(candidate) then _listModelFiles(candidate, result, false) end if
+  end for
+end function
+
+function linkProjector(model, projector)
+  // Older caches put a model and its projector side by side. Keep the
+  // association explicit when the files come from different revisions.
+  directory = path.directoryName(model)
+  marker = model + ".projector"
+  temporary = path.join(directory, uuid.v4() + ".tmp")
+  written = try(fs.writeAllText(temporary, projector))
+  if typeof(written) == "error" then
+    if fs.exists(temporary) then fs.delete(temporary) end if
+    return written
   end if
-  return result
+  moved = try(files.atomicMove(temporary, marker, true))
+  if typeof(moved) == "error" then fs.delete(temporary) end if
+  return moved
+end function
+
+function installedProjector(model)
+  marker = model + ".projector"
+  if fs.isFile(marker) then
+    linked = try(files.readAllText(marker, 32768))
+    if typeof(linked) == "string" and fs.isFile(linked) then return linked end if
+  end if
+  folder = path.directoryName(model)
+  names = try(fs.listDir(folder))
+  if typeof(names) == "error" then return "" end if
+  projector = ""
+  for each name in names
+    candidate = path.join(folder, name)
+    if isProjector(name) and strings.endsWith(strings.toLowerAscii(name), ".gguf") and fs.isFile(candidate) then
+      if projector != "" then return "" end if
+      projector = candidate
+    end if
+  end for
+  return projector
 end function
 
 function _cleanup(state)
@@ -513,7 +556,7 @@ end function
 
 function _inspectFile(repo, filename, revision, source)
   valid = _validate(repo, filename, revision)
-  target = modelPath(repo, filename, source)
+  target = modelPath(repo, filename, source, revision)
   if fs.isFile(target) then
     header = gguf.open(target)
     closed = header.close()
@@ -565,7 +608,7 @@ end function
 function download(repo, filename, revision, events, expected = void, source = HUGGING_FACE)
   valid = try(_validate(repo, filename, revision))
   if typeof(valid) == "error" then return valid end if
-  target = try(modelPath(repo, filename, source))
+  target = try(modelPath(repo, filename, source, revision))
   if typeof(target) == "error" then return target end if
   if fs.isFile(target) then
     size = fs.fileSize(target)
@@ -579,15 +622,17 @@ function download(repo, filename, revision, events, expected = void, source = HU
     if typeof(prepared) == "error" then return prepared end if
   end if
   folder = path.directoryName(target)
+  created = try(files.createDirectory(path.directoryName(folder)))
+  if typeof(created) == "error" then return created end if
   created = try(files.createDirectory(folder))
   if typeof(created) == "error" then return created end if
-  state = DownloadState(0, 0, 0, void, target + ".part")
-  if fs.exists(state.partialPath) then fs.delete(state.partialPath) end if
+  transfer = uuid.v4()
+  state = DownloadState(0, 0, 0, void, path.join(folder, transfer + ".part"))
   status = try(_request(state, repo, filename, revision, false, source))
   if typeof(status) == "error" then return _fail(state, status.message) end if
   total = _contentLength(state.request)
   if not _matchesStamp(expected, total, _header(state.request, WINHTTP_QUERY_ETAG)) then return _fail(state, FILE_CHANGED) end if
-  state.file = files.createNew(state.partialPath)
+  state.file = try(files.createNew(state.partialPath))
   if typeof(state.file) == "error" then state.file = void return _fail(state, "Temporäre Modelldatei konnte nicht angelegt werden.") end if
   received = bytes(4, 0)
   chunk = bytes(65536, 0)
@@ -616,7 +661,10 @@ function download(repo, filename, revision, events, expected = void, source = HU
   flushed = state.file.flush()
   if typeof(flushed) == "error" then return _fail(state, "Modelldatei konnte nicht gesichert werden.") end if
   _cleanup(state)
-  moved = files.atomicMove(state.partialPath, target, false)
-  if typeof(moved) == "error" then return _fail(state, "Modelldatei konnte nicht fertiggestellt werden.") end if
+  moved = try(files.atomicMove(state.partialPath, target, false))
+  if typeof(moved) == "error" then
+    if fs.isFile(target) and fs.fileSize(target) == done then fs.delete(state.partialPath) return target end if
+    return _fail(state, "Modelldatei konnte nicht fertiggestellt werden.")
+  end if
   return target
 end function

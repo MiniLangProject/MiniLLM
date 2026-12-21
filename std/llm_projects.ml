@@ -11,13 +11,20 @@ import std.path as paths
 import std.string as strings
 import std.llm_access as access
 import std.ds.list as lists
+import std.ds.hashmap as hashmap
+import std.bytes as rawbytes
 
 extern function _projectOpen(path as wstr, access as u32, sharing as u32, security as ptr, creation as u32, flags as u32, template as ptr) from "kernel32.dll" symbol "CreateFileW" returns ptr
 extern function _projectFinalPath(handle as ptr, output as bytes, capacity as u32, flags as u32) from "kernel32.dll" symbol "GetFinalPathNameByHandleW" returns u32
 extern function _projectClose(handle as ptr) from "kernel32.dll" symbol "CloseHandle" returns bool
 
+extern function GetFileAttributesExW(path as wstr, infoLevel as i32, info as bytes) from "kernel32.dll" returns bool
+
 const PROJECT_ERROR = 1787
 const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+const SEARCH_CACHE_BYTES = 33554432
+const SEARCH_CACHE_CHATS = 256
 
 struct Project
   id
@@ -42,6 +49,17 @@ function _savedDuration(item, key)
   return -1
 end function
 
+struct SearchMessage
+  content
+  folded
+end struct
+
+struct SearchEntry
+  stamp
+  messages
+  size
+end struct
+
 struct Workspace
   root
   projects
@@ -57,13 +75,15 @@ struct Workspace
   asrEngine
   asrModelPath
   asrProjectorPath
+  searchCache
+  searchCacheBytes
 
   static function load()
     root = try(hub.appDirectory())
     if typeof(root) == "error" then return root end if
     prepared = try(_prepare(root))
     if typeof(prepared) == "error" then return prepared end if
-    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true, "1", false, false, "qwen3asr", "", "")
+    workspace = Workspace(root, [], [], "", "", "dark", access.Policy.defaults(), true, "1", false, false, "qwen3asr", "", "", hashmap.HashMap.new(), 0)
     location = paths.join(root, "workspace.json")
     if not fs.isFile(location) then return workspace end if
     source = try(files.readAllText(location, 1000000))
@@ -321,41 +341,65 @@ struct Workspace
     needle = strings.toLowerAscii(query)
     output = ""
     matches = 0
-    chats = this.chats
-    if len(chats) > 0 then
-      for i = 0 to len(chats) - 1
-        record = chats[i]
+    if len(this.chats) > 0 then
+      for i = 0 to len(this.chats) - 1
+        record = this.chats[i]
         if record.projectId == projectId and record.id != excludeChatId then
           location = this.chatPath(record.id)
-          if typeof(location) == "string" and fs.isFile(location) then
-            source = files.readAllText(location, 10000000)
-            if typeof(source) == "string" then
-              document = json.parse(source)
-              if typeof(document) != "error" then
-                messages = json.get(document, "messages")
-                if messages is not void and messages.kind == "array" and len(messages.arrayItems) > 0 then
-                  for j = 0 to len(messages.arrayItems) - 1
-                    content = json.asString(json.get(messages.arrayItems[j], "content"), "")
-                    position = strings.indexOf(strings.toLowerAscii(content), needle, 0)
-                    if needle == "" or position >= 0 then
-                      start = position - 80
-                      if start < 0 then start = 0 end if
-                      count = len(content) - start
-                      if count > 260 then count = 260 end if
-                      output = output + record.title + " [" + record.id + "]: " + strings.substr(content, start, count) + "\n"
-                      matches = matches + 1
-                      if matches >= 8 or len(output) > 4000 then return output end if
-                    end if
-                  end for
-                end if
-              end if
+          if typeof(location) != "string" then continue end if
+          messages = this.searchMessages(location)
+          if len(messages) == 0 then continue end if
+          for j = 0 to len(messages) - 1
+            message = messages[j]
+            position = strings.indexOf(message.folded, needle, 0)
+            if needle == "" or position >= 0 then
+              start = position - 80
+              if start < 0 then start = 0 end if
+              count = len(message.content) - start
+              if count > 260 then count = 260 end if
+              output = output + record.title + " [" + record.id + "]: " + strings.substr(message.content, start, count) + "\n"
+              matches = matches + 1
+              if matches >= 8 or len(output) > 4000 then return output end if
             end if
-          end if
+          end for
         end if
       end for
     end if
     if output == "" then return "Keine passenden Projektchats gefunden." end if
     return output
+  end function
+
+  function searchMessages(location)
+    stamp = _searchStamp(location)
+    previous = this.searchCache.get(location)
+    if previous is SearchEntry then
+      if stamp != "" and previous.stamp == stamp then return previous.messages end if
+      this.searchCacheBytes = this.searchCacheBytes - previous.size
+      this.searchCache.remove(location)
+    end if
+    if stamp == "" then return [] end if
+    source = try(files.readAllText(location, 10000000))
+    if typeof(source) == "error" then return [] end if
+    document = try(json.parse(source))
+    if typeof(document) == "error" then return [] end if
+    entries = json.get(document, "messages")
+    if entries is void or entries.kind != "array" then return [] end if
+    messages = lists.List.withCapacity(len(entries.arrayItems))
+    size = 0
+    if len(entries.arrayItems) > 0 then
+      for i = 0 to len(entries.arrayItems) - 1
+        content = json.asString(json.get(entries.arrayItems[i], "content"), "")
+        messages.add(SearchMessage(content, strings.toLowerAscii(content)))
+        size = size + 2 * len(content) + 128
+      end for
+    end if
+    result = messages.toArray()
+    // Keep a bounded cache without evicting useful entries on every scan of a large project.
+    if this.searchCache.size < SEARCH_CACHE_CHATS and this.searchCacheBytes + size <= SEARCH_CACHE_BYTES and _searchStamp(location) == stamp then
+      this.searchCache.set(location, SearchEntry(stamp, result, size))
+      this.searchCacheBytes = this.searchCacheBytes + size
+    end if
+    return result
   end function
 
   function fileInProject(projectId, relative)
@@ -424,6 +468,13 @@ end struct
 
 function _bad(message)
   return error(PROJECT_ERROR, message)
+end function
+
+function _searchStamp(location)
+  info = bytes(36, 0)
+  if not GetFileAttributesExW(location, 0, info) or (info[0] & 16) != 0 then return "" end if
+  // Use creation and last-write FILETIMEs plus size. Access time changes on reads.
+  return str(rawbytes.readU32LE(info, 4)) + ":" + str(rawbytes.readU32LE(info, 8)) + ":" + str(rawbytes.readU32LE(info, 20)) + ":" + str(rawbytes.readU32LE(info, 24)) + ":" + str(rawbytes.readU32LE(info, 28)) + ":" + str(rawbytes.readU32LE(info, 32))
 end function
 
 function _prepare(root)

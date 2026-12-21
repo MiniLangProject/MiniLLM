@@ -45,6 +45,12 @@ function main(args)
   fs.writeAllText(location, "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Projekt Alpha\",\"mediaPaths\":[]}]}")
   found = workspace.searchChats(project.id, "Alpha", "")
   if typeof(found) == "error" or not strings.contains(found, "Projekt Alpha") then return 1 end if
+  foundAgain = workspace.searchChats(project.id, "alpha", "")
+  if foundAgain != found or workspace.searchCache.size != 1 then return error(1787, "search results were not cached") end if
+  fs.writeAllText(location, "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Projekt Beta geändert\",\"mediaPaths\":[]}]}")
+  updated = workspace.searchChats(project.id, "Beta", "")
+  if not strings.contains(updated, "Projekt Beta geändert") or strings.contains(workspace.searchChats(project.id, "Alpha", ""), "Projekt Alpha") then return error(1787, "search cache did not observe a file change") end if
+  fs.writeAllText(location, "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Projekt Alpha\",\"mediaPaths\":[]}]}")
   loaded = try(projects.Workspace.load())
   if typeof(loaded) == "error" or len(loaded.projects) != 1 or len(loaded.chats) != 1 then return 1 end if
   if loaded.chats[0].lastTokensPerSecond != 37.5 or loaded.chats[0].lastGenerationMs != 2437 or loaded.chats[0].lastVoiceReplyMs != 754 then return 1 end if

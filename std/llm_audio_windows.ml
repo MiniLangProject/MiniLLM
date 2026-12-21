@@ -15,7 +15,7 @@ extern function _mfStop() from "mfplat.dll" symbol "MFShutdown" returns i32
 extern function _mediaType(result as bytes) from "mfplat.dll" symbol "MFCreateMediaType" returns i32
 extern function _reader(path as wstr, attributes as ptr, result as bytes) from "mfreadwrite.dll" symbol "MFCreateSourceReaderFromURL" returns i32
 extern function _invoke(instance as ptr, offset as u64, convention as i32, returnType as u32, count as u32, types as bytes, arguments as bytes, result as bytes) from "oleaut32.dll" symbol "DispCallFunc" returns i32
-extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copy(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 
 const AUDIO_ERROR = 1797
 const VT_I4 = 3
@@ -114,7 +114,7 @@ function _bufferData(buffer, limit)
   result = void
   if count <= limit then
     result = bytes(count)
-    if count > 0 then _copy(result, _ptr(pointer, 0), count) end if
+    if count > 0 then _copy(nativeBytesPtr(result), _ptr(pointer, 0), count) end if
   end if
   status = _call(buffer, 4, [], [], "Unlock PCM")
   if result is void then return error(AUDIO_ERROR, "audio exceeds the supported duration") end if

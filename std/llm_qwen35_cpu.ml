@@ -671,7 +671,8 @@ function _moeForwardBatch(layer, model, hidden, epsilon, pool)
   end for
 end function
 
-function readModel(file, key = "qwen35")
+function readModel(file, architecture = "qwen35")
+  key = architecture + "."
   vocab = tokenizer.load(file)
   template = file.scalar("tokenizer.chat_template", "")
   width = cpu.positiveInteger(file, key + "embedding_length", 16384, 0)

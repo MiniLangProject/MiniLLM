@@ -5,7 +5,8 @@ supports [local image and speech generation](#local-image-and-speech-generation)
 Building MiniLLM requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
 checkout. On Windows, point to that checkout with `MINILANG_HOME` or
 `-CompilerRoot`. The build script assembles the MiniLang standard library and
-the MiniLLM modules under `build/imports/`, a Git-ignored directory.
+the MiniLLM modules under `build/imports/`, a Git-ignored directory. The JSON
+reader uses `std.json` from the compiler checkout.
 
 | Directory | Contents |
 | --- | --- |
@@ -174,11 +175,15 @@ manifest and MiniLang source.
 
 Module executables inherit the current Windows user's permissions. Chat
 permissions control which tools the model can call. Install modules from
-sources you trust.
+sources you trust. Grants apply to a particular installed revision and tool.
+Approve tools again after reinstalling their module or upgrading from older,
+unversioned grants.
 
 The built-in downloader supports publicly accessible Hugging Face repositories.
 For protected repositories, download through an authorized Hugging Face session
-and open the GGUF file from disk.
+and open the GGUF file from disk. Downloads are cached by source, repository,
+and revision. Models downloaded by older versions remain visible in the list
+of installed models.
 
 Pass a model path at startup to load it immediately. Press Enter to send a
 message and Shift+Enter to insert a line break. The settings drawer also
@@ -630,7 +635,9 @@ For streaming chat, call `Chat.beginStream(text)` or
 call `Agent.beginStream(text)` or `beginMediaStream(text, paths)`, followed by
 `nextEvent()`. Events are `text`, `tool_call`, `tool_result`, and `done`. The
 handler runs on the `nextEvent()` call after `tool_call`. You can cancel with
-`Agent.cancelStream()` before that call.
+`Agent.cancelStream()` before that call. Rejected and cancelled turns restore
+the previous conversation and summary. Tool handlers that already ran retain
+their external effects, including written files.
 
 `Chat.save(path)` atomically writes a completed chat to JSON.
 `Chat.load(settings, path)` restores it. Use `Chat.restore(path)` to load
@@ -646,7 +653,9 @@ The low-level `std.llm` API provides `Model.open`, `attachProjector`,
 `lastReusedTokens`, `configure(timeoutMs, stopSequences)`, `stats()`, and
 `close`. Statistics include prompt, output, and reused token counts, elapsed
 time, time to first token, and the finish reason. Close sessions before
-closing their model.
+closing their model. The deadline covers tokenization, media preprocessing,
+prefill, and generation. A GPU operation already in flight can finish before
+an interruption takes effect.
 
 ## Settings and tuning
 
@@ -808,6 +817,8 @@ Build the CLI before packaging. The Windows package also includes the GUI.
 ```bash
 bash scripts/linux/package.sh                 # CPU build
 MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan build
+MLLM_BACKEND=cuda bash scripts/linux/package.sh    # CUDA build
+MLLM_BACKEND=opencl bash scripts/linux/package.sh  # OpenCL build
 ```
 
 Archives under `build/packages/` contain the programs and the MiniLLM license.

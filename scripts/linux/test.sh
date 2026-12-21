@@ -28,6 +28,7 @@ run_test() {
   "$output/$test_name" "$@"
 }
 
+run_test llm_json_roundtrip
 run_test llm_cpu_batch_smoke
 run_test llm_generation_smoke
 if [[ "${MLLM_TEST_PLAYBACK:-0}" == 1 ]]; then

@@ -11,6 +11,7 @@ import std.llm_json as json
 import std.llm_tokenizer as bpe
 import std.llm_generation_media as generatedMedia
 import std.time as clock
+import std.math as math
 
 const LM = "model_weights/model.language_model."
 const MTP = "model_weights/audio_decoder_mtp"

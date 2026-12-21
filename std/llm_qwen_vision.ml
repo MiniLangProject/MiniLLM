@@ -86,6 +86,10 @@ struct Projector
   maximum
 
   function encode(path)
+    return this.encodeForPrompt(path, 0)
+  end function
+
+  function encodeForPrompt(path, deadline)
     image = images.load(path, this.maximum, this.patchSize * 2)
     cols = image.width div this.patchSize
     rows = image.height div this.patchSize
@@ -94,6 +98,7 @@ struct Projector
     position = array(patches)
     index = 0
     for groupY = 0 to (rows div 2) - 1
+      if cpu.prefillInterrupted(deadline) then return end if
       for groupX = 0 to (cols div 2) - 1
         for dy = 0 to 1
           for dx = 0 to 1
@@ -116,10 +121,12 @@ struct Projector
     headWidth = this.width div this.heads
     phase = _rotations(position, headWidth)
     for each layer in this.blocks
+      if cpu.prefillInterrupted(deadline) then return end if
       evaluated = _block(layer, states, phase, this.heads, headWidth, this.width)
     end for
     projected = array(patches div 4)
     for group = 0 to len(projected) - 1
+      if cpu.prefillInterrupted(deadline) then return end if
       joined = array(this.width * 4)
       for j = 0 to 3
         normalized = this.post.apply(states[group * 4 + j])

@@ -37,6 +37,10 @@ function _isAsr(file)
   return strings.contains(file.scalar("tokenizer.chat_template", ""), "<asr_text>")
 end function
 
+function _readQwen35(file)
+  return qwen.readModel(file, "qwen35")
+end function
+
 function _readQwen3(file)
   return qwen.readDenseModel(file, "qwen3", false)
 end function
@@ -97,7 +101,7 @@ function registered()
     Loader("mistral3", "Mistral 3", void, _readMistral, graph, false, "", "", "", "", "", void),
     Loader("qwen3", "Qwen3", void, _readQwen3, graph, false, "", "", "", "", "", void),
     Loader("gpt-oss", "OpenAI gpt-oss", void, oss.readModel, graph, false, "", "", "", "", "", void),
-    Loader("qwen35", "Qwen3.5", void, qwen.readModel, graph, true, "image", "clip.projector_type", "clip.has_vision_encoder", "qwen3vl_merger", "clip.vision.projection_dim", image),
+    Loader("qwen35", "Qwen3.5", void, _readQwen35, graph, true, "image", "clip.projector_type", "clip.has_vision_encoder", "qwen3vl_merger", "clip.vision.projection_dim", image),
     Loader("qwen3vl", "Qwen3 ASR", _isAsr, _readAsr, graph, false, "audio", "clip.audio.projector_type", "clip.has_audio_encoder", "qwen3a", "clip.audio.projection_dim", audio),
     Loader("qwen3vlmoe", "Qwen3-VL MoE", void, _readQwen3VlMoe, void, false, "", "", "", "", "", void),
     Loader("qwen3next", "Qwen3 Next", void, _readQwen3Next, void, true, "", "", "", "", "", void),

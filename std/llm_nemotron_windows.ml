@@ -12,7 +12,7 @@ extern function _load(path as wstr, file as ptr, flags as u32) from "kernel32.dl
 extern function _free(module as ptr) from "kernel32.dll" symbol "FreeLibrary" returns bool
 extern function _symbol(module as ptr, name as cstr) from "kernel32.dll" symbol "GetProcAddress" returns ptr
 extern function _length(text as ptr) from "kernel32.dll" symbol "lstrlenA" returns i32
-extern function _copy(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns ptr
+extern function _copy(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 extern function _invoke(instance as ptr, address as u64, convention as i32, returnType as u32, count as u32, types as bytes, arguments as bytes, result as bytes) from "oleaut32.dll" symbol "DispCallFunc" returns i32
 
 const NEMOTRON_ERROR = 1797
@@ -47,7 +47,7 @@ function _text(pointer)
   length = _length(pointer)
   if length <= 0 then return "" end if
   data = bytes(length)
-  _copy(data, pointer, length)
+  _copy(nativeBytesPtr(data), pointer, length)
   return raw.decodeUtf8(data)
 end function
 
@@ -176,7 +176,7 @@ struct Stream
     result = _call(exports.get("GetOnlineStreamResult"), signature, arguments, VT_UI8)
     if result == 0 then return error(NEMOTRON_ERROR, "sherpa-onnx lieferte kein Transkript.") end if
     textPointer = bytes(8)
-    _copy(textPointer, result, 8)
+    _copy(nativeBytesPtr(textPointer), result, 8)
     value = try(_text(_pointer(textPointer, 0)))
     _call(exports.get("DestroyOnlineRecognizerResult"), [VT_UI8], [result], VT_EMPTY)
     if typeof(value) == "error" then return value end if

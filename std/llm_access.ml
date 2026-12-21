@@ -186,6 +186,36 @@ struct Policy
     return true
   end function
 
+  function allowsModuleTool(id, revision, tool)
+    grant = id + ":" + revision + ":" + tool
+    if len(this.modules) > 0 then
+      for i = 0 to len(this.modules) - 1
+        if this.modules[i] == grant then return true end if
+      end for
+    end if
+    return false
+  end function
+
+  function setModuleTool(id, revision, tool, enabled)
+    if not _identifier(id) or (revision != "legacy" and not uuid.isValid(revision)) or not _identifier(tool) or not strings.startsWith(tool, "module_" + id + "_") or typeof(enabled) != "bool" then return _bad("Ungültiges Modulwerkzeugrecht.") end if
+    prefix = id + ":"
+    revisionPrefix = prefix + revision + ":"
+    grant = revisionPrefix + tool
+    kept = []
+    if len(this.modules) > 0 then
+      for i = 0 to len(this.modules) - 1
+        existing = this.modules[i]
+        if existing != id and existing != grant and (not strings.startsWith(existing, prefix) or strings.startsWith(existing, revisionPrefix)) then kept = kept + [existing] end if
+      end for
+    end if
+    if enabled then
+      if len(kept) >= 64 then return _bad("Höchstens 64 Modulfreigaben pro Chat.") end if
+      kept = kept + [grant]
+    end if
+    this.modules = kept
+    return true
+  end function
+
   function resolveFolderFile(index, relative, writing)
     if typeof(index) != "int" or index < 0 or index >= len(this.folders) then return _bad("Freigabeordner nicht gefunden.") end if
     grant = this.folders[index]
@@ -321,7 +351,11 @@ struct Policy
         for i = 0 to len(modules.arrayItems) - 1
           item = modules.arrayItems[i]
           if item.kind != "string" then return _bad("Modulrecht ist ungültig.") end if
-          enabled = try(policy.setModule(item.stringValue, true))
+          parts = strings.split(item.stringValue, ":")
+          enabled = void
+          if len(parts) == 1 then enabled = try(policy.setModule(item.stringValue, true))
+          else if len(parts) == 3 then enabled = try(policy.setModuleTool(parts[0], parts[1], parts[2], true))
+          else return _bad("Modulrecht ist ungültig.") end if
           if typeof(enabled) == "error" then return enabled end if
         end for
       end if
