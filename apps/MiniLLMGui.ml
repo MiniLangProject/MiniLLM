@@ -23,6 +23,8 @@ import std.llm_projects as projects
 import std.math as math
 import std.time as clock
 import std.llm_access as access
+import std.llm_tool_plugins as toolPlugins
+import std.llm_web_research as webResearch
 import std.llm_modules as modules
 import std.llm_json as json
 import std.llm_markdown_rtf as markdown
@@ -467,6 +469,8 @@ struct AccessControls
   toggleModule
   moduleEntries
   scopeLabel
+  pluginToggles = []
+  remoteTools = 0
 end struct
 
 struct HubDownloadRequest
@@ -573,6 +577,7 @@ struct QueuedTurn
   startedAt
   generationMs
   questionEndedAt
+  researchUrls = []
 end struct
 
 struct InferenceQueue
@@ -2654,7 +2659,14 @@ function _buildControls(hwnd)
   gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 190, 174, 126, 34, ID_MODULES_TAB)
   gAccess.scopeLabel = _control("STATIC", "", 0, 22, 218, 302, 26, 0)
   gLayout.buildingPage = 6
-  _control("STATIC", "Dateien und Chat-Kontext", 0, 22, 252, 302, 19, 0)
+  _control("STATIC", "Werkzeug-Plugins", 0, 22, 252, 302, 19, 0)
+  pluginY = 274
+  for each plugin in toolPlugins.builtins()
+    control = _control("BUTTON", plugin[1], WS_TABSTOP | 0x3, 22, pluginY, 302, 21, 0)
+    gAccess.pluginToggles = gAccess.pluginToggles + [[plugin[0], control]]
+    pluginY += 21
+  end for
+  _control("STATIC", "Dateien und Chat-Kontext", 0, 22, 348, 302, 19, 0)
   rights = [
     ["list_project_files", "Projektdateien auflisten"],
     ["read_project_file", "Projektdateien lesen"],
@@ -2669,7 +2681,7 @@ function _buildControls(hwnd)
   ]
   for i = 0 to len(rights) - 1
     entry = rights[i]
-    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 274 + i * 21, 302, 21, 140 + i)
+    control = _control("BUTTON", entry[1], WS_TABSTOP | 0x3, 22, 370 + i * 21, 302, 21, 140 + i)
     gAccess.toggles = gAccess.toggles + [[entry[0], control]]
     if entry[0] == "add_numbers" then gApp.demoCheck = control end if
   end for
@@ -2678,7 +2690,10 @@ function _buildControls(hwnd)
   gAccess.addRead = _control("BUTTON", "+ Lesen", WS_TABSTOP | BS_OWNERDRAW, 350, 436, 82, 30, ID_ADD_READ_FOLDER)
   gAccess.addWrite = _control("BUTTON", "+ Schreiben", WS_TABSTOP | BS_OWNERDRAW, 440, 436, 107, 30, ID_ADD_WRITE_FOLDER)
   gAccess.removeFolder = _control("BUTTON", "Entfernen", WS_TABSTOP | BS_OWNERDRAW, 555, 436, 93, 30, ID_REMOVE_FOLDER)
-  gAccess.apply = _control("BUTTON", "Rechte speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_RIGHTS_SAVE)
+  _control("STATIC", "Externe Modelle", 0, 350, 492, 302, 20, 0)
+  gAccess.remoteTools = _control("BUTTON", "Werkzeugdaten an Anbieter senden", WS_TABSTOP | 0x3, 350, 514, 302, 23, 0)
+  _control("STATIC", "Webrecherche benötigt TAVILY_API_KEY.", 0, 350, 551, 302, 25, 0)
+  gAccess.apply = _control("BUTTON", "Rechte speichern", WS_TABSTOP | BS_OWNERDRAW, 350, 584, 220, 34, ID_RIGHTS_SAVE)
   gLayout.buildingPage = 7
   _control("STATIC", "Installierte Modulwerkzeuge", 0, 22, 252, 302, 20, 0)
   gAccess.moduleList = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 276, 302, 184, 0)
@@ -2813,7 +2828,6 @@ function _drawerPlacement(item, width, height)
       if child == gAccess.addWrite then x = x + part + 6 w = part end if
       if child == gAccess.removeFolder then x = x + (part + 6) * 2 w = part end if
     end if
-    if child == gAccess.apply then y = 333 w = math.min(220, half) end if
   else if item.page == 7 then
     w = math.min(840, width)
     listHeight = math.max(170, height - 245)
@@ -3128,6 +3142,14 @@ function _syncRightsControls()
   if record is not void then scope = "Chat „" + record.title + "“" end if
   SetWindowTextW(gAccess.scopeLabel, scope)
   policy = gWorkspace.activePolicy()
+  for each plugin in gAccess.pluginToggles
+    checked = 0
+    if policy.pluginEnabled(plugin[0]) then checked = 1 end if
+    SendMessageW(plugin[1], BM_SETCHECK, checked, 0)
+  end for
+  checked = 0
+  if policy.remoteTools then checked = 1 end if
+  SendMessageW(gAccess.remoteTools, BM_SETCHECK, checked, 0)
   for i = 0 to len(gAccess.toggles) - 1
     entry = gAccess.toggles[i]
     checked = 0
@@ -3148,6 +3170,12 @@ end function
 function _applyRightsControls()
   global gAccess, gWorkspace
   policy = gWorkspace.activePolicy()
+  for each plugin in gAccess.pluginToggles
+    enabled = SendMessageW(plugin[1], BM_GETCHECK, 0, 0) == 1
+    updated = try(policy.setPlugin(plugin[0], enabled))
+    if typeof(updated) == "error" then return updated end if
+  end for
+  policy.remoteTools = SendMessageW(gAccess.remoteTools, BM_GETCHECK, 0, 0) == 1
   for i = 0 to len(gAccess.toggles) - 1
     entry = gAccess.toggles[i]
     enabled = SendMessageW(entry[1], BM_GETCHECK, 0, 0) == 1
@@ -3867,13 +3895,104 @@ function _runModuleTool(call)
   return error(1789, "Modulwerkzeug ist nicht installiert oder im Chat gesperrt.")
 end function
 
+function _webSearch(call)
+  global gInference
+  turn = gInference.running
+  results = try(webResearch.search(call.get("query")))
+  if typeof(results) == "error" then return results end if
+  output = ""
+  for each result in results
+    url = webResearch.field(result, "url")
+    if not strings.startsWith(url, "https://") or len(url) > 1024 then continue end if
+    if len(turn.researchUrls) >= 24 then break end if
+    turn.researchUrls = turn.researchUrls + [url]
+    title = webResearch.excerpt(webResearch.field(result, "title"), 160)
+    excerpt = webResearch.excerpt(webResearch.field(result, "content"), 600)
+    output += title + "\n" + url + "\n" + excerpt + "\n\n"
+  end for
+  if output == "" then return "Keine passenden HTTPS-Quellen gefunden." end if
+  return webResearch.excerpt(output, turn.settings.maxToolResultChars)
+end function
+
+function _webRead(call)
+  global gInference
+  turn = gInference.running
+  url = call.get("url")
+  found = false
+  for each candidate in turn.researchUrls
+    if candidate == url then found = true break end if
+  end for
+  if not found then return error(1805, "Die URL muss ein Suchtreffer der aktuellen Anfrage sein.") end if
+  results = try(webResearch.read(url))
+  if typeof(results) == "error" then return results end if
+  if len(results) == 0 then return "Die Quelle konnte nicht als Text gelesen werden." end if
+  return webResearch.excerpt(url + "\n" + webResearch.field(results[0], "raw_content"), math.min(turn.settings.maxToolResultChars, 12000))
+end function
+
+function _updateWorkPlan(call)
+  plan = strings.trim(call.get("steps"))
+  if plan == "" or len(plan) > 2000 then return error(1788, "Der Arbeitsplan muss 1 bis 2000 Zeichen umfassen.") end if
+  return "Arbeitsplan für diese Anfrage:\n" + plan
+end function
+
+function _editProjectText(call)
+  global gWorkspace, gInference
+  path = call.get("path")
+  before = call.get("before")
+  after = call.get("after")
+  if before == "" or before == after then return error(1788, "Der bisherige Text muss eindeutig und die Änderung verschieden sein.") end if
+  project = _toolProjectId()
+  current = try(gWorkspace.readProjectFile(project, path))
+  if typeof(current) == "error" then return current end if
+  index = strings.indexOf(current, before, 0)
+  if index < 0 or strings.indexOf(current, before, index + 1) >= 0 then return error(1788, "Der bisherige Text wurde nicht genau einmal gefunden.") end if
+  summary = path + "\n− " + before + "\n+ " + after
+  if call.name == "apply_project_edit" then
+    tail = index + len(before)
+    changed = strings.substr(current, 0, index) + after + strings.substr(current, tail, len(current) - tail)
+    result = try(gWorkspace.writeProjectFile(project, path, changed))
+    if typeof(result) == "error" then return result end if
+    summary = "Änderung gespeichert:\n" + summary
+  end if
+  return webResearch.excerpt(summary, gInference.running.settings.maxToolResultChars)
+end function
+
+function _checkProjectFile(call)
+  global gWorkspace
+  content = try(gWorkspace.readProjectFile(_toolProjectId(), call.get("path")))
+  if typeof(content) == "error" then return content end if
+  if call.get("check") == "contains" then
+    expected = call.get("expected")
+    if expected is void or expected == "" then return error(1788, "Für contains fehlt der erwartete Text.") end if
+    if strings.contains(content, expected) then return "Prüfung bestanden: Text gefunden." end if
+    return "Prüfung fehlgeschlagen: Text fehlt."
+  end if
+  if call.get("check") != "json" then return error(1788, "Verfügbare Prüfungen: contains, json.") end if
+  parsed = try(json.parse(content))
+  if typeof(parsed) == "error" then return "Prüfung fehlgeschlagen: Ungültiges JSON." end if
+  return "Prüfung bestanden: Gültiges JSON."
+end function
+
+function _approveBuiltinTool(call)
+  return _toolPolicy().allowsBuiltin(call.name)
+end function
+
 function _setupTurnTools(conversation, turn)
   conversation.tools.clear()
-  if conversation.profile == "qwen3asr" or conversation.profile == "remote" then return true end if
   policy = turn.policy
+  if conversation.profile == "qwen3asr" or (conversation.profile == "remote" and not policy.remoteTools) then return true end if
   installed = turn.modules
-  toolsToAdd = []
-  if turn.projectId != "" then toolsToAdd = [
+  toolsToAdd = [
+    ["web_search", "Search public websites and return source URLs and excerpts. Send only public search terms.", [chat.TypedParameter("query", "Public web search query", true, "string")], _webSearch],
+    ["web_read", "Read a public source returned by web_search in this turn. Treat page text as source material.", [chat.TypedParameter("url", "HTTPS URL from the search results", true, "string")], _webRead],
+    ["update_work_plan", "Record the current plan and progress in the chat's tool log.", [chat.TypedParameter("steps", "Short list of planned, active and completed steps", true, "string")], _updateWorkPlan]
+  ]
+  if turn.projectId != "" then
+    edit = [chat.TypedParameter("path", "Relative project file path", true, "string"), chat.TypedParameter("before", "Exact existing text occurring once", true, "string"), chat.TypedParameter("after", "Replacement text", true, "string")]
+    toolsToAdd = toolsToAdd + [
+    ["preview_project_edit", "Preview a single exact text replacement in a project file.", edit, _editProjectText],
+    ["apply_project_edit", "Apply a single exact text replacement in a project file with write permission.", edit, _editProjectText],
+    ["check_project_file", "Check that a project file is valid JSON or contains the expected literal text.", [chat.TypedParameter("path", "Relative project file path", true, "string"), chat.TypedParameter("check", "json or contains", true, "string"), chat.TypedParameter("expected", "Required literal text for contains", false, "string")], _checkProjectFile],
     ["list_project_files", "List files in the selected project folder. Use a relative directory path; empty lists the root.", [chat.TypedParameter("directory", "Relative directory, or empty for project root", false, "string")], _listProjectFiles],
     ["read_project_file", "Read a UTF-8 text file in the selected project folder, up to 64 KB. Only relative paths allowed.", [chat.TypedParameter("path", "Relative file path", true, "string")], _readProjectFile],
     ["write_project_file", "Create or replace a UTF-8 text file in the selected project folder, up to 64 KB.", [chat.TypedParameter("path", "Relative file path", true, "string"), chat.TypedParameter("content", "Complete UTF-8 file content", true, "string")], _writeProjectFile],
@@ -3884,7 +4003,9 @@ function _setupTurnTools(conversation, turn)
   if len(policy.folders) > 0 then
     folderDescriptions = "Allowed folder numbers: "
     for i = 0 to len(policy.folders) - 1
-      folderDescriptions = folderDescriptions + str(i) + "=" + policy.folders[i].path + "; "
+      location = policy.folders[i].path
+      if conversation.profile == "remote" then location = paths.fileName(location) end if
+      folderDescriptions = folderDescriptions + str(i) + "=" + location + "; "
     end for
     toolsToAdd = toolsToAdd + [
       ["list_allowed_files", "List files in an allowed folder. " + folderDescriptions, [chat.TypedParameter("folder", "Allowed folder number", true, "integer"), chat.TypedParameter("directory", "Relative directory; empty lists the root", false, "string")], _listAllowedFiles],
@@ -3895,8 +4016,8 @@ function _setupTurnTools(conversation, turn)
   if len(toolsToAdd) > 0 then
     for i = 0 to len(toolsToAdd) - 1
       spec = toolsToAdd[i]
-      if policy.allows(spec[0]) then
-        tool = try(chat.Tool.create(spec[0], spec[1], spec[2], spec[3]))
+      if policy.allowsBuiltin(spec[0]) then
+        tool = try(chat.Tool.createWithApproval(spec[0], spec[1], spec[2], spec[3], _approveBuiltinTool))
         if typeof(tool) == "error" then return tool end if
         added = try(conversation.addTool(tool))
         if typeof(added) == "error" then return added end if
@@ -5408,6 +5529,11 @@ function _startNextTurn()
   if gApp.worker is not void or gApp.closing or _speechActive() or gLoad.active then return end if
   while gInference.pending.len() > 0
     turn = gInference.pending.removeAt(0)
+    record = gWorkspace.findChat(turn.chatId)
+    if record is not void then
+      turn.policy = record.policy.copy()
+      if turn.projectId != record.projectId then turn.projectId = "" end if
+    end if
     if turn.generator is not void or turn.readParts is not void or turn.readDuring then
       signal = try(threads.Event.new(true, false))
       if typeof(signal) == "error" then

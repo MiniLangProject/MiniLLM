@@ -292,6 +292,8 @@ struct Message
   mediaPaths
   displayContent
   filePaths
+  remoteCalls = ""
+  remoteCallId = ""
 end struct
 
 struct Parameter
@@ -315,6 +317,7 @@ end struct
 struct ToolCall
   name
   arguments
+  remoteId = ""
 
   function get(name)
     if len(this.arguments) > 0 then
@@ -581,6 +584,8 @@ struct SavedHistory
           output.appendString(",\"displayContent\":" + json.quote(message.displayContent))
         end if
         if len(message.filePaths) > 0 then output.appendString(",\"filePaths\":" + _encodePaths(message.filePaths)) end if
+        if message.remoteCalls != "" then output.appendString(",\"remoteCalls\":" + json.quote(message.remoteCalls)) end if
+        if message.remoteCallId != "" then output.appendString(",\"remoteCallId\":" + json.quote(message.remoteCallId)) end if
         output.appendString("}")
         if output.len() > 10000000 then return _bad("chat exceeds 10 MB") end if
       end for
@@ -665,7 +670,18 @@ function readHistory(path)
           end for
         end if
       end if
-      restored.add(Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths))
+      message = Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)
+      calls = json.get(item, "remoteCalls")
+      callId = json.get(item, "remoteCallId")
+      if calls is not void then
+        if role.stringValue != "assistant" or calls.kind != "string" then return _bad("invalid saved tool calls") end if
+        message.remoteCalls = calls.stringValue
+      end if
+      if callId is not void then
+        if role.stringValue != "tool" or callId.kind != "string" then return _bad("invalid saved tool result") end if
+        message.remoteCallId = callId.stringValue
+      end if
+      restored.add(message)
     end for
   end if
   return SavedHistory(modelPath.stringValue, profile.stringValue, summary.stringValue, restored.toArray())
@@ -748,7 +764,7 @@ struct Chat
 
   function addTool(tool)
     if this.closed then return _bad("chat is closed") end if
-    if this.profile == "qwen3asr" or this.profile == "remote" then return _bad("this profile does not support local tools") end if
+    if this.profile == "qwen3asr" then return _bad("this profile does not support local tools") end if
     if tool is not Tool then return _bad("expected Tool") end if
     if this.tools.len() > 0 then
       for i = 0 to this.tools.len() - 1
@@ -921,7 +937,13 @@ struct Chat
     this.streamVisible = 0
     before = this.checkpoint()
     if this.profile == "remote" then
-      started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary))
+      schemas = []
+      for each tool in this.tools.toArray()
+        schema = try(json.parse(_toolSchema(tool)))
+        if typeof(schema) == "error" then return schema end if
+        schemas = schemas + [schema]
+      end for
+      started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary, schemas))
       if typeof(started) == "error" then this.rollback(before) return started end if
       this.streaming = true
       this.streamCheckpoint = before
@@ -973,7 +995,19 @@ struct Chat
     raw = try(this.session.resultText())
     if typeof(raw) == "error" then this.cancelStream() return raw end if
     calls = []
-    if this.profile != "remote" then
+    if this.profile == "remote" then
+      remoteCalls = try(this.session.completedCalls())
+      if typeof(remoteCalls) == "error" then this.cancelStream() return remoteCalls end if
+      for each item in remoteCalls
+        if not _identifier(item.name) then this.cancelStream() return _bad("invalid remote tool name") end if
+        arguments = try(json.parse(item.arguments))
+        if typeof(arguments) == "error" or arguments.kind != "object" then this.cancelStream() return _bad("remote tool arguments must be a JSON object") end if
+        call = try(_jsonCall(item.name, arguments))
+        if typeof(call) == "error" then this.cancelStream() return call end if
+        call.remoteId = item.id
+        calls = calls + [call]
+      end for
+    else
       calls = try(_calls(raw, this.profile))
       if typeof(calls) == "error" then this.cancelStream() return calls end if
     end if
@@ -1007,8 +1041,9 @@ struct Chat
     if call is not ToolCall or not _safeToolResult(result) then return _bad("invalid tool call or text result") end if
     if len(result) > this.settings.maxToolResultChars then return _bad("tool result exceeds maxToolResultChars") end if
     if this.pendingIndex >= len(this.pendingCalls) then return _bad("no pending tool call") end if
-    if this.pendingCalls[this.pendingIndex].name != call.name then return _bad("tool result is out of order") end if
-    this.messages.add(Message("tool", result, [], result, []))
+    expected = this.pendingCalls[this.pendingIndex]
+    if expected.name != call.name or expected.remoteId != call.remoteId then return _bad("tool result is out of order") end if
+    this.messages.add(Message("tool", result, [], result, [], "", expected.remoteId))
     this.pendingIndex = this.pendingIndex + 1
     return true
   end function
@@ -1040,7 +1075,9 @@ struct Chat
   end function
 
   function rememberAssistant(raw, calls)
-    if this.profile == "harmony" then
+    if this.profile == "remote" and len(calls) > 0 then
+      this.messages.add(Message("assistant", raw, [], raw, [], this.session.callHistory()))
+    else if this.profile == "harmony" then
       visible = _visible(raw, this.profile)
       content = visible
       if len(calls) > 0 then content = raw end if

@@ -115,10 +115,18 @@ or `http://localhost:11434/v1` for a local Ollama server. Enter an API key in
 the profile or set the name of the environment variable that contains it.
 Windows DPAPI encrypts keys entered in the editor for the current Windows
 user. Remote profiles stream text and can include excerpts from attached
-text files. Images, audio, and MiniLang tools use local profiles. The chosen
-remote server receives the chat history and any excerpts included with the
-message. Turn off the token statistics option if the server doesn't accept
-streaming usage requests.
+text files. Image and audio input require a local profile. The chosen remote
+server receives the chat history and any excerpts included with the message.
+Turn off token statistics if the server doesn't accept streaming usage requests.
+
+Remote models that support function tools in streamed Chat Completions can
+also use locally executed tools. In **Tools and permissions**, enable the
+desired plugins and select **Send tool data to provider** for that chat.
+MiniLLM sends the available tool descriptions and the results of tool calls
+to the configured provider. Tool sharing is off by default. When sharing or
+a group is disabled, MiniLLM omits its saved tool calls and results from new
+remote requests. Providers that only support tools through the Responses API
+need a Chat Completions gateway that implements streaming tool calls.
 
 The model catalog searches public GGUF repositories on Hugging Face and
 ModelScope. Choose the source, sort by downloads or recent updates, then
@@ -150,9 +158,21 @@ it. Deletion requires confirmation. Select **No project** in the move menu to
 remove the project assignment. Moving a chat preserves its history and
 permissions.
 
-A project links a selected directory. Use the permissions tab to enable tools
-for the active chat. When the chat is empty, the tab sets defaults for new
-chats. By default, the agent can list and read project files, search other saved
+A project links a selected directory. Use the permissions tab to enable
+plugins for the active chat. With no chat selected, the tab sets defaults for
+new chats. Saved changes apply when the next request starts. The built-in groups are:
+
+- **Web research** searches public sources and extracts text from URLs found
+  during the current request. Set `TAVILY_API_KEY` in the GUI's environment
+  before launch. The search service receives search terms and selected source URLs.
+- **Project files and memory** provides the existing folder and chat-context
+  tools with their individual read/write permissions.
+- **Agentic project work** records work plans, previews and applies exact
+  text replacements, and checks project files for valid JSON or literal text.
+  File actions also require the corresponding project-file permissions.
+
+Existing profiles keep their project-file settings. By default, the agent can
+list and read project files, search other saved
 chats in the project, and read project memory. Enable write access separately.
 The available project tools are `list_project_files`, `read_project_file`,
 `write_project_file`, `search_project_chats`, `read_project_memory`, and

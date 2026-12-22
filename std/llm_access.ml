@@ -2,6 +2,8 @@
 // Per-chat tool permissions and bounded access to explicitly selected folders.
 package std.llm_access
 
+import std.llm_tool_plugins as plugins
+
 import std.llm_json as json
 import std.string as strings
 import std.path as paths
@@ -84,6 +86,8 @@ struct Policy
   tools
   folders
   modules
+  plugins = ["project_files"]
+  remoteTools = false
 
   static function defaults()
     return Policy(["list_project_files", "read_project_file", "search_project_chats", "read_project_memory"], [], [])
@@ -109,7 +113,7 @@ struct Policy
         modules = modules + [this.modules[i]]
       end for
     end if
-    return Policy(tools, folders, modules)
+    return Policy(tools, folders, modules, this.plugins, this.remoteTools)
   end function
 
   function allows(name)
@@ -119,6 +123,34 @@ struct Policy
       end for
     end if
     return false
+  end function
+
+  function pluginEnabled(id)
+    for each enabled in this.plugins
+      if enabled == id then return true end if
+    end for
+    return false
+  end function
+
+  function setPlugin(id, enabled)
+    if not plugins.known(id) or typeof(enabled) != "bool" then return _bad("Ungültiges Werkzeug-Plugin.") end if
+    active = []
+    for each previous in this.plugins
+      if previous != id then active = active + [previous] end if
+    end for
+    if enabled then active = active + [id] end if
+    this.plugins = active
+    return true
+  end function
+
+  function allowsBuiltin(name)
+    id = plugins.group(name)
+    if id == "" then return this.allows(name) end if
+    if not this.pluginEnabled(id) then return false end if
+    if id == plugins.FILES then return this.allows(name) end if
+    if name == "preview_project_edit" or name == "check_project_file" then return this.allowsBuiltin("read_project_file") end if
+    if name == "apply_project_edit" then return this.allowsBuiltin("read_project_file") and this.allowsBuiltin("write_project_file") end if
+    return true
   end function
 
   function setTool(name, enabled)
@@ -310,13 +342,32 @@ struct Policy
         moduleValues = moduleValues + [json.string(this.modules[i])]
       end for
     end if
-    return json.object(["tools", "folders", "modules"], [json.array(toolValues), json.array(folderValues), json.array(moduleValues)])
+    pluginValues = []
+    for each id in this.plugins
+      pluginValues = pluginValues + [json.string(id)]
+    end for
+    return json.object(["tools", "folders", "modules", "plugins", "remoteTools"], [json.array(toolValues), json.array(folderValues), json.array(moduleValues), json.array(pluginValues), json.bool(this.remoteTools)])
   end function
 
   static function fromJsonValue(value)
     if value is void then return Policy.defaults() end if
     if value.kind != "object" then return _bad("Chatrechte sind beschädigt.") end if
     policy = Policy([], [], [])
+    groups = json.get(value, "plugins")
+    if groups is not void then
+      if groups.kind != "array" or len(groups.arrayItems) > 3 then return _bad("Werkzeug-Plugin-Rechte sind beschädigt.") end if
+      policy.plugins = []
+      for each entry in groups.arrayItems
+        if entry.kind != "string" then return _bad("Werkzeug-Plugin-Recht ist ungültig.") end if
+        enabled = try(policy.setPlugin(entry.stringValue, true))
+        if typeof(enabled) == "error" then return enabled end if
+      end for
+    end if
+    remote = json.get(value, "remoteTools")
+    if remote is not void then
+      if remote.kind != "bool" then return _bad("Remote-Werkzeugrecht ist ungültig.") end if
+      policy.remoteTools = remote.boolValue
+    end if
     tools = json.get(value, "tools")
     if tools is void or tools.kind != "array" or len(tools.arrayItems) > 64 then return _bad("Werkzeugrechte sind beschädigt.") end if
     if len(tools.arrayItems) > 0 then
