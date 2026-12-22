@@ -18,10 +18,19 @@ New-Item -ItemType Directory -Force -Path $target | Out-Null
 try {
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLCli.exe') -Destination $target
   Copy-Item -LiteralPath $GuiPath -Destination (Join-Path $target 'MiniLLMGui.exe')
+  Copy-Item -LiteralPath (Join-Path $bin 'minillm_plugin_abi.dll') -Destination $target
+  $pluginTarget = Join-Path $target 'model-plugins'
+  [IO.Directory]::CreateDirectory($pluginTarget) | Out-Null
+  foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'model-plugins') -Filter '*.ml' -File) {
+    $image = Join-Path $bin "model-plugins/minillm-model-$($source.BaseName).dll"
+    Copy-Item -LiteralPath $image -Destination $pluginTarget
+  }
   Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $target 'MINILLM_LICENSE')
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/generators.csv') -Destination (Join-Path $target 'scripts')
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-generators.ps1') -Destination (Join-Path $target 'scripts/windows')
+  Copy-Item -LiteralPath (Join-Path $repo 'scripts/nemotron-assets.csv') -Destination (Join-Path $target 'scripts')
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-nemotron.ps1') -Destination (Join-Path $target 'scripts/windows')
   @'
 Place a GGUF model outside this package, then run the desktop chat:
   .\MiniLLMGui.exe C:\path\to\model.gguf

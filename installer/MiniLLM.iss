@@ -43,11 +43,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SourceDir}\MiniLLMGui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\MiniLLCli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\minillm_plugin_abi.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\model-plugins\minillm-model-*.dll"; DestDir: "{app}\model-plugins"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\generators.csv"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\windows\setup-generators.ps1"; DestDir: "{app}\scripts\windows"; Flags: ignoreversion
+Source: "..\scripts\nemotron-assets.csv"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\scripts\windows\install-nemotron.ps1"; DestDir: "{app}\scripts\windows"; Flags: ignoreversion
 
 ; Inno only uninstalls the files it installed. User settings, chat history and
 ; models downloaded after setup are kept for a later reinstall.

@@ -10,7 +10,11 @@ if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
 }
 
 $binaries = Join-Path $repo 'build/windows-x64'
-foreach ($name in @('MiniLLMGui.exe', 'MiniLLCli.exe')) {
+$files = @('MiniLLMGui.exe', 'MiniLLCli.exe', 'minillm_plugin_abi.dll')
+foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'model-plugins') -Filter '*.ml' -File) {
+  $files += "model-plugins/minillm-model-$($source.BaseName).dll"
+}
+foreach ($name in $files) {
   if (!(Test-Path -LiteralPath (Join-Path $binaries $name) -PathType Leaf)) {
     throw "Missing $name. Run scripts/windows/build.ps1 -Backend Vulkan first."
   }

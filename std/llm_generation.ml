@@ -2,11 +2,9 @@
 // Local text-to-image and text-to-speech. No chat model or projector is loaded.
 package std.llm_generation
 
+import std.llm_model_plugins as plugins
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
 import std.llm_generation_compute as compute
-import std.llm_drama3 as drama
-import std.llm_flux3 as flux
-import std.llm_sd35 as sd
 import std.llm_vae as vae
 #endif
 import std.llm_generation_media as generatedMedia
@@ -38,45 +36,19 @@ function directory()
   return paths.join(bin, "generators")
 end function
 
-struct Generator
-  key
-  name
-  extension
-  weights
-  steps
-
-  function isFlux()
-    return this.key == "flux3" or this.key == "flux3-int8"
-  end function
-
-  function usesInt8()
-    return this.key == "flux3-int8" or this.key == "sd35-int8"
-  end function
-
-  function missing(root)
-    for each name in this.weights
-      path = paths.join(root, name)
-      if not fs.isFile(path) then return path end if
-    end for
-    return ""
-  end function
-end struct
-
 function catalog()
-  sdFiles = ["sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors", "clip-merges.txt", "t5-tokenizer.json"]
-  return [
-    Generator("sd35", "Stable Diffusion 3.5 Medium", ".png", sdFiles, 28),
-    Generator("sd35-int8", "Stable Diffusion 3.5 Medium INT8", ".png", sdFiles, 28),
-    Generator("flux3", "FLUX 3 Image Klein", ".png", ["flux3-image-klein-Q4_0.gguf", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "flux2-vae.safetensors"], 16),
-    Generator("flux3-int8", "FLUX 3 Image Klein INT8", ".png", ["flux3-image-klein-Q8_0.gguf", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "flux2-vae.safetensors"], 16),
-    Generator("drama3", "Fish Audio Drama 3", ".wav", ["drama-3-backbone-8bit-experts-Q2_K.gguf"], 0)
-  ]
+  return plugins.installed().generators
 end function
 
 function find(key)
   for each model in catalog()
     if model.key == key then return model end if
   end for
+end function
+
+function speechReady()
+  model = find("drama3")
+  return model is not void and model.missing(directory()) == ""
 end function
 
 function _integer(value, low, high)
@@ -125,22 +97,17 @@ end function
 
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
 function _infer(g, job, root, seed, sink, pixelsOnly = false, progress = void)
-  if job.model.key == "drama3" then
-    if progress is not void then progress.update(5, "Audiomodell vorbereiten") end if
-    if g.model is void then g.load(paths.join(root, job.model.weights[0])) end if
-    if progress is not void then progress.update(15, "Audio erzeugen (Schätzung)") end if
-    return drama.synthesize(g, job.prompt, seed, job.cpuExpertLayers, 960, sink, job.voice, job.reservedBytes, progress)
-  end if
-  latents = 0
+  infer = job.model.infer
+  if infer is void then return _bad("The selected model plugin cannot run on this build.") end if
+  if job.model.extension == ".wav" then return infer(g, job, root, seed, sink, progress) end if
   if progress is not void then progress.update(5, "Bildmodell vorbereiten") end if
-  if job.model.isFlux() then latents = flux.sample(g, job, root, seed, progress)
-  else latents = sd.sample(g, job, root, seed, progress) end if
+  latents = infer(g, job, root, seed, sink, progress)
   data = void
   if progress is not void then progress.update(92, "Bild dekodieren") end if
   if pixelsOnly then data = vae.decodePixels(g, job, latents)
   else data = vae.decode(g, job, latents) end if
   if progress is not void then progress.update(98, "Bild fertigstellen") end if
-  if job.model.isFlux() and g.cache is not void then g.swapModel() end if
+  if job.model.recycleGraph and g.cache is not void then g.swapModel() end if
   return data
 end function
 #endif
@@ -220,8 +187,9 @@ function _generate(job, root, target, session, sink, stopSignal, pixelsOnly = fa
     g = compute.open(job.timeoutMs, capacity, true, job.model.usesInt8())
     if session is not void then
       if job.model.extension == ".png" then g.enableReuse() end if
-      if g.cache is not void or (job.model.key == "drama3" and (g.memory >= 15 * 1073741824 or job.reservedBytes >= 0)) then
-        g.keepSpeech = job.model.key == "drama3"
+      speech = job.model.extension == ".wav"
+      if g.cache is not void or (speech and (g.memory >= 15 * 1073741824 or job.reservedBytes >= 0)) then
+        g.keepSpeech = speech
         session.graph = g
         session.root = root
         session.key = job.model.key

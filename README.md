@@ -3,7 +3,7 @@
 MiniLLM is a native LLM library and chat application for MiniLang. It also
 supports [local image and speech generation](#local-image-and-speech-generation).
 Building MiniLLM requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
-checkout. On Windows, point to that checkout with `MINILANG_HOME` or
+checkout with the MiniLang 1.3.37 toolchain. On Windows, point to that checkout with `MINILANG_HOME` or
 `-CompilerRoot`. The build script assembles the MiniLang standard library and
 the MiniLLM modules under `build/imports/`, a Git-ignored directory. The JSON
 reader uses `std.json` from the compiler checkout.
@@ -12,6 +12,7 @@ reader uses `std.json` from the compiler checkout.
 | --- | --- |
 | `std/` | MiniLang modules for models, chat, agents, permissions, extensions, projects, settings, and downloads |
 | `apps/` | Windows desktop chat and terminal chat in MiniLang |
+| `model-plugins/` | Loaders, generation hooks, and model download catalogs |
 | `scripts/` | Build, launch, and test scripts for Windows and Linux |
 | `examples/` | Example configurations |
 | `modules/` | A native MiniLang agent module example |
@@ -798,13 +799,63 @@ allocate compatible system buffers retain the CPU/GPU execution path.
 
 ### Adding model loaders
 
-The GGUF preview and inference engine share the registry in
-`std/llm_loaders.ml`. To add a model family, register its GGUF architecture in
-`registered()`, provide a decoder loader, and optionally detect variants.
-Implement the same session and weight upload interfaces as the existing
-models. A loader can also provide a GPU graph and an image or audio projector.
-Reference tests for specific Hugging Face files are pinned to their revisions
-in `std/llm_hub.ml`.
+## Model plugins
+
+The Windows and Linux builds compile the sources in `model-plugins/` into
+native libraries. MiniLLM loads them from `model-plugins/` beside the
+executable. The Windows setup, Linux `.deb`, and portable packages include
+the libraries. Run `MiniLLCli --list-models` (or `minillm --list-models`
+from the `.deb`) to show the architectures, download URLs, and any plugin
+loading errors.
+
+The same registry serves the GUI catalog, GGUF preview, and inference.
+Model plugins specify the architecture and any GGUF variant checks, decoder
+and projector hooks, and reference downloads. Image and speech plugins supply
+their generation or transcription hooks and asset lists. Models selected
+from disk are matched against their GGUF metadata. Saved chats continue to
+resolve their model profiles and local model files.
+
+### Add a download to an installed model plugin
+
+Set `MINILLM_MODEL_PLUGIN_DIR` to an absolute directory you control. Add a
+file ending in `.models.json` there and restart MiniLLM. The catalog can add
+downloads for an installed plugin ID. Use the repository's commit revision
+to pin the file. Add `projector` when the selected GGUF needs a matching
+projector file from the same revision.
+
+```json
+{
+  "version": 1,
+  "plugin": "lfm2",
+  "models": [
+    {
+      "title": "LFM2 350M · Q8_0",
+      "repo": "LiquidAI/LFM2-350M-GGUF",
+      "filename": "LFM2-350M-Q8_0.gguf",
+      "revision": "8fdc9d526b7ed346b19257551b05816c7912ecc2"
+    }
+  ]
+}
+```
+
+### Add a native model plugin
+
+Use an existing plugin such as [LFM2](model-plugins/lfm2.ml) or
+[Qwen3.5](model-plugins/qwen35.ml) as a starting point. The library uses one
+entry package and marks its parameterless `createPlugin()` with
+`@[MiniLLM.ModelPlugin(1, "...")]`. The factory returns a descriptor function.
+MiniLLM passes that function the API lookup from
+[`std/llm_model_plugin_services.ml`](std/llm_model_plugin_services.ml). Use
+that API to share decoding and GPU services with the host. A plugin can also
+supply its own decoder and variant check. See the [LFM2 implementation](std/llm_lfm2_cpu.ml)
+for the model and CPU session interface, including `newSession(context)`.
+
+Compile the library with the same MiniLang toolchain as the application,
+using `--target windows-x64 --emit library --gc-concurrent` for `.dll` or
+`--target linux-x64 --emit library` for `.so`. Name the image
+`minillm-model-<id>.dll` or `minillm-model-<id>.so`, place it in
+`MINILLM_MODEL_PLUGIN_DIR`, and restart MiniLLM. Install native plugins from
+sources you trust. They execute with MiniLLM's process permissions.
 
 ## Packages
 

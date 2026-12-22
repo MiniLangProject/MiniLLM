@@ -25,7 +25,17 @@ fi
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/minillm"
-install -Dm755 "$cli" "$root/usr/bin/minillm"
+# The CLI resolves its ABI library and model plugins beside the real executable.
+library="$root/usr/lib/minillm"
+install -Dm755 "$cli" "$library/minillm"
+install -Dm644 "$(dirname "$cli")/minillm_plugin_abi.so" "$library/minillm_plugin_abi.so"
+for source in "$repo/model-plugins/"*.ml; do
+  name="${source##*/}"
+  image="minillm-model-${name%.ml}.so"
+  install -Dm644 "$(dirname "$cli")/model-plugins/$image" "$library/model-plugins/$image"
+done
+install -d "$root/usr/bin"
+ln -s ../lib/minillm/minillm "$root/usr/bin/minillm"
 install -Dm644 "$repo/LICENSE" "$root/usr/share/doc/minillm/copyright"
 installed_size="$(du -sk "$root" | cut -f1)"
 mkdir -m 755 "$root/DEBIAN"

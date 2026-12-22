@@ -14,7 +14,7 @@ fi
 
 bash "$repo/scripts/linux/build.sh"
 output="$repo/build/linux-x64"
-options=(--heap-reserve 24g)
+options=(--no-object-pipeline --heap-reserve 24g)
 if [[ "$backend" != cpu ]]; then
   output="$repo/build/linux-x64-$backend"
   options+=("-DMLLM_MINILANG_${backend^^}=1")
@@ -29,6 +29,7 @@ run_test() {
 }
 
 run_test llm_json_roundtrip
+run_test llm_model_plugins
 run_test llm_cpu_batch_smoke
 run_test llm_generation_smoke
 if [[ "${MLLM_TEST_PLAYBACK:-0}" == 1 ]]; then

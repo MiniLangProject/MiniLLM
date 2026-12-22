@@ -10,7 +10,7 @@ compiler="$compiler_root/build/mlc_linux_x64"
   exit 1
 }
 imports="$repo/build/imports/std"
-options=(--heap-reserve 24g)
+options=(--no-object-pipeline --heap-reserve 24g)
 backend="${MLLM_BACKEND:-cpu}"
 case "$backend" in
   cpu) output="$repo/build/linux-x64" ;;
@@ -28,6 +28,11 @@ awk '
   { gsub(/\\/, "\\\\\\\\"); gsub(/"/, "\\\""); printf "%s\\n", $0 }
   END { print "\" end function" }
 ' "$repo/kernels/generation.cl" > "$imports/llm_generation_source.ml"
+awk '
+  BEGIN { printf "package std.llm_generator_assets\nfunction csv() return \"" }
+  { gsub(/\r$/, ""); printf "%s\\n", $0 }
+  END { print "\" end function" }
+' "$repo/scripts/generators.csv" "$repo/scripts/nemotron-assets.csv" > "$imports/llm_generator_assets.ml"
 
 if [[ "$backend" == opencl ]]; then
   awk '
@@ -47,6 +52,7 @@ elif [[ "$backend" == cuda ]]; then
   fi
   "$tools/compile_cuda" "$repo/kernels/decoder.cl" "$imports/llm_cuda_program.ml" "$arch"
 fi
+bash "$repo/scripts/linux/build-model-plugins.sh" "$compiler" "$repo/build/imports" "$output"
 "$compiler" "$repo/apps/MiniLLCli.ml" "$output/MiniLLCli" \
   -I "$repo/build/imports" --target linux-x64 "${options[@]}"
 echo "Wrote: $output/MiniLLCli"

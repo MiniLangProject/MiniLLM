@@ -31,13 +31,13 @@ import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_capture_windows as capture
 import std.llm_transcription as transcription
-import std.llm_nemotron_windows as nemotron
+import std.llm_model_plugins as modelPlugins
 import std.llm_resources_windows as resources
 
 extern function ShellExecuteW(hwnd as ptr, operation as wstr, file as wstr, parameters as ptr, directory as ptr, show as i32) from "shell32.dll" returns ptr
 extern function GetModuleHandleW(name as ptr) from "kernel32.dll" returns ptr
 extern function GetLastError() from "kernel32.dll" returns u32
-extern function RegisterClassW(definition as bytes) from "user32.dll" returns u16
+extern function RegisterClassW(definition as bytes) from "user32.dll" returns u32
 extern function CreateWindowExW(exStyle as u32, className as wstr, title as wstr, style as u32, x as i32, y as i32, width as i32, height as i32, parent as ptr, controlId as ptr, instance as ptr, parameter as ptr) from "user32.dll" returns ptr
 extern function DefWindowProcW(hwnd as ptr, message as u32, wParam as ptr, lParam as ptr) from "user32.dll" returns ptr
 extern function GetMessageW(message as bytes, hwnd as ptr, minMessage as u32, maxMessage as u32) from "user32.dll" returns i32
@@ -1607,7 +1607,7 @@ function _refreshResources()
     found = true
   end if
   if gSpeechInput.nemotronModel is not void then
-    path = paths.join(nemotron.directory(gWorkspace.root), "encoder.int8.onnx")
+    path = paths.join(_nemotronDirectory(), "encoder.int8.onnx")
     size = try(fs.fileSize(path))
     detail = detail + "Nemotron · CPU\r\n"
     if gSpeechInput.nemotronBytes > 0 then detail = detail + "  RAM: ca. " + _memoryLabel(gSpeechInput.nemotronBytes) + "\r\n" end if
@@ -3174,7 +3174,14 @@ function _startHubDownload()
     repo = strings.trim(_readText(gHub.repoEdit))
     filename = strings.trim(_readText(gHub.fileEdit))
     projector = strings.trim(_readText(gHub.projectorEdit))
-    preset = hub.matchingPreset(repo, filename)
+    preset = void
+    presets = hub.presets()
+    selected = SendMessageW(gHub.catalogCombo, CB_GETCURSEL, 0, 0)
+    if selected >= 0 and selected < len(presets) then
+      candidate = presets[selected]
+      if candidate.repo == repo and candidate.filename == filename then preset = candidate end if
+    end if
+    if preset is void then preset = hub.matchingPreset(repo, filename) end if
     if preset is not void then revision = preset.revision end if
   end if
   if projectorRevision == "" then projectorRevision = revision end if
@@ -4116,7 +4123,10 @@ function _queueReading(id, text, voice, questionEndedAt = -1)
   global gInference
   parts = narration.passages(text)
   if len(parts) == 0 then return error(1785, "Keine vorlesbare Antwort gefunden.") end if
-  missing = generation.find("drama3").missing(generation.directory())
+  missing = ""
+  model = generation.find("drama3")
+  if model is not void then missing = model.missing(generation.directory())
+  else missing = "Fish Audio Drama 3 Modell-Plugin" end if
   if missing != "" then return error(1785, "Zum Vorlesen bitte Fish Audio Drama 3 einrichten.") end if
   turn = QueuedTurn(id, void, "", "", "", "", "", void, list.List.new(), void, false, void, true, "Vorlesen wird vorbereitet …", void, voice, parts, false, -1, -1, questionEndedAt)
   gInference.pending.add(turn)
@@ -4335,6 +4345,7 @@ function _speechPaths()
   model = gWorkspace.asrModelPath
   projector = gWorkspace.asrProjectorPath
   preset = hub.asrPreset()
+  if preset is void then return [model, projector] end if
   if model == "" then
     installed = try(hub.modelPath(preset.repo, preset.filename, hub.HUGGING_FACE, preset.revision))
     if typeof(installed) != "string" or not fs.isFile(installed) then installed = try(hub.modelPath(preset.repo, preset.filename)) end if
@@ -4348,13 +4359,28 @@ function _speechPaths()
   return [model, projector]
 end function
 
+function _nemotronDirectory()
+  global gWorkspace
+  speech = modelPlugins.streamingSpeech("nemotron")
+  if speech is void or speech.directory is void then return "" end if
+  directory = speech.directory
+  return directory(gWorkspace.root)
+end function
+
+function _nemotronInstalled(folder)
+  speech = modelPlugins.streamingSpeech("nemotron")
+  if folder == "" or speech is void or speech.installed is void then return false end if
+  installed = speech.installed
+  return installed(folder)
+end function
+
 function _syncSpeechInputSettings()
   global gSpeechInput, gWorkspace
   selection = 0
   if gWorkspace.asrEngine == "nemotron" then selection = 1 end if
   SendMessageW(gSpeechInput.engine, CB_SETCURSEL, selection, 0)
   status = "Nemotron einrichten mit\nscripts/windows/install-nemotron.ps1"
-  if nemotron.installed(nemotron.directory(gWorkspace.root)) then status = "Bereit · Lokale Live-Transkription" end if
+  if _nemotronInstalled(_nemotronDirectory()) then status = "Bereit · Lokale Live-Transkription" end if
   SetWindowTextW(gSpeechInput.nemotronStatus, status)
   modelPaths = _speechPaths()
   model = "ASR-Modell auswählen …"
@@ -4424,9 +4450,9 @@ function _startSpeech(voiceTurn)
   if gApp.worker is not void or gInference.pending.len() > 0 then return error(1785, "Spracheingabe ist verfügbar, sobald die aktuelle Inferenz beendet ist.") end if
   modelPaths = _speechPaths()
   live = gWorkspace.asrEngine == "nemotron"
-  folder = nemotron.directory(gWorkspace.root)
+  folder = _nemotronDirectory()
   if live then
-    if not nemotron.installed(folder) then return error(1785, "Nemotron fehlt. Führe scripts/windows/install-nemotron.ps1 aus.") end if
+    if not _nemotronInstalled(folder) then return error(1785, "Nemotron oder das Modell-Plugin fehlt. Führe scripts/windows/install-nemotron.ps1 aus.") end if
   else
     if backends.availableGpu() == "" then return error(1785, "Qwen3-ASR benötigt einen GPU-Build.") end if
     if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
@@ -4440,7 +4466,7 @@ function _startSpeech(voiceTurn)
     end if
     settings = _activeModelSettings()
     if settings.chatProfile == "qwen3asr" or settings.modelPath == modelPaths[0] then return error(1785, "Wähle für den Sprachchat ein Textmodellprofil.") end if
-    if generation.find("drama3").missing(generation.directory()) != "" then return error(1785, "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.") end if
+    if not generation.speechReady() then return error(1785, "Für den Sprachchat bitte Fish Audio Drama 3 einrichten.") end if
   end if
   _autosaveChat()
   recorder = capture.Recorder.start(live)
@@ -4510,7 +4536,10 @@ function _liveSpeechWorker(request)
   if signal.tryWait() then return "" end if
   if gSpeechInput.nemotronModel is void then
     before = resources.processBytes()
-    gSpeechInput.nemotronModel = try(nemotron.Recognizer.open(request[0]))
+    speech = modelPlugins.streamingSpeech("nemotron")
+    if speech is void or speech.open is void then return error(1785, "Das Nemotron-Modell-Plugin fehlt.") end if
+    open = speech.open
+    gSpeechInput.nemotronModel = try(open(request[0]))
     gSpeechInput.nemotronBytes = math.max(0, resources.processBytes() - before)
   end if
   if signal.tryWait() then return "" end if
@@ -6091,7 +6120,8 @@ function main(args)
   _putPointer(definition, 40, LoadCursorW(0, 32512))
   _putPointer(definition, 48, 16)
   _putPointer(definition, 64, nativeBytesPtr(name))
-  registered = RegisterClassW(definition)
+  // RegisterClassW returns a 16-bit ATOM in the low bits of the return register.
+  registered = RegisterClassW(definition) & 0xFFFF
   hwnd = CreateWindowExW(0, "MiniLLMGuiWindow", "MiniLLM · Chat", 0x00CF0000 | WS_VISIBLE | WS_CLIPCHILDREN, 100, 100, 1280, 760, 0, 0, instance, 0)
   if hwnd == 0 then MessageBoxW(0, "Fenster konnte nicht erstellt werden (class=" + str(registered) + ", win32=" + str(GetLastError()) + ").", "MiniLLMGui", 0x10) return 1 end if
   dark = bytes(4, 0)

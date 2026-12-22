@@ -18,15 +18,17 @@ if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" 
 [IO.Directory]::CreateDirectory((Join-Path $repo $outputFolder)) | Out-Null
 if ($Backend -ne 'Vulkan') {
   & (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin
+} else {
+  & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output (Join-Path $repo $outputFolder)
 }
-$runtimeOptions = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$runtimeOptions = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
 $previousAppData = $env:APPDATA
 $env:APPDATA = Join-Path $repo ("$outputFolder/smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
 try {
-  foreach ($name in @('llm_json_roundtrip', 'llm_hub_cache')) {
+  foreach ($name in @('llm_json_roundtrip', 'llm_hub_cache', 'llm_model_plugins')) {
     $standalone = Join-Path $repo "$outputFolder/$name.exe"
-    & $compiler (Join-Path $repo "tests/$name.ml") $standalone -I $imports --target windows-x64
+    & $compiler (Join-Path $repo "tests/$name.ml") $standalone -I $imports --target windows-x64 @runtimeOptions
     if ($LASTEXITCODE -ne 0) { throw "MiniLang $name compilation failed." }
     & $standalone
     if ($LASTEXITCODE -ne 0) { throw "MiniLang $name failed." }

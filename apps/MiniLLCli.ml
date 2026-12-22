@@ -3,6 +3,7 @@
 import std.llm_chat as chat
 import std.llm_settings as cfg
 import std.llm_generation as generation
+import std.llm_model_plugins as plugins
 import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_transcription as transcription
@@ -25,6 +26,7 @@ end function
 
 function _usage()
   print "usage: MiniLLCli --list-generators"
+  print "       MiniLLCli --list-models"
   print "       MiniLLCli --check-generators"
   print "       MiniLLCli --generate sd35|sd35-int8|flux3|flux3-int8|drama3 --prompt TEXT --output FILE.png|FILE.wav"
   print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
@@ -202,7 +204,38 @@ function _readReply(conversation, answer, voice)
   return reopened
 end function
 
+function _listModels()
+  registry = plugins.installed()
+  for each loader in registry.loaders
+    print loader.architecture + "  " + loader.name
+  end for
+  for each preset in registry.presets
+    print preset.title + "  " + preset.downloadUrl()
+    if preset.projector != "" then print "  Projector: " + preset.projectorUrl() end if
+  end for
+  for each generator in registry.generators
+    print generator.key + "  " + generator.name
+    for each asset in generator.assets
+      print "  " + asset.filename + "  " + asset.url + "  " + asset.sha256
+    end for
+  end for
+  for each id in registry.byId.keysArray()
+    speech = plugins.streamingSpeech(id)
+    if speech is void then continue end if
+    print id + "  " + speech.name + " (" + speech.platform + ")"
+    for each asset in speech.assets
+      print "  " + asset.filename + "  " + asset.url + "  " + asset.sha256
+    end for
+  end for
+  for each failure in registry.failures
+    print failure
+  end for
+  if len(registry.failures) != 0 then return 1 end if
+  return 0
+end function
+
 function main(args)
+  if len(args) == 1 and args[0] == "--list-models" then return _listModels() end if
   if len(args) == 1 and args[0] == "--check-generators" then
     result = try(generation.checkDevice())
     if typeof(result) == "error" then print result.message return 1 end if
@@ -252,7 +285,7 @@ function main(args)
   if readAloud then
     if voice == "" then voice = "1" end if
     if voice != "1" and voice != "2" and voice != "3" and voice != "random" then print "Choose voice 1, 2, 3 or random." return 2 end if
-    if not generation.available() or generation.find("drama3").missing(generation.directory()) != "" then
+    if not generation.available() or not generation.speechReady() then
       print "Reading replies requires a GPU build and the Drama 3 model."
       return 2
     end if

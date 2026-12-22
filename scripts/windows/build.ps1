@@ -19,7 +19,7 @@ $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
-$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
+$options = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
 if ($CpuOnly) { $Backend = 'CPU' }
 switch ($Backend) {
   'CPU' {
@@ -54,6 +54,7 @@ switch ($Backend) {
   }
 }
 [IO.Directory]::CreateDirectory($output) | Out-Null
+& (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output $output
 if ($App -in @('All', 'Cli')) {
   & $compiler (Join-Path $repo 'apps/MiniLLCli.ml') (Join-Path $output 'MiniLLCli.exe') -I $imports --target windows-x64 @options
   if ($LASTEXITCODE -ne 0) { throw 'MiniLLCli compilation failed.' }

@@ -12,24 +12,20 @@ if ($missing.Count -eq 0) {
   return
 }
 
-$runtime = 'sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts-lib'
-$model = 'sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11'
-$releases = 'https://github.com/k2-fsa/sherpa-onnx/releases/download'
+$assets = Import-Csv -LiteralPath (Join-Path $PSScriptRoot '../nemotron-assets.csv')
+$runtime = ($assets | Where-Object Model -eq 'nemotron-runtime').File -replace '\.tar\.bz2$', ''
+$model = ($assets | Where-Object Model -eq 'nemotron-model').File -replace '\.tar\.bz2$', ''
 $stage = [IO.Path]::GetFullPath((Join-Path $base ('.nemotron-' + [guid]::NewGuid().ToString('N'))))
 if ([IO.Path]::GetDirectoryName($stage) -ne $base) { throw 'Ungültiges temporäres Verzeichnis.' }
 [IO.Directory]::CreateDirectory($stage) | Out-Null
 try {
-  $assets = @(
-    @{Name = $runtime; Release = 'v1.13.8'; Hash = 'A1253E665C4F236119C443C8932A8ACFCA32A546C78C05962D483C9A0EAE21B7'},
-    @{Name = $model; Release = 'asr-models'; Hash = 'A81909A1780D84CFF16D73C15E13E67D9D81D8839FAF14870D507D8499F7A61A'}
-  )
   foreach ($asset in $assets) {
-    $archive = Join-Path $stage ($asset.Name + '.tar.bz2')
-    & curl.exe -fL --retry 2 -o $archive "$releases/$($asset.Release)/$($asset.Name).tar.bz2"
-    if ($LASTEXITCODE -ne 0) { throw "Download fehlgeschlagen ($($asset.Name))." }
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $asset.Hash) { throw "Prüfsumme stimmt nicht ($($asset.Name))." }
+    $archive = Join-Path $stage $asset.File
+    & curl.exe -fL --retry 2 -o $archive $asset.Url
+    if ($LASTEXITCODE -ne 0) { throw "Download fehlgeschlagen ($($asset.File))." }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $asset.Sha256) { throw "Prüfsumme stimmt nicht ($($asset.File))." }
     & tar.exe -xf $archive -C $stage
-    if ($LASTEXITCODE -ne 0) { throw "Archiv konnte nicht entpackt werden ($($asset.Name))." }
+    if ($LASTEXITCODE -ne 0) { throw "Archiv konnte nicht entpackt werden ($($asset.File))." }
   }
 
   $payload = Join-Path $stage 'payload'

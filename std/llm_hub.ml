@@ -10,6 +10,7 @@ import std.string as strings
 import std.bytes as rawbytes
 import std.llm_gguf as gguf
 import std.llm_loaders as loaders
+import std.llm_model_plugins as plugins
 import std.llm_json as json
 import std.ds.list as lists
 import std.math as math
@@ -56,32 +57,13 @@ struct DownloadState
   partialPath
 end struct
 
-struct Preset
-  title
-  repo
-  filename
-  projector
-  revision
-  textTests
-  projectorTests
-end struct
-
 function asrPreset()
-  return Preset("Qwen3 ASR 0.6B · Q8_0 (Audio)", "ggml-org/Qwen3-ASR-0.6B-GGUF", "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "b98bf43", "", "Transkription")
+  asr = plugins.installed().byId.get("qwen3_asr")
+  if asr is not void and len(asr.presets) != 0 then return asr.presets[0] end if
 end function
 
 function presets()
-  return [
-    Preset("Qwen3.5 2B · Q4_K_M (Chat + Bild)", "bartowski/Qwen_Qwen3.5-2B-GGUF", "Qwen_Qwen3.5-2B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-2B-bf16.gguf", "7d26695454df6de5fbcce2e58681e62dae06ce43", "Chat, Tool Calls", "Bildfragen"),
-    Preset("OpenAI gpt-oss-20b · MXFP4", "ggml-org/gpt-oss-20b-GGUF", "gpt-oss-20b-MXFP4.gguf", "", "main", "Chat, Reasoning, Tool Calls", ""),
-    Preset("Qwen3.8 27B · IQ3_XXS", "bartowski/Qwen3.8-27B-GGUF", "Qwen3.8-27B-IQ3_XXS.gguf", "", "87410e7b9a5c21e6ca70c0c9cc5237de909fe621", "Chat", ""),
-    Preset("Qwen3.8 27B · Q3_K_M", "bartowski/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q3_K_M.gguf", "", "87410e7b9a5c21e6ca70c0c9cc5237de909fe621", "Chat", ""),
-    Preset("Qwen3 14B · Q6_K", "Qwen/Qwen3-14B-GGUF", "Qwen3-14B-Q6_K.gguf", "", "530227a7d994db8eca5ab5ced2fb692b614357fd", "Chat", ""),
-    Preset("Devstral Small 2 24B · Q4_K_M", "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF", "mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "", "027695770ae1de77c2f6fb19f8e1ba9d65fcd15d", "Chat, Tool Calls", ""),
-    Preset("Llama 3.2 1B · Q4_K_M (Chat)", "bartowski/Llama-3.2-1B-Instruct-GGUF", "Llama-3.2-1B-Instruct-Q4_K_M.gguf", "", "main", "", ""),
-    asrPreset(),
-    Preset("Qwen3 0.6B · Q5_0 (Chat)", "second-state/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q5_0.gguf", "", "9c1e90ceb7ee4dfe02235b861aa08f0640f89459", "Chat", "")
-  ]
+  return plugins.installed().presets
 end function
 
 function matchingPreset(repo, filename)

@@ -21,6 +21,12 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/MiniLLM-linux-x64$suffix"
 target="$stage/MiniLLM-linux-x64$suffix"
 cp "$bin/MiniLLCli" "$target/"
+cp "$bin/minillm_plugin_abi.so" "$target/"
+mkdir "$target/model-plugins"
+for source in "$repo/model-plugins/"*.ml; do
+  name="${source##*/}"
+  cp "$bin/model-plugins/minillm-model-${name%.ml}.so" "$target/model-plugins/"
+done
 cp "$repo/LICENSE" "$target/MINILLM_LICENSE"
 mkdir -p "$target/scripts/linux"
 cp "$repo/scripts/generators.csv" "$target/scripts/"
