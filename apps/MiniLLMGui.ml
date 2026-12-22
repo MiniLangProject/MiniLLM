@@ -49,6 +49,7 @@ extern function DestroyWindow(hwnd as ptr) from "user32.dll" returns bool
 extern function PostQuitMessage(code as i32) from "user32.dll" returns void
 extern function GetClientRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
 extern function GetWindowRect(hwnd as ptr, rect as bytes) from "user32.dll" returns bool
+extern function GetWindow(hwnd as ptr, direction as u32) from "user32.dll" returns ptr
 extern function ScreenToClient(hwnd as ptr, point as bytes) from "user32.dll" returns bool
 extern function ClientToScreen(hwnd as ptr, point as bytes) from "user32.dll" returns bool
 extern function MoveWindow(hwnd as ptr, x as i32, y as i32, width as i32, height as i32, repaint as bool) from "user32.dll" returns bool
@@ -80,6 +81,7 @@ extern function BeginPaint(hwnd as ptr, paint as bytes) from "user32.dll" return
 extern function EndPaint(hwnd as ptr, paint as bytes) from "user32.dll" returns bool
 extern function FillRect(hdc as ptr, rect as bytes, brush as ptr) from "user32.dll" returns i32
 extern function DrawTextW(hdc as ptr, value as wstr, count as i32, rect as bytes, format as u32) from "user32.dll" returns i32
+extern function DrawFocusRect(hdc as ptr, rect as bytes) from "user32.dll" returns bool
 extern function InvalidateRect(hwnd as ptr, rect as ptr, erase as bool) from "user32.dll" returns bool
 extern function CreateSolidBrush(color as u32) from "gdi32.dll" returns ptr
 extern function CreateFontW(height as i32, width as i32, escapement as i32, orientation as i32, weight as i32, italic as u32, underline as u32, strikeOut as u32, charSet as u32, outputPrecision as u32, clipPrecision as u32, quality as u32, pitchAndFamily as u32, face as wstr) from "gdi32.dll" returns ptr
@@ -91,6 +93,11 @@ extern function SetBkMode(hdc as ptr, mode as i32) from "gdi32.dll" returns i32
 extern function RoundRect(hdc as ptr, left as i32, top as i32, right as i32, bottom as i32, width as i32, height as i32) from "gdi32.dll" returns bool
 extern function CreateCompatibleDC(hdc as ptr) from "gdi32.dll" returns ptr
 extern function CreateCompatibleBitmap(hdc as ptr, width as i32, height as i32) from "gdi32.dll" returns ptr
+extern function SaveDC(hdc as ptr) from "gdi32.dll" returns i32
+extern function RestoreDC(hdc as ptr, state as i32) from "gdi32.dll" returns bool
+extern function SetViewportOrgEx(hdc as ptr, x as i32, y as i32, previous as ptr) from "gdi32.dll" returns bool
+extern function IntersectClipRect(hdc as ptr, left as i32, top as i32, right as i32, bottom as i32) from "gdi32.dll" returns i32
+extern function CreateDIBSection(hdc as ptr, info as bytes, usage as u32, bits as bytes, section as ptr, offset as u32) from "gdi32.dll" returns ptr
 extern function BitBlt(destination as ptr, x as i32, y as i32, width as i32, height as i32, source as ptr, sourceX as i32, sourceY as i32, operation as u32) from "gdi32.dll" returns bool
 extern function DeleteDC(hdc as ptr) from "gdi32.dll" returns bool
 extern function RedrawWindow(hwnd as ptr, rect as ptr, region as ptr, flags as u32) from "user32.dll" returns bool
@@ -107,6 +114,8 @@ extern function GetTempPathW(capacity as u32, buffer as bytes) from "kernel32.dl
 extern function GetCurrentProcessId() from "kernel32.dll" returns u32
 extern function DeleteFileW(path as wstr) from "kernel32.dll" returns bool
 extern function GetScrollInfo(hwnd as ptr, bar as i32, info as bytes) from "user32.dll" returns bool
+extern function SetScrollInfo(hwnd as ptr, bar as i32, info as bytes, redraw as bool) from "user32.dll" returns i32
+extern function GetNextDlgTabItem(dialog as ptr, child as ptr, previous as bool) from "user32.dll" returns ptr
 extern function _wideSize(codepage as u32, flags as u32, text as cstr, length as i32, output as ptr, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
 extern function _wideBytes(codepage as u32, flags as u32, text as cstr, length as i32, output as bytes, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
 extern function GdiplusStartup(token as bytes, input as bytes, output as ptr) from "gdiplus.dll" returns i32
@@ -117,6 +126,7 @@ extern function GdipGetImageHeight(image as ptr, height as bytes) from "gdiplus.
 extern function GdipGetImageThumbnail(image as ptr, width as u32, height as u32, thumbnail as bytes, callback as ptr, data as ptr) from "gdiplus.dll" returns i32
 extern function GdipSaveImageToFile(image as ptr, path as wstr, encoder as bytes, parameters as ptr) from "gdiplus.dll" returns i32
 extern function GdipDisposeImage(image as ptr) from "gdiplus.dll" returns i32
+extern function GdipCreateBitmapFromScan0(width as i32, height as i32, stride as i32, format as i32, pixels as ptr, bitmap as bytes) from "gdiplus.dll" returns i32
 
 const WS_CHILD = 0x40000000
 const WS_VISIBLE = 0x10000000
@@ -131,11 +141,20 @@ const ES_WANTRETURN = 0x1000
 const WM_CREATE = 1
 const WM_DESTROY = 2
 const WM_SIZE = 5
+const WM_GETMINMAXINFO = 0x24
 const WM_CLOSE = 16
 const WM_COMMAND = 0x111
 const WM_TIMER = 0x113
 const WM_SETFONT = 0x30
 const WM_PAINT = 0x0F
+const WM_PRINT = 0x317
+const WM_PRINTCLIENT = 0x318
+const PRF_NONCLIENT = 2
+const PRF_CLIENT = 4
+const PRF_CHILDREN = 16
+const GW_HWNDLAST = 1
+const GW_HWNDPREV = 3
+const GW_CHILD = 5
 const WM_ERASEBKGND = 0x14
 const WM_DRAWITEM = 0x2B
 const WM_MEASUREITEM = 0x2C
@@ -147,6 +166,7 @@ const WM_CTLCOLORBTN = 0x135
 const WM_CTLCOLORSTATIC = 0x138
 const WM_KEYDOWN = 0x100
 const WM_VSCROLL = 0x115
+const WM_MOUSEWHEEL = 0x20A
 const EM_SETSEL = 0xB1
 const EM_LINESCROLL = 0xB6
 const EM_LINEINDEX = 0xBB
@@ -170,6 +190,10 @@ const GTL_NUMCHARS = 0x8
 const SB_PAGEUP = 2
 const SB_BOTTOM = 7
 const SB_VERT = 1
+const SB_CTL = 2
+const DRAWER_PROFILE_COMMON = 11
+const DRAWER_TOOLS_COMMON = 10
+const DRAWER_PROFILE_FOOTER = 12
 const BM_GETCHECK = 0xF0
 const BM_SETCHECK = 0xF1
 const ID_BROWSE_MODEL = 101
@@ -276,6 +300,7 @@ const CBS_HASSTRINGS = 0x0200
 const CB_ADDSTRING = 0x143
 const CB_GETCURSEL = 0x147
 const CB_RESETCONTENT = 0x14B
+const CB_DELETESTRING = 0x144
 const CB_SETCURSEL = 0x14E
 const CB_GETLBTEXT = 0x148
 const CB_GETLBTEXTLEN = 0x149
@@ -329,6 +354,7 @@ struct DrawerItem
   width
   height
   page
+  combo
 end struct
 
 struct UiLayout
@@ -344,6 +370,12 @@ struct UiLayout
   hubTab
   responseDisplay
   generalTab
+  viewport
+  scrollbar
+  scroll
+  scrollMax
+  viewportHeight
+  viewportWidth
 end struct
 
 struct HubControls
@@ -837,7 +869,7 @@ function _createSkin()
   _replaceBrushes()
 end function
 
-function _setTheme(theme)
+function _setTheme(theme, persist = true)
   global gApp, gPalette, gWorkspace, gLayout, gPendingPreview
   gPalette = _palette(theme)
   _replaceBrushes()
@@ -847,7 +879,9 @@ function _setTheme(theme)
   _formatTranscript()
   _formatTranscript(gPendingPreview)
   gWorkspace.theme = theme
-  saved = try(gWorkspace.save())
+  if persist then
+    saved = try(gWorkspace.save())
+  end if
   RedrawWindow(gApp.hwnd, 0, 0, 0x0085)
   for i = 0 to len(gLayout.drawerItems) - 1
     InvalidateRect(gLayout.drawerItems[i].hwnd, 0, true)
@@ -869,27 +903,18 @@ function _freeSkin()
   DeleteObject(gSkin.borderBrush)
 end function
 
-function _paint()
+function _paintClient(hdc, width, height)
   global gApp, gSkin, gLayout, gPalette, gWorkspace, gLoad
-  paint = bytes(72, 0)
-  target = BeginPaint(gApp.hwnd, paint)
-  if target == 0 then return end if
-  size = _clientSize()
-  width = size[0]
-  height = size[1]
-  memoryDC = CreateCompatibleDC(target)
-  bitmap = CreateCompatibleBitmap(target, width, height)
-  oldBitmap = SelectObject(memoryDC, bitmap)
-  hdc = memoryDC
+  sidebar = _sidebarWidth(width)
   FillRect(hdc, _rect(0, 0, width, height), gSkin.canvasBrush)
   if gLayout.drawerOpen then
     _paintSettings(hdc, width, height)
   else
-    FillRect(hdc, _rect(0, 0, 246, height), gSkin.sidebarBrush)
-    FillRect(hdc, _rect(246, 0, 247, height), gSkin.borderBrush)
+    FillRect(hdc, _rect(0, 0, sidebar, height), gSkin.sidebarBrush)
+    FillRect(hdc, _rect(sidebar, 0, sidebar + 1, height), gSkin.borderBrush)
     headerBottom = 91
     if gLoad is not void and gLoad.active then headerBottom = 130 end if
-    FillRect(hdc, _rect(247, headerBottom, width, headerBottom + 1), gSkin.borderBrush)
+    FillRect(hdc, _rect(sidebar, headerBottom, width, headerBottom + 1), gSkin.borderBrush)
     SelectObject(hdc, gSkin.accentBrush)
     SelectObject(hdc, GetStockObject(8))
     brandTop = 23
@@ -901,10 +926,10 @@ function _paint()
     _drawText(hdc, "CHATS", 24, 240, 220, 263, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
     _drawText(hdc, "MODELL", 24, height - 121, 220, height - 101, gSkin.smallFont, gPalette.muted, DT_SINGLELINE)
     SelectObject(hdc, gSkin.panelBrush)
-    RoundRect(hdc, 16, height - 98, 229, height - 28, 18, 18)
+    RoundRect(hdc, 16, height - 98, sidebar - 16, height - 28, 18, 18)
     profile = _chatModel(gWorkspace.activeChatId)
     generator = _selectedGenerator()
-    device = "In Einstellungen hinzufügen"
+    device = "Profil hinzufügen"
     if generator is not void then
       device = "Bild erzeugen · PNG"
       if generator.extension == ".wav" then device = "Text vorlesen · WAV" end if
@@ -912,7 +937,7 @@ function _paint()
       device = "Lokal · " + profile.settings.backend
       if profile.settings.remoteEndpoint != "" then device = profile.settings.remoteModel + " · Remote" end if
     end if
-    _drawText(hdc, device, 29, height - 59, 215, height - 35, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
+    _drawText(hdc, device, 29, height - 59, sidebar - 26, height - 35, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
     mainRight = width
     chatTitle = "Neuer Chat"
     selected = gWorkspace.findChat(gWorkspace.activeChatId)
@@ -921,58 +946,207 @@ function _paint()
       project = gWorkspace.findProject(gWorkspace.activeProjectId)
       if project is not void then chatTitle = project.name end if
     end if
-    _drawText(hdc, chatTitle, 278, 22, mainRight - CHAT_METRICS_WIDTH - 32, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+    _drawText(hdc, chatTitle, sidebar + 24, 22, mainRight - CHAT_METRICS_WIDTH - 32, 58, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
     if gApp.transcript == "" then
-      centerX = 247 + ((mainRight - 247) >> 1)
       centerY = 130 + ((height - 330) >> 1)
       heading = "Was möchtest du wissen?"
       hint = "Wähle links ein Modell und sende eine Nachricht."
-      if profile is void then hint = "Wähle links einen Generator oder richte ein Chatmodell in den Einstellungen ein." end if
+      if profile is void then hint = "Wähle ein Modell oder einen Generator in der Seitenleiste." end if
       if generator is not void then
         heading = generator.name
         hint = "Beschreibe dein Bild. Jede Nachricht erzeugt ein neues PNG."
         if generator.extension == ".wav" then hint = "Gib den Sprechtext ein. Mit [laughs] oder [whispers] steuerst du den Vortrag." end if
       end if
-      _drawText(hdc, heading, 278, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-      _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+      _drawText(hdc, heading, sidebar + 24, centerY - 45, mainRight - 24, centerY + 5, gSkin.titleFont, gPalette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+      _drawText(hdc, hint, sidebar + 24, centerY + 13, mainRight - 24, centerY + 43, gSkin.normalFont, gPalette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
     end if
-    chatWidth = mainRight - 247 - 56
-    chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
+    chat = _chatGeometry(width, height, generator is not void and generator.extension == ".png")
     SelectObject(hdc, gSkin.inputBrush)
-    composerOffset = COMPOSER_TOP_OFFSET
-    if generator is not void and generator.extension == ".png" then composerOffset = 220 end if
-    RoundRect(hdc, chatLeft, height - composerOffset, chatLeft + chatWidth, height - 55, 22, 22)
+    RoundRect(hdc, chat.left, chat.top, chat.left + chat.width, height - 55, 22, 22)
   end if
-  if gLoad is not void and gLoad.active then
+  if not gLayout.drawerOpen and gLoad is not void and gLoad.active then
     text = gLoad.name + " · " + gLoad.label + " · " + str(gLoad.percent) + " %"
     elapsed = clock.ticks() - gLoad.started
     if gLoad.percent >= 5 and gLoad.percent < 100 and elapsed >= 1000 then
       remaining = elapsed * (100 - gLoad.percent) div gLoad.percent
       text = text + " · ca. " + _remainingLabel(remaining)
     end if
-    _drawText(hdc, text, 278, 89, width - 25, 110, gSkin.smallFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
-    FillRect(hdc, _rect(278, 115, width - 25, 123), gSkin.borderBrush)
-    length = (width - 303) * gLoad.percent div 100
-    if length > 0 then FillRect(hdc, _rect(278, 115, 278 + length, 123), gSkin.accentBrush) end if
+    left = sidebar + 24
+    _drawText(hdc, text, left, 89, width - 25, 110, gSkin.smallFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+    FillRect(hdc, _rect(left, 115, width - 25, 123), gSkin.borderBrush)
+    length = (width - left - 25) * gLoad.percent div 100
+    if length > 0 then FillRect(hdc, _rect(left, 115, left + length, 123), gSkin.accentBrush) end if
   end if
-  BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
+end function
+
+function _paint()
+  global gApp
+  paint = bytes(72, 0)
+  target = BeginPaint(gApp.hwnd, paint)
+  if target == 0 then return end if
+  defer EndPaint(gApp.hwnd, paint)
+  size = _clientSize()
+  if size[0] <= 0 or size[1] <= 0 then return end if
+  memoryDC = CreateCompatibleDC(target)
+  bitmap = CreateCompatibleBitmap(target, size[0], size[1])
+  if memoryDC == 0 or bitmap == 0 then
+    if bitmap != 0 then DeleteObject(bitmap) end if
+    if memoryDC != 0 then DeleteDC(memoryDC) end if
+    _paintClient(target, size[0], size[1])
+    return
+  end if
+  oldBitmap = SelectObject(memoryDC, bitmap)
+  _paintClient(memoryDC, size[0], size[1])
+  BitBlt(target, 0, 0, size[0], size[1], memoryDC, 0, 0, 0x00CC0020)
   SelectObject(memoryDC, oldBitmap)
   DeleteObject(bitmap)
   DeleteDC(memoryDC)
-  EndPaint(gApp.hwnd, paint)
+end function
+
+function _saveView(path)
+  global gApp
+  size = _clientSize()
+  info = bytes(40, 0)
+  rawbytes.writeU32LE(info, 0, 40)
+  rawbytes.writeU32LE(info, 4, size[0])
+  rawbytes.writeU32LE(info, 8, 0x100000000 - size[1])
+  rawbytes.writeU16LE(info, 12, 1)
+  rawbytes.writeU16LE(info, 14, 32)
+  target = CreateCompatibleDC(0)
+  if target == 0 then return error(1785, "PNG render device unavailable") end if
+  defer DeleteDC(target)
+  pixels = bytes(8, 0)
+  dib = CreateDIBSection(target, info, 0, pixels, 0, 0)
+  if dib == 0 then return error(1785, "PNG render bitmap unavailable") end if
+  defer DeleteObject(dib)
+  oldBitmap = SelectObject(target, dib)
+  _paintClient(target, size[0], size[1])
+  // Compose in client coordinates so the window frame cannot offset the controls.
+  child = GetWindow(gApp.hwnd, GW_CHILD)
+  if child != 0 then child = GetWindow(child, GW_HWNDLAST) end if
+  bounds = bytes(16, 0)
+  while child != 0
+    if IsWindowVisible(child) and GetWindowRect(child, bounds) then
+      left = _signedCoordinate(rawbytes.readU32LE(bounds, 0), 0x80000000)
+      top = _signedCoordinate(rawbytes.readU32LE(bounds, 4), 0x80000000)
+      width = _signedCoordinate(rawbytes.readU32LE(bounds, 8), 0x80000000) - left
+      height = _signedCoordinate(rawbytes.readU32LE(bounds, 12), 0x80000000) - top
+      if ScreenToClient(gApp.hwnd, bounds) then
+        x = _signedCoordinate(rawbytes.readU32LE(bounds, 0), 0x80000000)
+        y = _signedCoordinate(rawbytes.readU32LE(bounds, 4), 0x80000000)
+        state = SaveDC(target)
+        if state != 0 then
+          SetViewportOrgEx(target, x, y, 0)
+          IntersectClipRect(target, 0, 0, width, height)
+          SendMessageW(child, WM_PRINT, target, PRF_NONCLIENT | PRF_CLIENT | PRF_CHILDREN)
+          RestoreDC(target, state)
+        end if
+      end if
+    end if
+    child = GetWindow(child, GW_HWNDPREV)
+  end while
+  SelectObject(target, oldBitmap)
+  imageSlot = bytes(8, 0)
+  result = GdipCreateBitmapFromScan0(size[0], size[1], size[0] * 4, 0x22009, _readPointer(pixels, 0), imageSlot)
+  if result != 0 then return error(1785, "PNG bitmap conversion failed: " + str(result)) end if
+  image = _readPointer(imageSlot, 0)
+  defer GdipDisposeImage(image)
+  result = GdipSaveImageToFile(image, path, fromHex("06f47c55041ad3119a730000f81ef32e"), 0)
+  if result != 0 then return error(1785, "PNG save failed: " + path) end if
+  return true
+end function
+
+function _renderViews(directory)
+  global gApp, gLayout, gCatalog, gProfileUi, gWorkspace, gNav
+  project = projects.Project(uuid.v4(), "Beispielprojekt", directory)
+  gWorkspace.projects = [project]
+  gWorkspace.chats = []
+  gWorkspace.activeProjectId = project.id
+  gWorkspace.activeChatId = ""
+  _refreshSidebar()
+  for each mode in [["standard", 1280, 780, "dark"], ["kompakt", 920, 640, "light"]]
+    MoveWindow(gApp.hwnd, 80, 80, mode[1], mode[2], false)
+    _setTheme(mode[3], false)
+    SetWindowTextW(gNav.themeButton, _themeLabel())
+    prefix = paths.join(directory, mode[0] + "-")
+    if gLayout.drawerOpen then _toggleDrawer() end if
+    _appendMarkdown("Du\r\nKannst du die nächsten Schritte für den Modelltest zusammenfassen?\r\n\r\nMiniLLM\r\n1. Ein Modellprofil auswählen und den verfügbaren Speicher prüfen.\r\n2. Einen kurzen Chat starten und die Antwortzeit erfassen.\r\n3. Das Ergebnis in den Projektnotizen festhalten.\r\n")
+    ShowWindow(gApp.transcriptEdit, 5)
+    _saveView(prefix + "01-chat.png")
+    originalModel = gProfileUi.chosenId
+    for each example in [["sd35", "Stable Diffusion 3.5", "11-bildgenerator", "Ein Bergsee im Abendlicht, Aquarell."],
+        ["drama3", "Fish Audio Drama 3", "12-sprachgenerator", "Willkommen zu unserem MiniLLM-Projekt."]]
+      if generation.find(example[0]) is void then continue end if
+      gApp.transcript = ""
+      SetWindowTextW(gApp.transcriptEdit, "")
+      ShowWindow(gApp.transcriptEdit, 0)
+      SetWindowTextW(gApp.inputEdit, example[3])
+      gProfileUi.chosenId = "generator:" + example[0]
+      index = SendMessageTextW(gProfileUi.chatCombo, CB_ADDSTRING, 0, example[1])
+      SendMessageW(gProfileUi.chatCombo, CB_SETCURSEL, index, 0)
+      _syncComposer()
+      _saveView(prefix + example[2] + ".png")
+      SendMessageW(gProfileUi.chatCombo, CB_DELETESTRING, index, 0)
+    end for
+    gProfileUi.chosenId = originalModel
+    SetWindowTextW(gApp.inputEdit, "")
+    _syncChatModel()
+    _toggleDrawer()
+    for each page in [[5, "02-allgemein"], [1, "03-profil"], [2, "04-erweitert"], [3, "05-katalog"],
+        [8, "06-lokale-modelle"], [6, "07-berechtigungen"], [7, "08-module"], [4, "09-projektnotizen"], [9, "10-ressourcen"]]
+      _selectDrawerPage(page[0])
+      if page[0] == 4 then SetWindowTextW(gNav.memoryEdit, "Projektziel\r\nDie Notizen fassen Entscheidungen für spätere Chats zusammen.\r\n\r\nOffen\r\n- Modellprofil für den nächsten Test auswählen.") end if
+      if page[0] == 9 and (IsWindowVisible(gProfileUi.listBox) or IsWindowVisible(gApp.modelLoad)) then return error(1785, "Profile controls visible in Resources") end if
+      if page[0] == 3 then
+        SendMessageW(gCatalog.results, 0x0184, 0, 0)
+        _showCatalogResults([
+          hub.CatalogModel("Qwen/Qwen3-14B-GGUF", "main", "text-generation", 12650, "apache-2.0", hub.HUGGING_FACE),
+          hub.CatalogModel("LiquidAI/LFM2-350M-GGUF", "main", "text-generation", 3104, "lfm1.0", hub.HUGGING_FACE),
+          hub.CatalogModel("ggml-org/gpt-oss-20b-GGUF", "main", "text-generation", 8050, "apache-2.0", hub.HUGGING_FACE)])
+        SendMessageW(gCatalog.results, LB_SETCURSEL, 0, 0)
+        gCatalog.selected = gCatalog.models[0]
+        SetWindowTextW(gCatalog.details, "Qwen/Qwen3-14B-GGUF\r\nText · Apache 2.0")
+        _showCatalogFiles([hub.CatalogFile("Qwen3-14B-Q6_K.gguf", 12198932480, false, "main")])
+      end if
+      _saveView(prefix + page[1] + ".png")
+      if page[0] == 3 then
+        _selectCatalogSource(hub.MODEL_SCOPE)
+        _showCatalogResults([hub.CatalogModel("Qwen/Qwen3-14B-GGUF", "master", "text-generation", 0, "apache-2.0", hub.MODEL_SCOPE)])
+        _saveView(prefix + page[1] + "-modelscope.png")
+        _selectCatalogSource(hub.HUGGING_FACE)
+      end if
+      if page[0] == 1 or page[0] == 2 then
+        if page[0] == 2 and mode[0] == "kompakt" then
+          MoveWindow(gApp.hwnd, 80, 80, 880, 590, false)
+          if gLayout.scrollMax <= 0 then return error(1785, "Compact profile has no scroll range") end if
+          _scrollDrawer(gLayout.scrollMax)
+          _saveView(prefix + page[1] + "-unten.png")
+          MoveWindow(gApp.hwnd, 80, 80, mode[1], mode[2], false)
+        end if
+        SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 1, 0)
+        _showDrawerItems()
+        _saveView(prefix + page[1] + "-remote.png")
+        SendMessageW(gProfileUi.kindCombo, CB_SETCURSEL, 0, 0)
+        _showDrawerItems()
+      end if
+    end for
+  end for
+  return true
 end function
 
 function _paintSettings(hdc, width, height)
   global gSkin, gPalette, gLayout
-  FillRect(hdc, _rect(0, 0, 247, height), gSkin.sidebarBrush)
-  FillRect(hdc, _rect(247, 0, 248, height), gSkin.borderBrush)
-  FillRect(hdc, _rect(248, 83, width, 84), gSkin.borderBrush)
+  sidebar = _sidebarWidth(width)
+  FillRect(hdc, _rect(0, 0, sidebar, height), gSkin.sidebarBrush)
+  FillRect(hdc, _rect(sidebar, 0, sidebar + 1, height), gSkin.borderBrush)
+  FillRect(hdc, _rect(sidebar, 79, width, 80), gSkin.borderBrush)
+  FillRect(hdc, _rect(sidebar, height - 51, width, height - 50), gSkin.borderBrush)
   _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
   titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload", "Ressourcen"]
   hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen.", "Geladene Modelle und freier CPU- und GPU-Speicher."]
   index = gLayout.drawerPage - 1
-  _drawText(hdc, titles[index], 279, 22, width - 24, 55, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  _drawText(hdc, hints[index], 280, 56, width - 24, 79, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
+  _drawText(hdc, titles[index], gLayout.drawerX, 18, width - 24, 54, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
+  _drawText(hdc, hints[index], gLayout.drawerX, 55, width - 24, 78, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
 end function
 
 function _drawButton(pointer)
@@ -989,7 +1163,8 @@ function _drawButton(pointer)
   bottom = rawbytes.readU32LE(item, 52)
   primaryNav = id == ID_GENERAL_TAB or id == ID_MODEL_TAB or id == ID_HUB_TAB or id == ID_RIGHTS_TAB or id == ID_RESOURCES_TAB
   backgroundBrush = gSkin.canvasBrush
-  if primaryNav then backgroundBrush = gSkin.sidebarBrush end if
+  if primaryNav or id == ID_NEW_PROJECT or id == ID_PROJECT_MEMORY or id == ID_CLEAR or id == ID_OPEN or id == ID_SAVE then backgroundBrush = gSkin.sidebarBrush end if
+  if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE or id == ID_SEND or id == ID_STOP or id == ID_READ_LAST or id == ID_DICTATE or id == ID_VOICE_CHAT or id == ID_OPEN_RESULT or id == ID_OUTPUT_FOLDER then backgroundBrush = gSkin.inputBrush end if
   FillRect(hdc, _rect(left, top, right, bottom), backgroundBrush)
   brush = gSkin.buttonBrush
   textColor = gPalette.text
@@ -1009,10 +1184,12 @@ function _drawButton(pointer)
   if label == "" and id == ID_AUDIO then label = "+ Audio" end if
   font = gSkin.strongFont
   if primaryNav then
-    _drawText(hdc, label, left + 16, top, right - 6, bottom, font, textColor, DT_VCENTER | DT_SINGLELINE)
+    _drawText(hdc, label, left + 12, top, right - 6, bottom, font, textColor, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
   else
-    _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    if id == ID_OPEN or id == ID_SAVE or id == ID_ADD_WRITE_FOLDER then font = gSkin.smallFont end if
+    _drawText(hdc, label, left + 4, top, right - 4, bottom, font, textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
   end if
+  if (state & 16) != 0 and (state & 512) == 0 then DrawFocusRect(hdc, _rect(left + 4, top + 4, right - 4, bottom - 4)) end if
 end function
 
 function _drawCombo(pointer)
@@ -1037,7 +1214,11 @@ function _drawCombo(pointer)
   buffer = bytes((length + 1) * 2, 0)
   SendMessageBufferW(hwnd, CB_GETLBTEXT, index, buffer)
   label = decode16Z(buffer)
-  if typeof(label) == "string" then _drawText(hdc, label, left + 6, top, right - 4, bottom, gSkin.normalFont, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) end if
+  if typeof(label) == "string" then
+    font = gSkin.normalFont
+    if right - left < 160 then font = gSkin.smallFont end if
+    _drawText(hdc, label, left + 6, top, right - 4, bottom, font, color, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+  end if
 end function
 
 function _drawList(pointer)
@@ -2112,17 +2293,48 @@ end function
 
 function _control(className, title, style, x, y, width, height, id)
   global gApp, gSkin, gLayout
-  actualX = x
-  if gLayout.buildingDrawer then actualX = gLayout.drawerX + x end if
-  hwnd = CreateWindowExW(0, className, title, WS_CHILD | WS_VISIBLE | style, actualX, y, width, height, gApp.hwnd, id, gApp.instance, 0)
+  parent = gApp.hwnd
+  if gLayout.buildingDrawer and gLayout.buildingPage != 0 and gLayout.buildingPage != DRAWER_PROFILE_FOOTER then parent = gLayout.viewport end if
+  hwnd = CreateWindowExW(0, className, title, WS_CHILD | WS_VISIBLE | style, x, y, width, height, parent, id, gApp.instance, 0)
   if hwnd != 0 then
     font = gSkin.normalFont
     if className == "STATIC" then font = gSkin.smallFont end if
-    if className == "BUTTON" then font = gSkin.strongFont end if
+    if className == "BUTTON" and (style & 0xF) != 3 then font = gSkin.strongFont end if
+    if className == "BUTTON" and (style & 0xF) == 3 then font = gSkin.smallFont end if
     SendMessageW(hwnd, WM_SETFONT, font, 1)
-    if gLayout.buildingDrawer then gLayout.drawerItems = gLayout.drawerItems + [DrawerItem(hwnd, x, y, width, height, gLayout.buildingPage)] end if
+    if gLayout.buildingDrawer then gLayout.drawerItems = gLayout.drawerItems + [DrawerItem(hwnd, x, y, width, height, gLayout.buildingPage, className == "COMBOBOX")] end if
   end if
   return hwnd
+end function
+
+function _drawerProc(hwnd, message, wParam, lParam)
+  global gApp, gSkin
+  if message == WM_ERASEBKGND or message == WM_PRINTCLIENT then
+    rect = bytes(16, 0)
+    GetClientRect(hwnd, rect)
+    FillRect(wParam, rect, gSkin.canvasBrush)
+    return 1
+  end if
+  if message == WM_COMMAND or message == WM_DRAWITEM or message == WM_MEASUREITEM or message == WM_MOUSEWHEEL or
+      message == WM_CTLCOLORSTATIC or message == WM_CTLCOLOREDIT or message == WM_CTLCOLORLISTBOX or message == WM_CTLCOLORBTN then
+    return SendMessageW(gApp.hwnd, message, wParam, lParam)
+  end if
+  return DefWindowProcW(hwnd, message, wParam, lParam)
+end function
+
+function _createDrawerViewport()
+  global gApp, gLayout
+  name = _wideAscii("MiniLLMSettingsViewport")
+  definition = bytes(72, 0)
+  _putPointer(definition, 8, nativeCallback(_drawerProc, "wndproc"))
+  _putPointer(definition, 24, gApp.instance)
+  _putPointer(definition, 40, LoadCursorW(0, 32512))
+  _putPointer(definition, 64, nativeBytesPtr(name))
+  RegisterClassW(definition)
+  gLayout.viewport = CreateWindowExW(0x00010000, "MiniLLMSettingsViewport", "", WS_CHILD | WS_CLIPCHILDREN,
+    0, 0, 1, 1, gApp.hwnd, 0, gApp.instance, 0)
+  gLayout.scrollbar = CreateWindowExW(0, "SCROLLBAR", "", WS_CHILD | 1,
+    0, 0, 1, 1, gApp.hwnd, 0, gApp.instance, 0)
 end function
 
 function _tuningField(label, value, x, y)
@@ -2270,12 +2482,13 @@ function _buildControls(hwnd)
   gSpeedLabel = _control("STATIC", "– Tok/s · – s", 0x2, 960, 29, 240, 24, 0)
   SendMessageW(gApp.transcriptEdit, EM_SETMARGINS, 3, 24 | (24 << 16))
   SendMessageW(gApp.inputEdit, EM_SETMARGINS, 3, 8 | (8 << 16))
+  _createDrawerViewport()
   gLayout.buildingDrawer = true
   gLayout.buildingPage = 0
   gLayout.generalTab = _control("BUTTON", "Allgemein", WS_TABSTOP | BS_OWNERDRAW, 20, 96, 210, 40, ID_GENERAL_TAB)
   gLayout.modelTab = _control("BUTTON", "Modellprofile", WS_TABSTOP | BS_OWNERDRAW, 20, 142, 210, 40, ID_MODEL_TAB)
   gLayout.hubTab = _control("BUTTON", "Modellkatalog", WS_TABSTOP | BS_OWNERDRAW, 20, 188, 210, 40, ID_HUB_TAB)
-  gAccess.rightsTab = _control("BUTTON", "Werkzeuge und Rechte", WS_TABSTOP | BS_OWNERDRAW, 20, 234, 210, 40, ID_RIGHTS_TAB)
+  gAccess.rightsTab = _control("BUTTON", "Werkzeuge & Rechte", WS_TABSTOP | BS_OWNERDRAW, 20, 234, 210, 40, ID_RIGHTS_TAB)
   gResources.navButton = _control("BUTTON", "Ressourcen", WS_TABSTOP | BS_OWNERDRAW, 20, 280, 210, 40, ID_RESOURCES_TAB)
   gProfileUi.pageStatus = _control("STATIC", "", 0, 0, 0, 480, 40, 0)
   gLayout.buildingPage = 9
@@ -2303,7 +2516,7 @@ function _buildControls(hwnd)
   _syncSpeechSettings()
   _control("STATIC", "Spracheingabe", 0, 360, 380, 294, 23, 0)
   gSpeechInput.engine = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 360, 410, 294, 125, ID_ASR_ENGINE)
-  for each label in ["Qwen3-ASR · Nach der Aufnahme", "Nemotron 3.5 · Live"]
+  for each label in ["Qwen3-ASR · Nach Aufnahme", "Nemotron 3.5 · Live"]
     SendMessageTextW(gSpeechInput.engine, CB_ADDSTRING, 0, label)
   end for
   gSpeechInput.model = _control("BUTTON", "", WS_TABSTOP | BS_OWNERDRAW, 360, 454, 294, 32, ID_ASR_MODEL)
@@ -2311,15 +2524,16 @@ function _buildControls(hwnd)
   gSpeechInput.nemotronStatus = _control("STATIC", "", 0, 360, 458, 294, 57, 0)
   _syncSpeechInputSettings()
 
-  gLayout.buildingPage = 9
+  gLayout.buildingPage = DRAWER_PROFILE_COMMON
   _control("STATIC", "Gespeicherte Profile", 0, 22, 174, 210, 20, 0)
   gProfileUi.listBox = _control("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 22, 200, 210, 225, ID_PROFILE_PICK)
   _control("BUTTON", "+ Neues Profil", WS_TABSTOP | BS_OWNERDRAW, 22, 437, 210, 34, ID_PROFILE_NEW)
-  gApp.settingsButton = _control("BUTTON", "JSON / XML importieren", WS_TABSTOP | BS_OWNERDRAW, 22, 479, 210, 34, ID_SETTINGS)
+  gApp.settingsButton = _control("BUTTON", "JSON/XML importieren", WS_TABSTOP | BS_OWNERDRAW, 22, 479, 210, 34, ID_SETTINGS)
   _control("BUTTON", "Profil löschen", WS_TABSTOP | BS_OWNERDRAW, 22, 521, 210, 34, ID_PROFILE_DELETE)
   _control("BUTTON", "Grundlagen", WS_TABSTOP | BS_OWNERDRAW, 260, 174, 128, 34, ID_PROFILE_BASIC)
   gLayout.tuningTab = _control("BUTTON", "Erweitert", WS_TABSTOP | BS_OWNERDRAW, 400, 174, 128, 34, ID_TUNING_TAB)
   gProfileUi.defaultCheck = _control("BUTTON", "Als Standard für neue Chats", WS_TABSTOP | 0x3, 260, 577, 282, 27, ID_PROFILE_DEFAULT)
+  gLayout.buildingPage = DRAWER_PROFILE_FOOTER
   gApp.modelLoad = _control("BUTTON", "Profil speichern", WS_TABSTOP | BS_OWNERDRAW, 260, 612, 220, 38, ID_LOAD_MODEL)
 
   gLayout.buildingPage = 1
@@ -2374,7 +2588,7 @@ function _buildControls(hwnd)
     _tuningField("Kontextüberlauf", "drop_oldest", 404, 516),
     _tuningField("Max. Tool-Aufrufe", "4", 404, 402),
     _tuningField("Zusammenfassung", "2000", 548, 516),
-    _control("BUTTON", "Schleifen stoppen", WS_TABSTOP | 0x3, 548, 247, 142, 29, 0)
+    _control("BUTTON", "Schleifenstopp", WS_TABSTOP | 0x3, 548, 247, 142, 29, 0)
   )
   contextLabel = _control("STATIC", "Kontext-Tokens", 0, 260, 516, 142, 20, 0)
   gApp.contextEdit = _control("EDIT", "4096", WS_TABSTOP | 0x80, 260, 537, 142, 28, 0)
@@ -2394,7 +2608,7 @@ function _buildControls(hwnd)
   envLabel = _control("STATIC", "Umgebungsvariable für den API-Schlüssel", 0, 260, 459, 400, 20, 0)
   gProfileUi.keyEnvironment = _control("EDIT", "", WS_TABSTOP | 0x80, 260, 480, 276, 28, 0)
   SendMessageTextW(gProfileUi.keyEnvironment, 0x1501, 1, "OPENAI_API_KEY")
-  gProfileUi.clearKey = _control("BUTTON", "Schlüssel löschen", WS_TABSTOP | 0x3, 548, 478, 142, 30, 0)
+  gProfileUi.clearKey = _control("BUTTON", "API-Key löschen", WS_TABSTOP | 0x3, 548, 478, 142, 30, 0)
   gProfileUi.remoteSampling = _control("BUTTON", "Sampling senden", WS_TABSTOP | 0x3, 260, 522, 170, 27, 0)
   gProfileUi.remoteUsage = _control("BUTTON", "Tokenstatistik", WS_TABSTOP | 0x3, 442, 522, 164, 27, 0)
   gProfileUi.remoteFields = gProfileUi.remoteFields + [envLabel, gProfileUi.keyEnvironment, gProfileUi.clearKey, gProfileUi.remoteSampling, gProfileUi.remoteUsage]
@@ -2435,7 +2649,7 @@ function _buildControls(hwnd)
   _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
   gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
   gNav.saveMemoryButton = _control("BUTTON", "Gedächtnis speichern", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_SAVE_MEMORY)
-  gLayout.buildingPage = 10
+  gLayout.buildingPage = DRAWER_TOOLS_COMMON
   _control("BUTTON", "Berechtigungen", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 156, 34, ID_TOOL_RULES_TAB)
   gAccess.modulesTab = _control("BUTTON", "Module", WS_TABSTOP | BS_OWNERDRAW, 190, 174, 126, 34, ID_MODULES_TAB)
   gAccess.scopeLabel = _control("STATIC", "", 0, 22, 218, 302, 26, 0)
@@ -2492,150 +2706,322 @@ function _buildControls(hwnd)
   _layout()
 end function
 
+function _sidebarWidth(width)
+  return math.min(246, math.max(216, width div 5))
+end function
+
+function _drawerPlacement(item, width, height)
+  global gLayout, gApp, gHub, gCatalog, gProfileUi, gResources, gNav, gAccess
+  child = item.hwnd
+  x = item.x - 22
+  y = item.y - 174
+  w = item.width
+  h = item.height
+  half = (width - 18) div 2
+  if item.page == 5 then
+    // Appearance and audio are two independent sets of preferences.
+    if item.x >= 360 then x = half + 18 + item.x - 360 end if
+    w = math.min(w, half)
+    if item.x > 360 then w = math.min(w, half - (item.x - 360)) end if
+  else if item.page == 1 or item.page == 2 or item.page == DRAWER_PROFILE_COMMON then
+    rail = math.min(210, math.max(154, width div 3))
+    detailX = rail + 20
+    detail = width - detailX
+    column = (detail - 16) div 3
+    halfDetail = (detail - 12) div 2
+    if item.page == DRAWER_PROFILE_COMMON then
+      if item.x == 22 then
+        x = 0
+        w = rail
+      else
+        x = detailX
+        w = math.min(item.width, detail)
+        if item.x == 400 then x = detailX + 136 end if
+      end if
+    else if item.page == 1 then
+      x = detailX
+      w = detail
+      if item.x == 470 then
+        x = detailX + halfDetail + 12
+        w = detail - halfDetail - 12
+      else if item.y == 224 or item.y == 247 or ((item.y == 347 or item.y == 368) and item.width == 192) then
+        w = halfDetail
+      end if
+      if child == gApp.modelEdit or child == gProfileUi.modelName or child == gApp.projectorEdit or child == gProfileUi.projectorName then
+        w = detail - 116
+      else if child == gApp.modelBrowse or child == gApp.projectorBrowse then
+        x = detailX + detail - 108
+        w = 108
+      else if child == gProfileUi.showPathsButton then
+        w = halfDetail
+      end if
+    else
+      x = detailX
+      w = detail
+      if item.x == 404 then x = detailX + column + 8 end if
+      if item.x == 548 then x = detailX + (column + 8) * 2 end if
+      if item.x == 442 then x = detailX + halfDetail + 12 end if
+      if item.width == 142 then w = column
+      else if item.width == 280 or item.width == 276 then w = column * 2 + 8
+      else if item.y == 522 then w = halfDetail end if
+    end if
+  else if item.page == 3 or (item.page == 8 and (child == gHub.previewEdit or child == gHub.downloadButton) and gLayout.drawerPage == 3) then
+    left = (width - 18) * 46 div 100
+    rightX = left + 18
+    right = width - rightX
+    if item.y == 174 then
+      tab = (width - 16) div 3
+      w = math.min(160, tab)
+      x = 0
+      if child == gCatalog.modelScopeTab then x = w + 8 end if
+      if child == gCatalog.localTab then x = (w + 8) * 2 end if
+    else if child == gCatalog.query then w = left - 94
+    else if child == gCatalog.search then x = left - 86 w = 86
+    else if child == gCatalog.sort then w = left
+    else if child == gCatalog.results then w = left h = math.max(165, height - 160)
+    else if child == gCatalog.status then w = left y = 138 + math.max(165, height - 160)
+    else
+      x = rightX
+      w = right
+      previewHeight = math.max(115, height - 315)
+      if child == gHub.previewEdit then y = 248 h = previewHeight end if
+      if child == gHub.downloadButton then y = 260 + previewHeight end if
+    end if
+  else if item.page == 8 then
+    form = math.min(800, width)
+    field = (form - 18) * 55 div 100
+    w = math.min(w, form)
+    if item.width == 302 then w = field end if
+    if child == gHub.installedCombo then w = form - 176 end if
+    if child == gHub.selectButton then x = form - 168 end if
+    if child == gHub.catalogCombo then w = form end if
+    if child == gHub.previewEdit then x = field + 18 y = 167 w = form - x h = 146 end if
+    if child == gHub.downloadButton then x = field + 18 y = 325 w = form - x end if
+  else if item.page == 4 then
+    w = math.min(840, width)
+    if child == gNav.memoryEdit then h = math.max(180, height - 110) end if
+    if child == gNav.saveMemoryButton then
+      w = math.min(260, w)
+      y = 56 + math.max(180, height - 110)
+    end if
+  else if item.page == 6 then
+    w = math.min(w, half)
+    if item.x >= 350 then
+      x = half + 18
+      part = (half - 12) div 3
+      if child == gAccess.addRead then w = part end if
+      if child == gAccess.addWrite then x = x + part + 6 w = part end if
+      if child == gAccess.removeFolder then x = x + (part + 6) * 2 w = part end if
+    end if
+    if child == gAccess.apply then y = 333 w = math.min(220, half) end if
+  else if item.page == 7 then
+    w = math.min(840, width)
+    listHeight = math.max(170, height - 245)
+    if child == gAccess.moduleList then h = listHeight end if
+    if child == gAccess.toggleModule then y = 112 + listHeight w = math.min(230, half) end if
+    if child == gAccess.install then x = half + 18 y = 112 + listHeight w = math.min(280, half) end if
+  else if item.page == DRAWER_TOOLS_COMMON then
+    if child == gAccess.scopeLabel then w = width end if
+  else if item.page == 9 then
+    w = math.min(900, width)
+    if child == gResources.details then h = math.max(180, height - y - 10) end if
+  end if
+  return [x, y, math.max(1, math.min(w, width - x)), math.max(1, h)]
+end function
+
+function _layoutDrawer(width, height)
+  global gLayout, gProfileUi
+  sidebar = _sidebarWidth(width)
+  gLayout.drawerX = sidebar + 20
+  paneWidth = math.max(1, width - gLayout.drawerX - 40)
+  paneHeight = math.max(1, height - 148)
+  gLayout.viewportWidth = paneWidth
+  gLayout.viewportHeight = paneHeight
+  if not gLayout.drawerOpen then return end if
+  MoveWindow(gLayout.viewport, gLayout.drawerX, 92, paneWidth, paneHeight, true)
+  contentHeight = paneHeight
+  for each item in gLayout.drawerItems
+    if item.page == DRAWER_PROFILE_FOOTER then
+      MoveWindow(item.hwnd, width - 368, height - 46, 186, 34, true)
+    else if item.page == 0 then
+      if item.hwnd == gProfileUi.pageStatus then
+        footerWidth = width - gLayout.drawerX - 180
+        if gLayout.drawerPage == 1 or gLayout.drawerPage == 2 then footerWidth = footerWidth - 198 end if
+        MoveWindow(item.hwnd, gLayout.drawerX, height - 43, footerWidth, 29, true)
+      else
+        MoveWindow(item.hwnd, 16, item.y, sidebar - 32, item.height, true)
+      end if
+    else if IsWindowVisible(item.hwnd) then
+      box = _drawerPlacement(item, paneWidth, paneHeight)
+      extent = box[3]
+      if item.combo then extent = 32 end if
+      contentHeight = math.max(contentHeight, box[1] + extent + 8)
+    end if
+  end for
+  gLayout.scrollMax = math.max(0, contentHeight - paneHeight)
+  gLayout.scroll = math.max(0, math.min(gLayout.scroll, gLayout.scrollMax))
+  for each item in gLayout.drawerItems
+    if item.page != 0 and item.page != DRAWER_PROFILE_FOOTER and IsWindowVisible(item.hwnd) then
+      box = _drawerPlacement(item, paneWidth, paneHeight)
+      MoveWindow(item.hwnd, box[0], box[1] - gLayout.scroll, box[2], box[3], true)
+    end if
+  end for
+  MoveWindow(gLayout.scrollbar, width - 34, 92, 17, paneHeight, true)
+  info = bytes(28, 0)
+  rawbytes.writeU32LE(info, 0, 28)
+  rawbytes.writeU32LE(info, 4, 7)
+  rawbytes.writeU32LE(info, 12, contentHeight - 1)
+  rawbytes.writeU32LE(info, 16, paneHeight)
+  rawbytes.writeU32LE(info, 20, gLayout.scroll)
+  SetScrollInfo(gLayout.scrollbar, SB_CTL, info, true)
+  show = 0
+  if gLayout.scrollMax > 0 then show = 5 end if
+  ShowWindow(gLayout.scrollbar, show)
+  InvalidateRect(gLayout.viewport, 0, true)
+end function
+
+function _scrollDrawer(offset)
+  global gLayout
+  position = math.max(0, math.min(gLayout.scrollMax, offset))
+  if position == gLayout.scroll then return end if
+  gLayout.scroll = position
+  size = _clientSize()
+  _layoutDrawer(size[0], size[1])
+end function
+
+function _focusDrawerItem(child)
+  global gLayout
+  for each item in gLayout.drawerItems
+    if item.hwnd != child or item.page == 0 or item.page == DRAWER_PROFILE_FOOTER then continue end if
+    box = _drawerPlacement(item, gLayout.viewportWidth, gLayout.viewportHeight)
+    extent = box[3]
+    if item.combo then extent = 32 end if
+    if box[1] < gLayout.scroll then _scrollDrawer(box[1])
+    else if box[1] + extent > gLayout.scroll + gLayout.viewportHeight then _scrollDrawer(box[1] + extent - gLayout.viewportHeight) end if
+    return
+  end for
+end function
+
+struct ChatGeometry
+  sidebar
+  left
+  width
+  top
+  compact
+end struct
+
+function _chatGeometry(width, height, imageMode)
+  sidebar = _sidebarWidth(width)
+  span = math.min(1024, math.max(1, width - sidebar - 44))
+  left = sidebar + (width - sidebar - span) div 2
+  compact = span < 700
+  offset = COMPOSER_TOP_OFFSET
+  if compact and not imageMode then offset = offset + 36 end if
+  if imageMode then
+    offset = 220
+    if compact then offset = 256 end if
+  end if
+  return ChatGeometry(sidebar, left, span, height - offset, compact)
+end function
+
 function _layout()
   global gOpenResult, gOutputFolder, gLiveSpeech, gReadLast, gSpeechInput, gImageWidthLabel, gImageHeightLabel, gImageWidthEdit, gImageHeightEdit
   global gMosaicCheck, gMosaicColumnsLabel, gMosaicRowsLabel, gMosaicColumnsEdit, gMosaicRowsEdit, gMosaicSummary
-  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gHub, gCatalog, gLoad, gResources
+  global gApp, gLayout, gNav, gSpeedLabel, gPendingLabel, gPendingPreview, gProfileUi, gLoad
   if gApp.hwnd == 0 or gApp.transcriptEdit == 0 then return end if
   size = _clientSize()
   width = size[0]
   height = size[1]
-  if width < 960 then width = 960 end if
-  if height < 620 then height = 620 end if
-  gLayout.drawerX = 258
-  mainRight = width
-  contentWidth = mainRight - 247 - 56
-  contentLeft = 247 + ((mainRight - 247 - contentWidth) >> 1)
-  composerOffset = COMPOSER_TOP_OFFSET
+  if width < 200 or height < 200 then return end if
+  _layoutDrawer(width, height)
+  MoveWindow(gLayout.drawerButton, width - 170, height - 46, 150, 34, true)
+  if gLayout.drawerOpen then
+    InvalidateRect(gApp.hwnd, 0, false)
+    return
+  end if
   generator = _selectedGenerator()
-  if generator is not void and generator.extension == ".png" then composerOffset = 220 end if
-  composerTop = height - composerOffset
-  transcriptBottom = composerTop - 16
-  attached = not gLayout.drawerOpen and (gApp.mediaPath != "" or gApp.filePath != "")
+  imageMode = generator is not void and generator.extension == ".png"
+  chat = _chatGeometry(width, height, imageMode)
+  left = chat.left
+  transcriptBottom = chat.top - 16
+  attached = gApp.mediaPath != "" or gApp.filePath != ""
   if attached then
-    labelTop = composerTop - 32
+    labelTop = chat.top - 32
     previewTop = labelTop - 82
     transcriptBottom = previewTop - 12
-    MoveWindow(gPendingPreview, contentLeft + 22, previewTop, contentWidth - 44, 80, true)
-    MoveWindow(gPendingLabel, contentLeft + 22, labelTop, contentWidth - 44, 24, true)
+    MoveWindow(gPendingPreview, left + 22, previewTop, chat.width - 44, 80, true)
+    MoveWindow(gPendingLabel, left + 22, labelTop, chat.width - 44, 24, true)
   end if
   transcript = gApp.transcriptEdit
   anchor = void
   if IsWindowVisible(transcript) then anchor = _scrollAnchor(transcript) end if
-  transcriptTop = 108
+  transcriptTop = 107
   if gLoad is not void and gLoad.active then transcriptTop = 140 end if
-  MoveWindow(transcript, contentLeft + 8, transcriptTop, contentWidth - 16, transcriptBottom - transcriptTop, true)
+  MoveWindow(transcript, left + 8, transcriptTop, chat.width - 16, math.max(32, transcriptBottom - transcriptTop), true)
   if anchor is not void then _restoreScroll(transcript, anchor) end if
-  if gPendingPreview != 0 then
-    if attached then ShowWindow(gPendingPreview, 5) else ShowWindow(gPendingPreview, 0) end if
-  end if
-  if attached then ShowWindow(gPendingLabel, 5) else ShowWindow(gPendingLabel, 0) end if
-  MoveWindow(gApp.inputEdit, contentLeft + 22, composerTop + 18, contentWidth - 44, 62, true)
-  MoveWindow(gApp.imageButton, contentLeft + 16, height - 91, 62, 30, true)
-  MoveWindow(gApp.audioButton, contentLeft + 86, height - 91, 70, 30, true)
-  MoveWindow(gApp.fileButton, contentLeft + 164, height - 91, 70, 30, true)
-  MoveWindow(gOpenResult, contentLeft + 16, height - 91, 162, 30, true)
-  MoveWindow(gOutputFolder, contentLeft + 186, height - 91, 96, 30, true)
-  MoveWindow(gLiveSpeech, contentLeft + 298, height - 91, 156, 30, true)
-  MoveWindow(gImageWidthLabel, contentLeft + 298, height - 84, 45, 20, true)
-  MoveWindow(gImageWidthEdit, contentLeft + 344, height - 91, 60, 30, true)
-  MoveWindow(gImageHeightLabel, contentLeft + 411, height - 84, 42, 20, true)
-  MoveWindow(gImageHeightEdit, contentLeft + 456, height - 91, 60, 30, true)
-  MoveWindow(gMosaicCheck, contentLeft + 16, height - 128, 98, 28, true)
-  MoveWindow(gMosaicColumnsLabel, contentLeft + 122, height - 122, 54, 20, true)
-  MoveWindow(gMosaicColumnsEdit, contentLeft + 178, height - 128, 46, 28, true)
-  MoveWindow(gMosaicRowsLabel, contentLeft + 236, height - 122, 50, 20, true)
-  MoveWindow(gMosaicRowsEdit, contentLeft + 288, height - 128, 46, 28, true)
-  MoveWindow(gMosaicSummary, contentLeft + 352, height - 122, 220, 20, true)
-  MoveWindow(gReadLast, contentLeft + 242, height - 91, 75, 30, true)
-  MoveWindow(gSpeechInput.dictate, contentLeft + 325, height - 91, 85, 30, true)
-  MoveWindow(gSpeechInput.voiceChat, contentLeft + 418, height - 91, 96, 30, true)
-  MoveWindow(gApp.sendButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
-  MoveWindow(gApp.stopButton, contentLeft + contentWidth - 124, height - 94, 110, 34, true)
-  MoveWindow(gLayout.drawerButton, mainRight - 170, height - 47, 150, 36, true)
-  MoveWindow(gNav.newProjectButton, 16, 103, 213, 34, true)
-  MoveWindow(gNav.projectList, 16, 144, 213, 56, true)
-  MoveWindow(gNav.memoryButton, 16, 205, 213, 28, true)
-  MoveWindow(gApp.clearButton, 16, 268, 213, 34, true)
-  MoveWindow(gProfileUi.filterEdit, 16, 309, 213, 29, true)
-  MoveWindow(gNav.chatList, 16, 345, 213, height - 517, true)
-  MoveWindow(gProfileUi.chatCombo, 26, height - 89, 193, 176, true)
-  MoveWindow(gApp.openButton, 16, height - 160, 103, 32, true)
-  MoveWindow(gApp.saveButton, 126, height - 160, 103, 32, true)
-  MoveWindow(gApp.statusLabel, 278, 64, mainRight - 308, 23, true)
-  MoveWindow(gSpeedLabel, mainRight - CHAT_METRICS_WIDTH - 20, 28, CHAT_METRICS_WIDTH, 25, true)
-  catalogWidth = math.min(width - 307, 1320)
-  catalogColumn = (catalogWidth - 18) div 2
-  catalogRight = gLayout.drawerX + 22 + catalogColumn + 18
-  previewHeight = math.min(232, height - 472)
-  for i = 0 to len(gLayout.drawerItems) - 1
-    item = gLayout.drawerItems[i]
-    x = gLayout.drawerX + item.x
-    y = item.y - 82
-    fieldWidth = item.width
-    fieldHeight = item.height
-    if item.page == 9 then
-      fieldWidth = width - gLayout.drawerX - 44
-      if item.hwnd == gResources.details then fieldHeight = height - y - 32 end if
-    end if
-    if item.page == 0 then
-      x = item.x
-      y = item.y
-      if item.hwnd == gProfileUi.pageStatus then
-        x = gLayout.drawerX + 22
-        y = height - 46
-        fieldWidth = width - x - 190
-      end if
-    else if item.page == 1 then
-      profileWidth = math.min(730, width - gLayout.drawerX - 284)
-      if item.width == 400 then fieldWidth = profileWidth end if
-      if item.hwnd == gApp.modelEdit or item.hwnd == gApp.projectorEdit or item.hwnd == gProfileUi.modelName or item.hwnd == gProfileUi.projectorName then fieldWidth = profileWidth - 118 end if
-      if item.hwnd == gApp.modelBrowse or item.hwnd == gApp.projectorBrowse then x = gLayout.drawerX + 260 + profileWidth - item.width end if
-    else if item.page == 3 then
-      if item.x >= 350 then
-        x = catalogRight
-        fieldWidth = catalogWidth - catalogColumn - 18
-      else if item.hwnd == gCatalog.search then
-        x = gLayout.drawerX + 22 + catalogColumn - item.width
-      else if item.hwnd == gCatalog.query then fieldWidth = catalogColumn - 112
-      else if item.hwnd == gCatalog.results then
-        fieldWidth = catalogColumn
-        fieldHeight = height - 310
-      else if item.hwnd == gCatalog.status then
-        fieldWidth = catalogColumn
-        y = height - 78
-      end if
-    else if item.page == 8 and item.width == 302 then fieldWidth = 514
-    else if item.width == 302 and (item.page == 4 or item.page == 7 or item.page == 10) then
-      fieldWidth = width - 330
-      if fieldWidth > 840 then fieldWidth = 840 end if
-    end if
-    if gLayout.drawerPage == 3 then
-      if item.hwnd == gHub.previewEdit then
-        x = catalogRight
-        y = 341
-        fieldWidth = catalogWidth - catalogColumn - 18
-        fieldHeight = previewHeight
-      else if item.hwnd == gHub.downloadButton then
-        x = catalogRight
-        y = 353 + previewHeight
-        fieldWidth = catalogWidth - catalogColumn - 18
-      end if
-    end if
-    MoveWindow(item.hwnd, x, y, fieldWidth, fieldHeight, true)
-  end for
+  show = 0
+  if attached then show = 5 end if
+  ShowWindow(gPendingPreview, show)
+  ShowWindow(gPendingLabel, show)
+  MoveWindow(gApp.inputEdit, left + 18, chat.top + 16, chat.width - 36, 62, true)
+  actionY = height - 91
+  MoveWindow(gApp.imageButton, left + 16, actionY, 62, 30, true)
+  MoveWindow(gApp.audioButton, left + 86, actionY, 80, 30, true)
+  MoveWindow(gApp.fileButton, left + 174, actionY, 78, 30, true)
+  MoveWindow(gOpenResult, left + 16, actionY, 162, 30, true)
+  MoveWindow(gOutputFolder, left + 186, actionY, 96, 30, true)
+  MoveWindow(gLiveSpeech, left + 298, actionY, 156, 30, true)
+  speechX = left + 260
+  speechY = actionY
+  if chat.compact then speechX = left + 16 speechY = actionY - 38 end if
+  MoveWindow(gReadLast, speechX, speechY, 84, 30, true)
+  MoveWindow(gSpeechInput.dictate, speechX + 92, speechY, 85, 30, true)
+  MoveWindow(gSpeechInput.voiceChat, speechX + 185, speechY, 96, 30, true)
+  sizeX = left + 298
+  sizeY = actionY
+  if chat.compact then sizeX = left + 16 sizeY = actionY - 38 end if
+  MoveWindow(gImageWidthLabel, sizeX, sizeY + 7, 45, 20, true)
+  MoveWindow(gImageWidthEdit, sizeX + 46, sizeY, 60, 30, true)
+  MoveWindow(gImageHeightLabel, sizeX + 113, sizeY + 7, 42, 20, true)
+  MoveWindow(gImageHeightEdit, sizeX + 158, sizeY, 60, 30, true)
+  mosaicY = height - 128
+  if chat.compact then mosaicY = mosaicY - 35 end if
+  MoveWindow(gMosaicCheck, left + 16, mosaicY, 98, 28, true)
+  MoveWindow(gMosaicColumnsLabel, left + 122, mosaicY + 6, 54, 20, true)
+  MoveWindow(gMosaicColumnsEdit, left + 178, mosaicY, 46, 28, true)
+  MoveWindow(gMosaicRowsLabel, left + 236, mosaicY + 6, 50, 20, true)
+  MoveWindow(gMosaicRowsEdit, left + 288, mosaicY, 46, 28, true)
+  MoveWindow(gMosaicSummary, left + 352, mosaicY + 6, math.min(220, chat.width - 370), 20, true)
+  MoveWindow(gApp.sendButton, left + chat.width - 124, actionY - 3, 110, 34, true)
+  MoveWindow(gApp.stopButton, left + chat.width - 124, actionY - 3, 110, 34, true)
+  rail = chat.sidebar - 32
+  MoveWindow(gNav.newProjectButton, 16, 103, rail, 34, true)
+  MoveWindow(gNav.projectList, 16, 144, rail, 56, true)
+  MoveWindow(gNav.memoryButton, 16, 205, rail, 28, true)
+  MoveWindow(gApp.clearButton, 16, 268, rail, 34, true)
+  MoveWindow(gProfileUi.filterEdit, 16, 309, rail, 29, true)
+  MoveWindow(gNav.chatList, 16, 345, rail, math.max(40, height - 517), true)
+  MoveWindow(gProfileUi.chatCombo, 26, height - 89, rail - 20, 176, true)
+  button = (rail - 8) div 2
+  MoveWindow(gApp.openButton, 16, height - 160, button, 32, true)
+  MoveWindow(gApp.saveButton, 24 + button, height - 160, button, 32, true)
+  MoveWindow(gApp.statusLabel, chat.sidebar + 24, 64, width - chat.sidebar - 48, 23, true)
+  MoveWindow(gSpeedLabel, width - CHAT_METRICS_WIDTH - 20, 28, CHAT_METRICS_WIDTH, 25, true)
   InvalidateRect(gApp.hwnd, 0, false)
 end function
 
 function _showDrawerItems()
   global gLayout, gApp, gNav, gProfileUi, gCatalog, gHub, gSpeechInput, gWorkspace
+  if gLayout.drawerOpen then ShowWindow(gLayout.viewport, 5)
+  else ShowWindow(gLayout.viewport, 0) ShowWindow(gLayout.scrollbar, 0) end if
   remoteMode = SendMessageW(gProfileUi.kindCombo, CB_GETCURSEL, 0, 0) == 1
   for i = 0 to len(gLayout.drawerItems) - 1
     item = gLayout.drawerItems[i]
     page = gLayout.drawerPage
     profilesPage = page == 1 or page == 2
     toolsPage = page == 6 or page == 7
-    show = item.page == page or item.page == 0 or (item.page == 9 and profilesPage) or (item.page == 10 and toolsPage)
+    profileItem = item.page == DRAWER_PROFILE_COMMON or item.page == DRAWER_PROFILE_FOOTER
+    show = item.page == page or item.page == 0 or (profileItem and profilesPage) or (item.page == DRAWER_TOOLS_COMMON and toolsPage)
     if item.hwnd == gSpeechInput.model or item.hwnd == gSpeechInput.projector then show = show and gWorkspace.asrEngine != "nemotron" end if
     if item.hwnd == gSpeechInput.nemotronStatus then show = show and gWorkspace.asrEngine == "nemotron" end if
     if page == 3 and (item.hwnd == gHub.previewEdit or item.hwnd == gHub.downloadButton) then show = true end if
@@ -2655,6 +3041,10 @@ function _showDrawerItems()
     else ShowWindow(item.hwnd, 0) end if
     if show then InvalidateRect(item.hwnd, 0, true) end if
   end for
+  if gLayout.drawerOpen then
+    size = _clientSize()
+    _layoutDrawer(size[0], size[1])
+  end if
 end function
 
 function _toggleDrawer()
@@ -2702,13 +3092,15 @@ function _selectDrawerPage(page)
   global gLayout, gApp, gHub, gCatalog, gNav, gWorkspace, gProfileUi, gAccess, gResources
   previous = gLayout.drawerPage
   gLayout.drawerPage = page
-  if previous != page then _settingsStatus("") end if
+  if previous != page then
+    gLayout.scroll = 0
+    _settingsStatus("")
+  end if
   if previous != page and (previous == 3 or page == 3 or previous == 8 or page == 8) and not gHub.downloading then
     if page == 3 then _catalogChoiceChanged()
     else _invalidateHubPreview() end if
   end if
   _showDrawerItems()
-  if previous == 3 or page == 3 then _layout() end if
   InvalidateRect(gApp.hwnd, 0, false)
   if page == 1 then SetFocus(gProfileUi.nameEdit)
   else if page == 2 then SetFocus(gApp.tempEdit)
@@ -5866,10 +6258,46 @@ function _command(id)
 end function
 
 function _wndproc(hwnd, message, wParam, lParam)
-  global gApp, gHub, gGdiToken, gNav, gInference, gSpeechInput
+  global gApp, gHub, gGdiToken, gNav, gInference, gSpeechInput, gLayout
   if message == WM_CREATE then _buildControls(hwnd) return 0 end if
   if message == WM_SIZE then _layout() return 0 end if
+  if message == WM_GETMINMAXINFO then
+    limits = bytes(40, 0)
+    MoveNativeBytes(nativeBytesPtr(limits), lParam, 40)
+    rawbytes.writeU32LE(limits, 24, 880)
+    rawbytes.writeU32LE(limits, 28, 590)
+    MoveNativeBytes(lParam, nativeBytesPtr(limits), 40)
+    return 0
+  end if
+  if message == WM_MOUSEWHEEL and gLayout.drawerOpen then
+    delta = (wParam >> 16) & 0xFFFF
+    if delta >= 0x8000 then delta = delta - 0x10000 end if
+    _scrollDrawer(gLayout.scroll - delta * 60 div 120)
+    return 0
+  end if
+  if message == WM_VSCROLL and gLayout.drawerOpen and lParam == gLayout.scrollbar then
+    code = wParam & 0xFFFF
+    position = gLayout.scroll
+    if code == 0 then position = position - 30
+    else if code == 1 then position = position + 30
+    else if code == 2 then position = position - gLayout.viewportHeight + 30
+    else if code == 3 then position = position + gLayout.viewportHeight - 30
+    else if code == 4 or code == 5 then
+      info = bytes(28, 0)
+      rawbytes.writeU32LE(info, 0, 28)
+      rawbytes.writeU32LE(info, 4, 16)
+      if GetScrollInfo(gLayout.scrollbar, SB_CTL, info) then position = rawbytes.readU32LE(info, 24) end if
+    else if code == 6 then position = 0
+    else if code == 7 then position = gLayout.scrollMax end if
+    _scrollDrawer(position)
+    return 0
+  end if
   if message == WM_PAINT then _paint() return 0 end if
+  if message == WM_PRINTCLIENT then
+    size = _clientSize()
+    _paintClient(wParam, size[0], size[1])
+    return 0
+  end if
   if message == WM_ERASEBKGND then return 1 end if
   if message == WM_DRAWITEM then
     kind = bytes(4, 0)
@@ -5985,7 +6413,7 @@ function main(args)
   smokeRepo = ""
   smokeFilename = ""
   if len(args) > 0 then
-    if args[0] == "--smoke-scroll" or args[0] == "--smoke-markdown" then
+    if args[0] == "--smoke-scroll" or args[0] == "--smoke-markdown" or args[0] == "--smoke-render-views" then
       if len(args) != 2 then return 2 end if
       smokeMode = args[0]
       smokeOutput = args[1]
@@ -6067,7 +6495,7 @@ function main(args)
   if typeof(gInstalledModules) == "error" then MessageBoxW(0, gInstalledModules.message, "MiniLLMGui", 0x10) return 2 end if
   gPalette = _palette(gWorkspace.theme)
   _createSkin()
-  gLayout = UiLayout(false, false, 930, [], 0, 5, 0, 0, 0, 0, 0, 0)
+  gLayout = UiLayout(false, false, 930, [], 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
   gHub = HubControls(0, 0, 0, 0, 0, 0, 0, [], void, void, false, "", "", 0, "", "", "", false, void, void)
   gCatalog = CatalogControls(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], [], [], void, false, hub.HUGGING_FACE)
   gLoad = LoadState(void, void, false, 0, "", "", 0, 0, void)
@@ -6131,6 +6559,15 @@ function main(args)
   UpdateWindow(hwnd)
   _layout()
   if smokeOutput != "" then
+    if smokeMode == "--smoke-render-views" then
+      result = try(_renderViews(smokeOutput))
+      if typeof(result) == "error" then
+        fs.writeAllText(paths.join(smokeOutput, "error.txt"), result.message)
+      end if
+      DestroyWindow(hwnd)
+      if typeof(result) == "error" then return 1 end if
+      return 0
+    end if
     if smokeMode == "--smoke-chat-menu" then
       result = try(_smokeChatMenu(smokeMediaPath))
       if typeof(result) == "error" then result = result.message end if
@@ -6398,6 +6835,14 @@ function main(args)
   end if
   message = bytes(48, 0)
   while GetMessageW(message, 0, 0, 0) > 0
+    if gLayout.drawerOpen and rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 9 then
+      next = GetNextDlgTabItem(gApp.hwnd, GetFocus(), (GetKeyState(16) & 0x8000) != 0)
+      if next != 0 then
+        _focusDrawerItem(next)
+        SetFocus(next)
+        continue
+      end if
+    end if
     if rawbytes.readU32LE(message, 8) == WM_KEYDOWN and rawbytes.readU32LE(message, 16) == 13 and (GetKeyState(16) & 0x8000) == 0 then
       focus = GetFocus()
       if focus == gApp.inputEdit then _send() continue end if
