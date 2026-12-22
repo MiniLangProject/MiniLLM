@@ -189,6 +189,13 @@ function installed()
   return cached
 end function
 
+function compatibilityPreset(path)
+  filename = strings.toLowerAscii(paths.fileName(path))
+  for each preset in installed().presets
+    if preset.compatibility and strings.toLowerAscii(preset.filename) == filename then return preset end if
+  end for
+end function
+
 function streamingSpeech(id)
   model = installed().byId.get(id)
   if model is not void then return model.speech end if

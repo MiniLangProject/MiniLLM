@@ -22,11 +22,12 @@ reader uses `std.json` from the compiler checkout.
 tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
 kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
 kernels that MiniLang loads and executes through the drivers. Windows and
-Linux use system libraries to read images and audio. The chat build and runtime
-are independent of `llama.cpp`, GGML, and `libmtmd`.
+Linux use system libraries to read images and audio. Four Windows catalog presets use an
+optional local `llama.cpp` runtime for additional GGUF formats and efficient
+memory-mapped inference.
 
 `std.llm_chat` provides chat, agents, and tool calls. Tool handlers and
-optional approval callbacks are MiniLang functions. Chat inference runs directly in the local application process.
+optional approval callbacks are MiniLang functions.
 
 ## Backends
 
@@ -147,6 +148,15 @@ On Windows, Hugging Face models live under
 `%APPDATA%\MiniLLM\Models\<author>--<repository>`. ModelScope models live under
 `%APPDATA%\MiniLLM\Models\ModelScope\<author>--<repository>`.
 Both sources appear in **Local models** and can be selected for a profile.
+On Windows, the catalog presets for LFM2 350M, Qwen3-VL MoE 30B, Qwen3 Next
+80B and Llama 4 Scout use a local compatibility runtime. Install it once with
+`scripts/windows/setup-compat.ps1`. The script verifies the pinned archive.
+MiniLLM starts the runtime on loopback when a matching GGUF is loaded and
+stops it when the model closes. These entries use the model's embedded chat
+template and start with memory-mapped CPU inference. Choose Vulkan explicitly
+to offload layers. Large checkpoints can still be slow on a machine that has
+to page weights from disk.
+
 The GUI saves profiles and the default selection in
 `%APPDATA%\MiniLLM\model-profiles.json`. It can import the previous
 `settings.json` as a profile on first use. The workspace index lives in

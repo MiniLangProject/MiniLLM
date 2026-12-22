@@ -5,6 +5,8 @@ package std.llm_chat
 import std.llm as llm
 #if TARGET_OS == "windows"
 import std.llm_remote as remote
+import std.llm_compat as compat
+import std.llm_model_plugins as modelPlugins
 #endif
 import std.llm_settings as cfg
 import std.llm_json as json
@@ -726,6 +728,14 @@ struct Chat
       return _bad("remote inference is available on Windows")
 #endif
     end if
+#if TARGET_OS == "windows"
+    if modelPlugins.compatibilityPreset(settings.modelPath) is not void then
+      compatible = try(compat.open(settings))
+      if typeof(compatible) == "error" then return compatible end if
+      if progress is not void then progress.session(1, 1) end if
+      return Chat(remote.RemoteModel(compatible.backend), compatible, settings, "remote", list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
+    end if
+#endif
     model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend, progress))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
@@ -1182,7 +1192,8 @@ struct Chat
   end function
 
   function applyHistory(history)
-    if history.modelPath != this.settings.modelPath or not _matchingHistoryProfile(this.profile, history.profile) or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    compatibleProfile = _matchingHistoryProfile(this.profile, history.profile) or (this.profile == "remote" and this.settings.remoteEndpoint == "")
+    if history.modelPath != this.settings.modelPath or not compatibleProfile or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
     this.reset()
     this.summary = history.summary
     this.messages.addAll(history.messages)

@@ -50,6 +50,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\generators.csv"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\windows\setup-generators.ps1"; DestDir: "{app}\scripts\windows"; Flags: ignoreversion
+Source: "..\scripts\windows\setup-compat.ps1"; DestDir: "{app}\scripts\windows"; Flags: ignoreversion
 Source: "..\scripts\nemotron-assets.csv"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\windows\install-nemotron.ps1"; DestDir: "{app}\scripts\windows"; Flags: ignoreversion
 

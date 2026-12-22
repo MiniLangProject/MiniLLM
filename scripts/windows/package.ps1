@@ -29,6 +29,7 @@ try {
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/generators.csv') -Destination (Join-Path $target 'scripts')
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-generators.ps1') -Destination (Join-Path $target 'scripts/windows')
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-compat.ps1') -Destination (Join-Path $target 'scripts/windows')
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/nemotron-assets.csv') -Destination (Join-Path $target 'scripts')
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-nemotron.ps1') -Destination (Join-Path $target 'scripts/windows')
   @'
@@ -39,6 +40,8 @@ public GGUF directly from Hugging Face.
 Downloaded models: %APPDATA%\MiniLLM\Models
 Saved app settings: %APPDATA%\MiniLLM\settings.json
 Install the Vulkan driver for your GPU before starting either application.
+Install the local compatibility runtime for LFM2, Qwen3-VL MoE, Qwen3 Next
+and Llama 4 Scout with .\scripts\windows\setup-compat.ps1.
 For terminal chat, run:
   .\MiniLLCli.exe --model C:\path\to\model.gguf
 For image or audio input in the GUI, select a matching projector before loading the model.

@@ -11,6 +11,7 @@ import std.bytes as rawbytes
 import std.llm_gguf as gguf
 import std.llm_loaders as loaders
 import std.llm_model_plugins as plugins
+import std.llm_compat as compat
 import std.llm_json as json
 import std.ds.list as lists
 import std.math as math
@@ -570,9 +571,13 @@ function inspect(repo, filename, revision, projectorName, context, source = HUGG
     projectorStamp = checkedProjector[1]
     projectorBytes = projector.fileSize
   end if
-  report = loaders.inspect(checkedModel[0], context, projector)
-  tested = []
   preset = matchingPreset(repo, filename)
+  useCompatibility = preset is not void and preset.compatibility and source == HUGGING_FACE and revision == preset.revision
+  report = loaders.inspect(checkedModel[0], context, projector, useCompatibility)
+  if useCompatibility and not compat.available() then
+    report.problems = report.problems + ["Lokale Laufzeit fehlt. Starte scripts/windows/setup-compat.ps1 vor der Ausführung."]
+  end if
+  tested = []
   if source == HUGGING_FACE and preset is not void and revision == preset.revision and revision != "main" then
     if preset.textTests != "" then tested = [preset.textTests] end if
     if projectorName == preset.projector and preset.projectorTests != "" then tested = tested + [preset.projectorTests] end if

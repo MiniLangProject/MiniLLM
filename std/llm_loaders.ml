@@ -108,11 +108,18 @@ function _decoderMemory(file, entry, context, weights)
   return weights + cache + recurrentBytes + workspace
 end function
 
-function inspect(file, context, projector)
+function inspect(file, context, projector, compatibility = false)
   architecture = file.scalar("general.architecture", "")
   entry = find(file)
   kinds = _tensorInfo(file, entry, false)
   problems = []
+  if compatibility and entry is not void then
+    limit = _integer(file, entry.architecture + ".context_length", 0, 1048576)
+    if limit > 0 and context > limit then problems = problems + ["Gewählter Kontext überschreitet das Modelllimit (" + str(limit) + ")."] end if
+    if _integer(file, "split.count", 1, 65535) > 1 then problems = problems + ["Dieses Modell besteht aus mehreren GGUF-Teilen."] end if
+    if projector is not void then problems = problems + ["Dieser Katalogeintrag unterstützt in MiniLLM Texteingaben."] end if
+    return Compatibility(architecture, entry.name + " · lokale llama.cpp-Laufzeit", kinds[0], problems, file.fileSize, 0, context)
+  end if
   if entry is void then
     problems = ["Kein MiniLLM-Loader für diese Architektur oder Variante."]
   else if not tokenizer.supports(file) then

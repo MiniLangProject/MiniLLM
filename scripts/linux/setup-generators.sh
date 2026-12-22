@@ -29,10 +29,8 @@ fetch_asset() {
 }
 
 while IFS=, read -r key name url sha; do
-  # "all" installs the standard models. INT8 requires a compatible NVIDIA GPU.
   case "$key" in
     Model) continue ;;
-    flux3-int8) [[ "$model" == flux3-int8 ]] || continue ;;
     flux3-shared) [[ "$model" == all || "$model" == flux3 || "$model" == flux3-int8 ]] || continue ;;
     *) [[ "$model" == all || "$model" == "$key" ]] || continue ;;
   esac

@@ -1783,8 +1783,13 @@ function _refreshResources()
     detail = detail + gLoad.name + " · wird geladen (" + str(gLoad.percent) + " %)\r\n\r\n"
     found = true
   end if
-  if gApp.conversation is not void and not (gLoad.active and gLoad.worker is void) and gApp.conversation.profile != "remote" then
-    detail = detail + _resourceModel(paths.fileName(gApp.conversation.settings.modelPath), gApp.conversation.model, gApp.conversation.settings.projectorPath)
+  if gApp.conversation is not void and not (gLoad.active and gLoad.worker is void) and gApp.conversation.settings.remoteEndpoint == "" then
+    loaded = paths.fileName(gApp.conversation.settings.modelPath)
+    if gApp.conversation.profile == "remote" then
+      detail += loaded + "\r\n  " + gApp.conversation.model.device + " · eigener lokaler Prozess\r\n\r\n"
+    else
+      detail += _resourceModel(loaded, gApp.conversation.model, gApp.conversation.settings.projectorPath)
+    end if
     found = true
   end if
   if gSpeechInput.recognizer is not void then
@@ -3980,7 +3985,7 @@ end function
 function _setupTurnTools(conversation, turn)
   conversation.tools.clear()
   policy = turn.policy
-  if conversation.profile == "qwen3asr" or (conversation.profile == "remote" and not policy.remoteTools) then return true end if
+  if conversation.profile == "qwen3asr" or (turn.settings.remoteEndpoint != "" and not policy.remoteTools) then return true end if
   installed = turn.modules
   toolsToAdd = [
     ["web_search", "Search public websites and return source URLs and excerpts. Send only public search terms.", [chat.TypedParameter("query", "Public web search query", true, "string")], _webSearch],

@@ -35,7 +35,7 @@ function Get-GeneratorAsset([string]$Url, [string]$Destination, [string]$Sha256)
 
 [IO.Directory]::CreateDirectory($Root) | Out-Null
 # SD quantizes the standard checkpoint during loading.
-$models = if ($Model -eq 'all') { @('flux3', 'sd35', 'drama3') } else { $Model }
+$models = if ($Model -eq 'all') { @('flux3', 'flux3-int8', 'sd35', 'drama3') } else { $Model }
 foreach ($key in $models) {
   $groups = @($key)
   if ($key -eq 'sd35-int8') { $groups = @('sd35') }

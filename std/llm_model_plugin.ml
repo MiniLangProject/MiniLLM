@@ -35,6 +35,7 @@ struct Preset
   textTests
   projectorTests
   order
+  compatibility = false
 
   function downloadUrl()
     return this._url(this.filename)

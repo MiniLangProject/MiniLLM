@@ -27,7 +27,11 @@ function _loader(arch, name, recognize, readDecoder, graph, recurrent, media, ke
 end function
 
 function _preset(title, repo, filename, projector, revision, textTests, projectorTests, order)
-  return contract.Preset(title, repo, filename, projector, revision, textTests, projectorTests, order)
+  return contract.Preset(title, repo, filename, projector, revision, textTests, projectorTests, order, false)
+end function
+
+function _compatibilityPreset(title, repo, filename, projector, revision, textTests, projectorTests, order)
+  return contract.Preset(title, repo, filename, projector, revision, textTests, projectorTests, order, true)
 end function
 
 function _asset(filename, url, sha256)
@@ -88,6 +92,7 @@ function lookup(name)
   if name == "loader" then return _loader end if
   if name == "textLoader" then return contract.textLoader end if
   if name == "preset" then return _preset end if
+  if name == "compatibilityPreset" then return _compatibilityPreset end if
   if name == "decoder" then return contract.decoder end if
   if name == "generator" then return contract.generator end if
   if name == "generatorVariant" then return _generator end if

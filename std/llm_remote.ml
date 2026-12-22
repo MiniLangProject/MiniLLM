@@ -126,6 +126,28 @@ function _message(role, content)
   return json.object(["role", "content"], [json.string(role), json.string(content)])
 end function
 
+function probeLocal(port, key)
+  client = WinHttpOpen("MiniLLM/1.0", 1, 0, 0, 0)
+  if client == 0 then return false end if
+  defer WinHttpCloseHandle(client)
+  WinHttpSetTimeouts(client, 500, 500, 500, 500)
+  connection = WinHttpConnect(client, "127.0.0.1", port, 0)
+  if connection == 0 then return false end if
+  defer WinHttpCloseHandle(connection)
+  request = WinHttpOpenRequest(connection, "GET", "/v1/models", 0, 0, 0, 0)
+  if request == 0 then return false end if
+  defer WinHttpCloseHandle(request)
+  option = bytes(4)
+  raw.writeU32LE(option, 0, DISABLE_REDIRECTS)
+  if not WinHttpSetOption(request, DISABLE_FEATURE, option, 4) then return false end if
+  if not WinHttpAddRequestHeaders(request, "Authorization: Bearer " + key + "\r\n", 0xFFFFFFFF, 0x20000000) then return false end if
+  if not WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(request, 0) then return false end if
+  status = bytes(4)
+  size = bytes(4)
+  raw.writeU32LE(size, 0, 4)
+  return WinHttpQueryHeaders(request, STATUS_CODE_NUMBER, 0, status, size, 0) and raw.readU32LE(status, 0) == 200
+end function
+
 struct RemoteCall
   id
   name
@@ -237,6 +259,10 @@ struct RemoteSession
   end function
 
   function begin(settings, history, summary, schemas)
+    return this.beginWithKey(settings, history, summary, schemas, "")
+  end function
+
+  function beginWithKey(settings, history, summary, schemas, loopbackKey)
     this.close()
     this.buffer = bytes(0)
     this.result = ""
@@ -257,7 +283,10 @@ struct RemoteSession
       return _bad("Für einen API-Schlüssel außerhalb von localhost ist HTTPS erforderlich.")
     end if
     key = ""
-    if settings.keyEnvironment != "" then
+    if loopbackKey != "" then
+      if target.host != "127.0.0.1" then return _bad("Ein lokaler Laufzeitschlüssel darf nur für Loopback verwendet werden.") end if
+      key = loopbackKey
+    else if settings.keyEnvironment != "" then
       key = process.environment(settings.keyEnvironment)
       if typeof(key) != "string" or key == "" then return _bad("API-Schlüssel fehlt in " + settings.keyEnvironment + ".") end if
     else if settings.protectedApiKey != "" then
@@ -296,6 +325,14 @@ struct RemoteSession
       keys = keys + ["temperature", "top_p"]
       values = values + [json.number(settings.temperature), json.number(settings.topP)]
     end if
+    if loopbackKey != "" then
+      keys = keys + ["top_k", "repeat_penalty"]
+      values = values + [json.number(settings.topK), json.number(settings.repeatPenalty)]
+      if settings.seed > 0 then
+        keys = keys + ["seed"]
+        values = values + [json.number(settings.seed)]
+      end if
+    end if
     if len(settings.stopSequences) > 0 then
       stops = []
       for each stop in settings.stopSequences
@@ -314,7 +351,9 @@ struct RemoteSession
     if typeof(data) == "error" then return data end if
     count = len(data)
     this.startedAt = clock.ticks()
-    this.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
+    proxy = 0
+    if target.host == "127.0.0.1" or target.host == "localhost" then proxy = 1 end if
+    this.session = WinHttpOpen("MiniLLM/1.0", proxy, 0, 0, 0)
     if this.session == 0 then return this._fail("WinHTTP konnte nicht gestartet werden.") end if
     if not WinHttpSetTimeouts(this.session, this.timeout, this.timeout, this.timeout, this.timeout) then return this._fail("WinHTTP-Zeitlimit konnte nicht gesetzt werden.") end if
     this.connection = WinHttpConnect(this.session, target.host, target.port, 0)
@@ -501,4 +540,6 @@ struct RemoteSession
   function resultText()
     return this.result
   end function
+
+  function executionBackend() return "remote" end function
 end struct

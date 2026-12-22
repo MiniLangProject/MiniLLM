@@ -205,6 +205,8 @@ function tensorTypeName(kind)
   if kind == TYPE_Q4_K then return "Q4_K" end if
   if kind == TYPE_Q5_K then return "Q5_K" end if
   if kind == TYPE_Q6_K then return "Q6_K" end if
+  if kind == 16 then return "IQ2_XXS" end if
+  if kind == 17 then return "IQ2_XS" end if
   if kind == TYPE_IQ3_XXS then return "IQ3_XXS" end if
   if kind == TYPE_IQ4_XS then return "IQ4_XS" end if
   return "GGML #" + str(kind)
