@@ -13,3 +13,44 @@ On 0e0c62d all five formats in Qwen3.5-2B (F32, Q4_K, Q5_K, Q6_K, Q8_0) passed s
 On 884e8de the scalar comparison, reset and rewind passed. The Windows CPU CLI and GUI compiled with MiniLangCompilerML 1.3.37 and the CLI reported cpu-avx2 with Hello and Bye. Merge with c33cdf3 preserves its plugin build and installer entries. Plugin integration untested. Next scripts/windows/build.ps1 -Backend CPU -CompilerRoot ../MiniLangCompilerOptimization/MiniLangCompilerML and run build/windows-x64-cpu/MiniLLCli.exe --cpu --model <file> --reasoning off --max-tokens 12. No package build.
 
 On f81cbdd, the Windows model plugins and CLI built and Qwen3.5-2B answered Hello and Bye on cpu-avx2, reusing 30 prompt tokens. GUI build in progress. The portable batch smoke passed on Windows and WSL on the pinned version. Merged the concurrent 37a3de model loaders. Combined version untested. Next rebuild the Windows model plugins, then compile apps/MiniLLCli.ml and apps/MiniLLMGui.ml with MLLM_CPU_AVX2=1 and repeat the two-turn CPU probe.
+
+## Integration checks on Windows x64
+
+The concurrent model loader merge d69ed6d passed the CPU CLI and GUI builds
+with MiniLangCompilerPy 1.3.37 and the model DLLs compiled with
+MiniLangCompilerML 1.3.37. The first manual plugin build used a relative
+output directory and failed to create the output file. Using the absolute
+path from build.ps1 worked. Use only build/imports for the tests after a
+plugin build. Adding the original standard library as a second include
+directory produced an ambiguous import.
+
+The numeric tests passed for F32, Q4_K, Q5_K, Q6_K and Q8_0 and for mixed
+recurrent and attention layers across batched input, rewind, reset and
+single-token evaluation. Qwen3.5-2B-Q4_K_M opened in 1281 ms on a Ryzen 9
+9900X and returned Hello, Bye and Hello in 625, 563 and 500 ms with 0, 30
+and 52 reused tokens. A separate CLI run with one worker, batch 7,
+temperature 0.1, repeat penalty 1.05 and /reset passed with no reuse after
+reset. Timings are local observations with a warm file cache.
+
+To repeat after running the Windows CPU build, set $gguf to the local model
+file and $compilerPy to the MiniLangCompilerPy 1.3.37 repository directory.
+
+```powershell
+$out = 'build/windows-x64-cpu'
+foreach ($name in 'llm_packed_cpu','llm_qwen_cpu_chat') {
+    & python "$compilerPy/mlc_win64.py" "tests/$name.ml" "$out/$name.exe" -I build/imports --target windows-x64 --gc-concurrent --gc-limit 256m --heap-reserve 80g -DMLLM_CPU_AVX2=1
+    if ($LASTEXITCODE) { throw "Compile failed for $name" }
+    & "./$out/$name.exe" $gguf
+    if ($LASTEXITCODE) { throw "Check failed for $name" }
+}
+```
+
+The Windows CPU build via scripts/windows/build.ps1 completed with both
+the CLI and GUI on f81cbdd. On d69ed6d the GUI was compiled, the CLI and
+numeric tests were executed. No installer, package, GPU benchmark or
+Linux SIMD backend was tested. The pinned Windows consumer also ran
+the real MiniCrypTool2 agent with Qwen3.5-2B from an empty document,
+saved three components with two connections, and observed the output
+KDOOR for HALLO. The less specific first attempt hit the tool round limit.
+The exact guided prompt and commands are in MiniCrypTool2 CrypLLM/README.md.
+Next run scripts/windows/build.ps1 -Backend CPU for a fresh local build.
