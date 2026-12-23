@@ -23,7 +23,7 @@ $obj = Join-Path $dir "MiniLLMCpu-$PID.obj"
 try {
     & "$bin/ml64.exe" /nologo /c "/Fo$obj" "$root/kernels/cpu_x64.asm"
     if ($LASTEXITCODE) {throw 'Cannot assemble MiniLLM CPU kernels'}
-    $exports = 'CpuReady','CpuProject','CpuNorm','CpuGate','CpuConv','CpuRankUpdate','CpuRotate','CpuAttend' | ForEach-Object { "/export:$_" }
+    $exports = 'CpuReady','CpuProject','CpuNorm','CpuGate','CpuConv','CpuRankUpdate','CpuRotate','CpuAttend','CpuBest' | ForEach-Object { "/export:$_" }
     & "$bin/link.exe" /nologo /dll /noentry /nodefaultlib /noimplib /machine:x64 /dynamicbase /nxcompat /Brepro "/out:$dir/MiniLLMCpu.dll" @exports $obj
     if ($LASTEXITCODE) {throw 'Cannot link MiniLLM CPU kernels'}
 } finally {

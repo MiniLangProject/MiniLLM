@@ -583,4 +583,24 @@ scale_output:
     vzeroupper
     ret
 CpuAttend ENDP
+
+; Strict comparison retains the first index on ties.
+CpuBest PROC
+    xor eax,eax
+    vmovss xmm0,dword ptr [rcx]
+    mov r8d,1
+best_next:
+    cmp r8,rdx
+    jae best_done
+    vmovss xmm1,dword ptr [rcx+r8*4]
+    vucomiss xmm1,xmm0
+    jbe best_keep
+    vmovaps xmm0,xmm1
+    mov rax,r8
+best_keep:
+    inc r8
+    jmp best_next
+best_done:
+    ret
+CpuBest ENDP
 END

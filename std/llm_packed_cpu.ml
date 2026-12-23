@@ -4,6 +4,9 @@ package std.llm_packed_cpu
 import std.llm_gguf as gguf
 import std.llm_tensor as tensor
 import std.math as math
+import std.time as clock
+
+extern function _best(values as bytes, count as u64) from "MiniLLMCpu.dll" symbol "CpuBest" returns u64
 
 extern function ready() from "MiniLLMCpu.dll" symbol "CpuReady" returns i32
 extern function _project(weights as ptr, inputs as ptr, outputs as ptr, scratch as bytes, kind as u64, vectorBytes as u64, stride as u64, rows as u64, batch as u64) from "MiniLLMCpu.dll" symbol "CpuProject" returns void
@@ -95,3 +98,258 @@ function gated(input, other, op)
   _gate(nativeBytesPtr(input), nativeBytesPtr(other), nativeBytesPtr(input), len(input), op)
   return input
 end function
+
+// Packed storage is private to the text-only Qwen3.5 CPU session.
+// Retain the scalar decoder for other architectures, formats and projectors.
+struct LayerState
+  norm
+  ffnNorm
+  qNorm
+  kNorm
+  taps
+  history
+  recurrent
+  keys
+  values
+end struct
+
+function _scalar(value)
+  return tensor.packFloat32([value,0.0,0.0,0.0])
+end function
+
+function _snapshot(data)
+  result = bytes(len(data))
+  _copy(nativeBytesPtr(result),nativeBytesPtr(data),len(data))
+  return result
+end function
+
+function accepts(model)
+  if ready() != 1 or model.moe or not model.recurrent or model.width % 32 != 0 then return false end if
+  if model.headWidth % 8 != 0 or len(model.rope) < 8 or len(model.rope) % 8 != 0 then return false end if
+  if not supported(model.embedding) or not supported(model.output) then return false end if
+  for each layer in model.layers
+    for each m in layer.projections()
+      if not supported(m) then return false end if
+    end for
+    a = layer.attention
+    if layer.linear then
+      if a.fusedBA is not void or not a.tiled or a.convWidth != 4 or a.headWidth % 8 != 0 then return false end if
+    else if not a.gated then
+      return false
+    end if
+  end for
+  return true
+end function
+
+function create(model, context)
+  if context < 1 or context > model.contextLimit then return error(1794,"invalid Qwen context size") end if
+  layers = array(len(model.layers))
+  for i = 0 to len(layers)-1
+    layer = model.layers[i]
+    a = layer.attention
+    state = LayerState(tensor.packFloat32(layer.attentionNorm),tensor.packFloat32(layer.feedForwardNorm),void,void,void,void,void,void,void)
+    if layer.linear then
+      taps = array(len(a.convolution))
+      channels = a.qkv.rows
+      for j = 0 to channels-1
+        for t = 0 to 3
+          taps[t*channels+j] = a.convolution[j*4+t]
+        end for
+      end for
+      state.taps = tensor.packFloat32(taps)
+      state.history = bytes(channels*12)
+      state.recurrent = bytes(a.valueHeads*a.headWidth*a.headWidth*4)
+      state.qNorm = tensor.packFloat32(a.norm)
+    else
+      state.qNorm = tensor.packFloat32(a.queryNorm)
+      state.kNorm = tensor.packFloat32(a.keyNorm)
+      state.keys = bytes(context*a.key.rows*4)
+      state.values = bytes(context*a.value.rows*4)
+    end if
+    layers[i] = state
+  end for
+  return Session(model,layers,context,0,void,_scalar(model.epsilon),tensor.packFloat32(model.finalNorm),_scalar(1.0/math.sqrt(model.headWidth)),bytes((context+7)*4),false,false)
+end function
+
+function _delta(a,state,input,pool,batch,eps)
+  mixed = project(a.qkv,input,pool)
+  gates = project(a.gate,input,pool)
+  alphas = tensor.unpackFloat32(project(a.alpha,input,pool))
+  betas = tensor.unpackFloat32(project(a.beta,input,pool))
+  stride = a.headWidth*4
+  keySize = stride*a.keyHeads
+  valueSize = stride*a.valueHeads
+  scale = 1.0/math.sqrt(a.headWidth)
+  attended = bytes(len(gates))
+  data = bytes(a.qkv.rows*4)
+  base = nativeBytesPtr(data)
+  for t = 0 to batch-1
+    _conv(nativeBytesPtr(mixed)+t*len(data),state.history,state.taps,data,len(data))
+    _gate(base,0,base,len(data),3)
+    _norm(base,0,base,stride,a.keyHeads*2,eps)
+    dst = nativeBytesPtr(attended)+t*valueSize
+    for head = 0 to a.valueHeads-1
+      index = t*a.valueHeads+head
+      alpha = alphas[index]+a.dt[head]
+      if alpha <= 20.0 then alpha = math.ln1p(math.exp(alpha)) end if
+      decay = math.exp(a.decay[head]*alpha)
+      rate = 0.0
+      if betas[index] >= -80.0 then rate = 1.0/(1.0+math.exp(-betas[index])) end if
+      factors = tensor.packFloat32([decay,rate,scale,0.0])
+      query = base+(head%a.keyHeads)*stride
+      _update(nativeBytesPtr(state.recurrent)+head*stride*a.headWidth,query,query+keySize,base+2*keySize+head*stride,dst+head*stride,stride,factors)
+    end for
+    _norm(dst,nativeBytesPtr(state.qNorm),dst,stride,a.valueHeads,eps)
+  end for
+  return gated(gates,attended,0)
+end function
+
+function _angles(rope,position)
+  n = len(rope)
+  angles = array(n*2)
+  for i = 0 to n-1
+    angle = position*rope[i]
+    angles[i] = math.cos(angle)
+    angles[i+n] = math.sin(angle)
+  end for
+  return tensor.packFloat32(angles)
+end function
+
+function _dense(session,a,state,input,batch)
+  model = session.model
+  queries = project(a.queryGate,input,session.pool)
+  keys = project(a.key,input,session.pool)
+  values = project(a.value,input,session.pool)
+  stride = model.headWidth*4
+  kv = stride*model.kvHeadCount
+  size = stride*model.headCount
+  group = model.headCount div model.kvHeadCount
+  query = bytes(size)
+  gate = bytes(size)
+  output = bytes(batch*size)
+  _norm(nativeBytesPtr(keys),nativeBytesPtr(state.kNorm),nativeBytesPtr(keys),stride,batch*model.kvHeadCount,session.eps)
+  _copy(nativeBytesPtr(state.values)+session.position*kv,nativeBytesPtr(values),len(values))
+  for t = 0 to batch-1
+    position = session.position+t
+    q = nativeBytesPtr(query)
+    g = nativeBytesPtr(gate)
+    source = nativeBytesPtr(queries)+2*t*size
+    for head = 0 to model.headCount-1
+      _copy(q+head*stride,source+2*head*stride,stride)
+      _copy(g+head*stride,source+(2*head+1)*stride,stride)
+    end for
+    _norm(q,nativeBytesPtr(state.qNorm),q,stride,model.headCount,session.eps)
+    angles = _angles(model.rope,position)
+    _rotate(q,angles,stride,len(angles) div 2,model.headCount)
+    k = nativeBytesPtr(keys)+t*kv
+    _rotate(k,angles,stride,len(angles) div 2,model.kvHeadCount)
+    _copy(nativeBytesPtr(state.keys)+position*kv,k,kv)
+    dst = nativeBytesPtr(output)+t*size
+    for head = 0 to model.headCount-1
+      offset = (head div group)*stride
+      _attend(q+head*stride,nativeBytesPtr(state.keys)+offset,nativeBytesPtr(state.values)+offset,dst+head*stride,session.scores,position+1,stride,kv,session.scale)
+    end for
+    _gate(g,dst,dst,size,1)
+  end for
+  return output
+end function
+
+struct Session
+  model
+  states
+  capacity
+  position
+  pool
+  eps
+  finalNorm
+  scale
+  scores
+  greedy
+  dirty
+
+  function forward(token,wantLogits)
+    return this.run([token],0,1,0,wantLogits)
+  end function
+
+  function prefill(tokens,start,count,deadline)
+    return this.run(tokens,start,count,deadline,false)
+  end function
+
+  function run(tokens,start,count,deadline,wantLogits)
+    model = this.model
+    if count < 1 or this.position+count > this.capacity then return error(1794,"Qwen context is full") end if
+    this.dirty = true
+    hidden = bytes(model.width*count*4)
+    for t = 0 to count-1
+      values = embed(model.embedding,tokens[start+t])
+      _copy(nativeBytesPtr(hidden)+t*len(values),nativeBytesPtr(values),len(values))
+    end for
+    for i = 0 to len(model.layers)-1
+      if deadline != 0 and clock.ticks() >= deadline then return false end if
+      layer = model.layers[i]
+      state = this.states[i]
+      input = normalize(hidden,state.norm,this.eps)
+      attended = void
+      if layer.linear then
+        attended = _delta(layer.attention,state,input,this.pool,count,this.eps)
+      else
+        attended = _dense(this,layer.attention,state,input,count)
+      end if
+      gated(hidden,project(layer.attention.output,attended,this.pool),2)
+      input = normalize(hidden,state.ffnNorm,this.eps)
+      gate = project(layer.gate,input,this.pool)
+      up = project(layer.up,input,this.pool)
+      gated(hidden,project(layer.down,gated(gate,up,0),this.pool),2)
+    end for
+    this.position = this.position+count
+    if not wantLogits then return true end if
+    logits = project(model.output,normalize(hidden,this.finalNorm,this.eps),this.pool)
+    if this.greedy then return _best(logits,model.output.rows) end if
+    return tensor.unpackFloat32(logits)
+  end function
+
+  function reset()
+    if this.dirty then
+      this.dirty = false
+      for each state in this.states
+        if state.recurrent is not void then
+          state.recurrent = bytes(len(state.recurrent))
+          state.history = bytes(len(state.history))
+        end if
+      end for
+    end if
+    this.position = 0
+    return true
+  end function
+
+  function canRewind()
+    return false
+  end function
+
+  function checkpoint()
+    copy = array(len(this.states))
+    for i = 0 to len(copy)-1
+      state = this.states[i]
+      if state.recurrent is not void then copy[i] = [_snapshot(state.history),_snapshot(state.recurrent)] end if
+    end for
+    return copy
+  end function
+
+  function rewind(position,saved)
+    for i = 0 to len(this.states)-1
+      state = this.states[i]
+      if state.recurrent is not void then
+        state.history = _snapshot(saved[i][0])
+        state.recurrent = _snapshot(saved[i][1])
+      end if
+    end for
+    this.dirty = true
+    this.position = position
+    return true
+  end function
+
+  function close()
+    this.states = []
+    return true
+  end function
+end struct
