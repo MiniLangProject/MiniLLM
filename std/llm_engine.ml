@@ -16,6 +16,9 @@ import std.random as random
 import std.string as strings
 import std.time as clock
 import std.llm_backend as backends
+#if defined(MLLM_CPU_AVX2)
+import std.llm_packed_cpu as packedCpu
+#endif
 import std.fs as fs
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_qwen_gpu as gpuDecoder
@@ -572,6 +575,9 @@ struct Generation
     this.topK = topK
     this.topP = topP
     this.penalty = penalty
+#if defined(MLLM_CPU_AVX2)
+    if this.backend == "cpu-avx2" then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
+#endif
     if this.deviceGraph then
       this.decoder.greedy = temperature == 0 and penalty == 1.0
       this.decoder.sampleTopK = 0
@@ -706,7 +712,7 @@ struct Generation
           count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
           // Recurrent checkpoints must describe the boundary at which the
           // batched decoder actually stopped, never a token inside the batch.
-          if text and graph and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
+          if text and (graph or this.backend == "cpu-avx2") and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
           if count > 1 then
             ready = this._prefill(count)
             if not ready then break end if
@@ -808,7 +814,13 @@ function newGeneration(engine, context, batchTokens, threads)
 #endif
   reference = decoder is void
   if reference then
-    decoder = engine.model.newSession(context)
+#if defined(MLLM_CPU_AVX2)
+    if engine.compute is void and engine.projector is void and engine.loader is not void and engine.loader.architecture == "qwen35" and packedCpu.accepts(engine.model) then
+      decoder = packedCpu.create(engine.model, context)
+      backend = "cpu-avx2"
+    end if
+#endif
+    if decoder is void then decoder = engine.model.newSession(context) end if
     if threads == 0 then threads = _cpuWorkers() end if
   end if
   if reference and threads > 1 then
