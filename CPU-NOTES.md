@@ -54,3 +54,7 @@ saved three components with two connections, and observed the output
 KDOOR for HALLO. The less specific first attempt hit the tool round limit.
 The exact guided prompt and commands are in MiniCrypTool2 CrypLLM/README.md.
 Next run scripts/windows/build.ps1 -Backend CPU for a fresh local build.
+
+Profiled the pinned MiniCrypTool2 agent with Qwen3.5-2B. First token took 30937 ms for 1583 tokens, then 21828 ms for 889 new tokens. Parallelize independent attention rows over contiguous KV heads, reuse per-worker scratch and compute rotary values once per token across layers. Added causal prefill and rewind comparisons for grouped and multiple KV heads. Changes uncompiled. Next compile and run tests/llm_packed_cpu.ml with the local Qwen GGUF, then repeat the workspace test.
+
+On 4c86eb0 the scalar comparison, long batch, rewind, reset and the five Qwen3.5-2B weight formats passed. The agent baseline confirms a full new 3215-token prefill after the first connection. MiniCrypTool2 now keeps ordinary verification instructions stable. Merged the same CPU backend into the plugin version. Integration untested. Next rebuild the Windows model plugins and run tests/llm_packed_cpu.ml and tests/llm_qwen_cpu_chat.ml as above.

@@ -56,14 +56,25 @@ function project(m, input, pool)
     _rows(Work(m, input, output, 0, m.rows, batch))
     return output
   end if
-  jobs = array(parts)
-  failure = void
+  tasks = array(parts)
   for i = 0 to parts - 1
     first = i * m.rows div parts
-    work = Work(m, input, output, first, (i+1) * m.rows div parts - first, batch)
-    job = try(pool.submit(_rows, work))
+    tasks[i] = Work(m, input, output, first, (i+1) * m.rows div parts - first, batch)
+  end for
+  _parallel(pool, _rows, tasks)
+  return output
+end function
+
+// Keep all shared buffers alive until the last worker has finished, including
+// on submission failure. Each task writes an independent slice of the output.
+function _parallel(pool, action, tasks)
+  jobs = array(len(tasks))
+  failure = void
+  for i = 0 to len(tasks) - 1
+    work = tasks[i]
+    job = try(pool.submit(action, work))
     if typeof(job) == "error" or job is void then
-      completed = try(_rows(work))
+      completed = try(action(work))
       if typeof(completed) == "error" then failure = completed end if
     else
       jobs[i] = job
@@ -78,7 +89,7 @@ function project(m, input, pool)
     end if
   end for
   if failure is not void then return failure end if
-  return output
+  return true
 end function
 
 function embed(matrix, index)
@@ -168,7 +179,7 @@ function create(model, context)
     end if
     layers[i] = state
   end for
-  return Session(model,layers,context,0,void,_scalar(model.epsilon),tensor.packFloat32(model.finalNorm),_scalar(1.0/math.sqrt(model.headWidth)),bytes((context+7)*4),false,false)
+  return Session(model,layers,context,0,void,_scalar(model.epsilon),tensor.packFloat32(model.finalNorm),_scalar(1.0/math.sqrt(model.headWidth)),[],false,false)
 end function
 
 function _delta(a,state,input,pool,batch,eps)
@@ -215,7 +226,35 @@ function _angles(rope,position)
   return tensor.packFloat32(angles)
 end function
 
-function _dense(session,a,state,input,batch)
+struct AttentionWork
+  queries
+  keys
+  values
+  output
+  scores
+  scale
+  stride
+  capacity
+  position
+  heads
+  group
+  first
+  limit
+end struct
+
+function _attention(work)
+  stride = work.stride
+  for i = work.first to work.limit-1
+    offset = ((i % work.heads) div work.group)*work.capacity*stride
+    // Future batch tokens are already in memory. Apply the causal boundary
+    // separately for each query, including the first token after a rewind.
+    count = work.position+(i div work.heads)+1
+    _attend(nativeBytesPtr(work.queries)+i*stride,nativeBytesPtr(work.keys)+offset,nativeBytesPtr(work.values)+offset,nativeBytesPtr(work.output)+i*stride,work.scores,count,stride,stride,work.scale)
+  end for
+  return true
+end function
+
+function _dense(session,a,state,input,batch,rotations)
   model = session.model
   queries = project(a.queryGate,input,session.pool)
   keys = project(a.key,input,session.pool)
@@ -224,34 +263,44 @@ function _dense(session,a,state,input,batch)
   kv = stride*model.kvHeadCount
   size = stride*model.headCount
   group = model.headCount div model.kvHeadCount
-  query = bytes(size)
-  gate = bytes(size)
+  query = bytes(batch*size)
+  gate = bytes(batch*size)
   output = bytes(batch*size)
   _norm(nativeBytesPtr(keys),nativeBytesPtr(state.kNorm),nativeBytesPtr(keys),stride,batch*model.kvHeadCount,session.eps)
-  _copy(nativeBytesPtr(state.values)+session.position*kv,nativeBytesPtr(values),len(values))
   for t = 0 to batch-1
     position = session.position+t
-    q = nativeBytesPtr(query)
-    g = nativeBytesPtr(gate)
+    q = nativeBytesPtr(query)+t*size
+    g = nativeBytesPtr(gate)+t*size
     source = nativeBytesPtr(queries)+2*t*size
     for head = 0 to model.headCount-1
       _copy(q+head*stride,source+2*head*stride,stride)
       _copy(g+head*stride,source+(2*head+1)*stride,stride)
     end for
     _norm(q,nativeBytesPtr(state.qNorm),q,stride,model.headCount,session.eps)
-    angles = _angles(model.rope,position)
+    angles = rotations[t]
     _rotate(q,angles,stride,len(angles) div 2,model.headCount)
     k = nativeBytesPtr(keys)+t*kv
     _rotate(k,angles,stride,len(angles) div 2,model.kvHeadCount)
-    _copy(nativeBytesPtr(state.keys)+position*kv,k,kv)
-    dst = nativeBytesPtr(output)+t*size
-    for head = 0 to model.headCount-1
-      offset = (head div group)*stride
-      _attend(q+head*stride,nativeBytesPtr(state.keys)+offset,nativeBytesPtr(state.values)+offset,dst+head*stride,session.scores,position+1,stride,kv,session.scale)
+    // Keep consecutive positions of a KV head contiguous for long scans.
+    for head = 0 to model.kvHeadCount-1
+      offset = (head*session.capacity+position)*stride
+      _copy(nativeBytesPtr(state.keys)+offset,k+head*stride,stride)
+      _copy(nativeBytesPtr(state.values)+offset,nativeBytesPtr(values)+t*kv+head*stride,stride)
     end for
-    _gate(g,dst,dst,size,1)
   end for
-  return output
+  rows = batch*model.headCount
+  parts = 1
+  if session.pool is not void and rows*(session.position+batch)*stride >= 262144 then
+    parts = math.min(rows,session.pool.workerCount())
+  end if
+  tasks = array(parts)
+  for i = 0 to parts-1
+    if len(session.scores) <= i then session.scores = session.scores + [bytes((session.capacity+7)*4)] end if
+    tasks[i] = AttentionWork(query,state.keys,state.values,output,session.scores[i],session.scale,stride,session.capacity,session.position,model.headCount,group,i*rows div parts,(i+1)*rows div parts)
+  end for
+  if parts == 1 then _attention(tasks[0])
+  else _parallel(session.pool,_attention,tasks) end if
+  return gated(gate,output,1)
 end function
 
 struct Session
@@ -280,7 +329,9 @@ struct Session
     if count < 1 or this.position+count > this.capacity then return error(1794,"Qwen context is full") end if
     this.dirty = true
     hidden = bytes(model.width*count*4)
+    rotations = array(count)
     for t = 0 to count-1
+      rotations[t] = _angles(model.rope,this.position+t)
       values = embed(model.embedding,tokens[start+t])
       _copy(nativeBytesPtr(hidden)+t*len(values),nativeBytesPtr(values),len(values))
     end for
@@ -293,7 +344,7 @@ struct Session
       if layer.linear then
         attended = _delta(layer.attention,state,input,this.pool,count,this.eps)
       else
-        attended = _dense(this,layer.attention,state,input,count)
+        attended = _dense(this,layer.attention,state,input,count,rotations)
       end if
       gated(hidden,project(layer.attention.output,attended,this.pool),2)
       input = normalize(hidden,state.ffnNorm,this.eps)
