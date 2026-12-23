@@ -5,3 +5,5 @@ The MiniCrypTool2 consumer pins v1.0.0. Work in a linked worktree to protect loc
 On d3bc615 the 2048-wide Q4_K projection took 110 ms for 256 rows at batch 16 sequentially and 32 ms with a pool of eight, with coarse timer resolution. Added a Win64 MASM SIMD math library, MiniLang projection wrappers and comparisons to the scalar implementation. ml64 and link passed after correcting the segment alignment. New MiniLang tests uncompiled. Next build-cpu-kernels.ps1 -Output build/cpu and compile and run tests/llm_packed_cpu.ml with the same model. No decoder integration yet.
 
 On 0e0c62d all five formats in Qwen3.5-2B (F32, Q4_K, Q5_K, Q6_K, Q8_0) passed scalar/AVX2 row comparisons and projection tolerance checks. Integrated packed Qwen text prefill, decode, recurrent state checkpoints and greedy sampling behind MLLM_CPU_AVX2. Untested. Next build-cpu-kernels.ps1 and tests/llm_qwen_cpu_chat.ml with -DMLLM_CPU_AVX2=1 and the Qwen 2B file.
+
+7646c52 failed to compile because the test referenced loop-local stats after its scope. Declared stats before the loop. Next retry tests/llm_qwen_cpu_chat.ml with the same flags.

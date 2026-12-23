@@ -17,6 +17,7 @@ function main(args)
   backend = model.session.executionBackend()
   print backend + " open " + str(clock.ticks()-started) + " ms"
   if backend != "cpu-avx2" then return error(1,"expected accelerated CPU") end if
+  stats = void
   for each target in ["Hello","Bye","Hello"]
     response = model.send("Reply with the word "+target+".")
     stats = response.stats
