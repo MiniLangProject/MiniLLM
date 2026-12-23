@@ -19,7 +19,7 @@ reader uses `std.json` from the compiler checkout.
 | `tests/` | LLM integration tests |
 
 `std.llm` reads GGUF files and runs models in the MiniLang process. The
-tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
+tokenizer, portable CPU decoder, and sampling are implemented in MiniLang. Vulkan
 kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
 kernels that MiniLang loads and executes through the drivers. Windows and
 Linux use system libraries to read images and audio.
@@ -54,6 +54,22 @@ MLLM_BACKEND=vulkan bash scripts/linux/build.sh
 MLLM_BACKEND=opencl bash scripts/linux/build.sh
 MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
 ```
+
+On Windows x64 the build looks for the Visual Studio x64 assembler and
+linker. If available, it builds `MiniLLMCpu.dll` with no C runtime dependency.
+Keep this library beside the executable. Use `-PortableCpu` to build without
+it. A client compiling MiniLLM directly can call
+`scripts/windows/build-cpu-kernels.ps1 -Output <executable-directory>`
+before compiling with `-DMLLM_CPU_AVX2=1`.
+
+The CLI reports `cpu-avx2` for accelerated dense Qwen3.5 text inference
+on CPUs with AVX2, FMA, F16C and OS support for YMM state. The decoder
+uses FP32 activations, reuses each unpacked weight row across a batch,
+and saves up to four recurrent checkpoints at 32-token boundaries.
+It supports aligned Q4_K, Q5_K, Q6_K, Q8_0 and F32 projections. Other
+formats, projectors, incompatible CPUs, and Linux use the portable CPU path
+when CPU inference is selected. FP32 rounding can change token choices
+compared with the scalar double-precision implementation.
 
 The CUDA build uses CUDA 12 NVRTC to compile PTX and embeds it in the
 executables. Set the target with `-CudaArchitecture` on Windows or

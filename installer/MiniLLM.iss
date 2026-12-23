@@ -45,6 +45,7 @@ Source: "{#SourceDir}\MiniLLMGui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\MiniLLCli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\minillm_plugin_abi.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\model-plugins\minillm-model-*.dll"; DestDir: "{app}\model-plugins"; Flags: ignoreversion
+Source: "{#SourceDir}\MiniLLMCpu.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\VERSION"; DestDir: "{app}"; Flags: ignoreversion

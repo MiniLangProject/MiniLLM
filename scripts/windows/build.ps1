@@ -5,6 +5,7 @@ param(
   [ValidateSet('All', 'Cli', 'Gui')]
   [string]$App = 'All',
   [switch]$CpuOnly,
+  [switch]$PortableCpu,
   [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
   [string]$Backend = 'Vulkan',
   [string]$NvrtcBin = '',
@@ -52,6 +53,13 @@ switch ($Backend) {
     $literal = ConvertTo-Json -InputObject $source -Compress
     [IO.File]::WriteAllText((Join-Path $imports 'std/llm_device_source.ml'), "package std.llm_device_source`nfunction source() return $literal end function`n")
   }
+}
+$cpuKernels = Join-Path $PSScriptRoot 'build-cpu-kernels.ps1'
+if (!$PortableCpu -and (& $cpuKernels -Probe)) {
+  & $cpuKernels -Output $output
+  $options += '-DMLLM_CPU_AVX2=1'
+} else {
+  Write-Host 'Using the portable MiniLang CPU decoder.'
 }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output $output
