@@ -17,6 +17,8 @@ $target = Join-Path $stage 'MiniLLM-windows-x64'
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 try {
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLCli.exe') -Destination $target
+  $cpuKernels = Join-Path $bin 'MiniLLMCpu.dll'
+  if (Test-Path -LiteralPath $cpuKernels) { Copy-Item -LiteralPath $cpuKernels -Destination $target }
   Copy-Item -LiteralPath $GuiPath -Destination (Join-Path $target 'MiniLLMGui.exe')
   Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $target 'MINILLM_LICENSE')
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null

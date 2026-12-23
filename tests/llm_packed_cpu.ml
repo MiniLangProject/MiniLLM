@@ -4,6 +4,7 @@ import std.array as arrays
 import std.llm_gguf as gguf
 import std.llm_tensor as tensor
 import std.llm_packed_cpu as cpu
+import std.llm_qwen35_cpu as qwen
 import std.concurrent.thread_pool as workers
 import std.math as math
 
@@ -16,9 +17,61 @@ function compare(actual, expected, tolerance)
   end for
 end function
 
+function matrix(width,rows)
+  values = array(width*rows)
+  for i = 0 to len(values)-1
+    values[i] = ((i*11 + i div width*3) % 29 - 14)*0.004
+  end for
+  return tensor.Matrix(width,rows,gguf.TYPE_F32,width*4,tensor.packFloat32(values),void)
+end function
+
+// Compare the entire mixed decoder, including partial RoPE, grouped heads,
+// more tokens than the convolution history and a non-multiple-of-eight tail.
+function verifyState(pool)
+  norm = array(64,1.0)
+  head = array(32,0.93)
+  vocab = matrix(64,16)
+  dense = qwen.DenseAttention(true,matrix(64,128),matrix(64,32),matrix(64,32),head,head,matrix(64,64))
+  taps = array(512)
+  for i = 0 to len(taps)-1
+    taps[i] = ((i*7)%17 - 8)*0.13
+  end for
+  delta = qwen.DeltaAttention(4,1,2,32,matrix(64,128),matrix(64,64),matrix(64,2),matrix(64,2),[0.2,0.3],[-0.5,-0.6],taps,head,matrix(64,64),void,void,true)
+  layers = []
+  for each attention in [delta,dense]
+    layers = layers + [qwen.Layer(len(layers)==0,norm,attention,norm,matrix(64,128),matrix(64,128),matrix(128,64),void,void,void,void,void,void,void,void)]
+  end for
+  model = qwen.QwenModel(false,true,void,"",64,32,2,1,64,0.00001,[1.0,0.7,0.2,0.1,0.03,0.02,0.01,0.005],[],layers,vocab,norm,vocab,false,0,0,0)
+  if not cpu.accepts(model) then return error(1,"expected supported model") end if
+  scalar = model.newSession(64)
+  packed = cpu.create(model,64)
+  packed.pool = pool
+  tokens = [0,5,6,3,7,9,1,2,4,8]
+  for each id in tokens
+    scalar.forward(id,false)
+  end for
+  expected = scalar.forward(11,true)
+  packed.prefill(tokens,0,7,0)
+  checkpoint = packed.checkpoint()
+  for i = 0 to 1
+    if i == 1 then packed.rewind(7,checkpoint) end if
+    packed.prefill(tokens,7,3,0)
+    compare(packed.forward(11,true),expected,0.00005)
+  end for
+  packed.reset()
+  for each id in tokens
+    packed.forward(id,false)
+  end for
+  compare(packed.forward(11,true),expected,0.00005)
+  packed.close()
+  scalar.close()
+  print "Packed CPU scalar comparison, reset and rewind OK"
+end function
+
 function main(args)
   if cpu.ready() != 1 then return error(1,"CPU needs AVX2, FMA and F16C") end if
   pool = workers.ThreadPool.new(8)
+  verifyState(pool)
   file = gguf.open(args[0])
   for each name in ["blk.0.ffn_gate.weight","blk.3.attn_output.weight","blk.0.attn_qkv.weight","blk.0.ssm_out.weight","blk.0.ssm_alpha.weight"]
     dims = file.tensor(name).dimensions

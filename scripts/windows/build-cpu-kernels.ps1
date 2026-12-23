@@ -1,6 +1,7 @@
 # Assemble the optional Windows CPU math kernels without a C runtime.
-param([Parameter(Mandatory)][string]$Output)
+param([string]$Output, [switch]$Probe)
 $ErrorActionPreference = 'Stop'
+$bin = $null
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $assembler = Get-Command ml64.exe -ErrorAction SilentlyContinue
 if ($assembler) {
@@ -15,17 +16,23 @@ if ($assembler) {
         }
     }
 }
-if (!$bin -or !(Test-Path -LiteralPath "$bin/ml64.exe") -or !(Test-Path -LiteralPath "$bin/link.exe")) {
+$found = $bin -and (Test-Path -LiteralPath "$bin/ml64.exe") -and (Test-Path -LiteralPath "$bin/link.exe")
+if ($Probe) { return [bool]$found }
+if (!$found) {
     throw 'Install the Visual Studio x64 build tools with MASM or use the portable CPU build.'
 }
+if (!$Output) { throw 'Specify -Output for the CPU kernel library.' }
 $dir = (New-Item -ItemType Directory -Force $Output).FullName
-$obj = Join-Path $dir "MiniLLMCpu-$PID.obj"
+$temp = Join-Path $dir "MiniLLMCpu-$PID"
+$obj = "$temp.obj"
 try {
     & "$bin/ml64.exe" /nologo /c "/Fo$obj" "$root/kernels/cpu_x64.asm"
     if ($LASTEXITCODE) {throw 'Cannot assemble MiniLLM CPU kernels'}
     $exports = 'CpuReady','CpuProject','CpuNorm','CpuGate','CpuConv','CpuRankUpdate','CpuRotate','CpuAttend','CpuBest' | ForEach-Object { "/export:$_" }
-    & "$bin/link.exe" /nologo /dll /noentry /nodefaultlib /noimplib /machine:x64 /dynamicbase /nxcompat /Brepro "/out:$dir/MiniLLMCpu.dll" @exports $obj
+    & "$bin/link.exe" /nologo /dll /noentry /nodefaultlib /noimplib "/implib:$temp.lib" /machine:x64 /dynamicbase /nxcompat /Brepro "/out:$dir/MiniLLMCpu.dll" @exports $obj
     if ($LASTEXITCODE) {throw 'Cannot link MiniLLM CPU kernels'}
 } finally {
-    if (Test-Path -LiteralPath $obj) { Remove-Item -LiteralPath $obj }
+    foreach ($file in @($obj,"$temp.lib","$temp.exp")) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+    }
 }
