@@ -144,6 +144,7 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", prog
   separateOutput = opened[3]
   if selected != "cpu" then
     compute = try(backends.open())
+    if typeof(compute) == "error" then return compute end if
     uploaded = try(model.upload(compute, gpuLayers, progress))
     if typeof(uploaded) == "error" then
       compute.close()

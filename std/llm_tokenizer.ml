@@ -295,7 +295,7 @@ struct Tokenizer
 end struct
 
 function _supports(kind, pre)
-  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken" or pre == "lfm2")
+  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "llama4" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken" or pre == "lfm2")
 end function
 
 function supports(model)
@@ -341,6 +341,7 @@ function load(model)
     if id >= 0 and id < len(tokens) then ending.set(id, true) end if
   end for
   specials = ["<|end_of_text|>", "<|eot_id|>", "<|eom_id|>", "<|endoftext|>", "<|im_end|>"]
+  if pre == "llama4" then specials = specials + ["<|eot|>"] end if
   harmony = pre == "gpt-4o"
   if harmony then specials = specials + ["<|return|>", "<|call|>"] end if
   for i = 0 to len(specials) - 1

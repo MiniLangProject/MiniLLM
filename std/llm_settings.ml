@@ -102,7 +102,7 @@ struct Settings
     if typeof(this.maxToolResultChars) != "int" or this.maxToolResultChars < 1 or this.maxToolResultChars > 1000000 then return _bad("maxToolResultChars must be 1..1000000") end if
     if this.contextOverflow != "drop_oldest" and this.contextOverflow != "error" and this.contextOverflow != "summarize" then return _bad("contextOverflow must be drop_oldest, summarize or error") end if
     if typeof(this.maxSummaryChars) != "int" or this.maxSummaryChars < 128 or this.maxSummaryChars > 16000 then return _bad("maxSummaryChars must be 128..16000") end if
-    if this.chatProfile != "auto" and this.chatProfile != "qwen3" and this.chatProfile != "qwen35" and this.chatProfile != "qwen25" and this.chatProfile != "chatml" and this.chatProfile != "llama3" and this.chatProfile != "qwen3asr" and this.chatProfile != "harmony" and this.chatProfile != "mistral" then return _bad("unsupported chat profile") end if
+    if this.chatProfile != "auto" and this.chatProfile != "qwen3" and this.chatProfile != "qwen35" and this.chatProfile != "qwen25" and this.chatProfile != "chatml" and this.chatProfile != "llama3" and this.chatProfile != "llama4" and this.chatProfile != "qwen3asr" and this.chatProfile != "harmony" and this.chatProfile != "mistral" then return _bad("unsupported chat profile") end if
     if typeof(this.systemPrompt) != "string" or len(this.systemPrompt) > 16000 then return _bad("systemPrompt must be a string of at most 16000 characters") end if
     if this.reasoningMode != "auto" and this.reasoningMode != "off" and this.reasoningMode != "on" and this.reasoningMode != "low" and this.reasoningMode != "medium" and this.reasoningMode != "high" then return _bad("reasoningMode must be auto, off, on, low, medium or high") end if
     return true

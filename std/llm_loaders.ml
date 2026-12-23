@@ -59,6 +59,8 @@ end function
 function _tensorInfo(file, entry, projector)
   draftStart = _draftStart(file, entry)
   hasOutput = not projector and file.tensors.has("output.weight")
+  architecture = file.scalar("general.architecture", "")
+  pagedExperts = not projector and (architecture == "qwen3next" or architecture == "qwen3vlmoe" or architecture == "llama4")
   seen = map.HashMap.new()
   formats = []
   unsupported = []
@@ -73,6 +75,7 @@ function _tensorInfo(file, entry, projector)
       formats = formats + [format]
       if tensor.byteCount <= 0 then unsupported = unsupported + [format] end if
     end if
+    if pagedExperts and strings.endsWith(name, "_exps.weight") then continue end if
     if tensor.byteCount > gguf.MAX_TENSOR_BYTES then oversized = oversized + 1 end if
     if tensor.byteCount <= gguf.MAX_TENSOR_BYTES and (not hasOutput or name != "token_embd.weight") then resident = resident + tensor.byteCount end if
   end for
@@ -108,18 +111,11 @@ function _decoderMemory(file, entry, context, weights)
   return weights + cache + recurrentBytes + workspace
 end function
 
-function inspect(file, context, projector, compatibility = false)
+function inspect(file, context, projector)
   architecture = file.scalar("general.architecture", "")
   entry = find(file)
   kinds = _tensorInfo(file, entry, false)
   problems = []
-  if compatibility and entry is not void then
-    limit = _integer(file, entry.architecture + ".context_length", 0, 1048576)
-    if limit > 0 and context > limit then problems = problems + ["Gewählter Kontext überschreitet das Modelllimit (" + str(limit) + ")."] end if
-    if _integer(file, "split.count", 1, 65535) > 1 then problems = problems + ["Dieses Modell besteht aus mehreren GGUF-Teilen."] end if
-    if projector is not void then problems = problems + ["Dieser Katalogeintrag unterstützt in MiniLLM Texteingaben."] end if
-    return Compatibility(architecture, entry.name + " · lokale llama.cpp-Laufzeit", kinds[0], problems, file.fileSize, 0, context)
-  end if
   if entry is void then
     problems = ["Kein MiniLLM-Loader für diese Architektur oder Variante."]
   else if not tokenizer.supports(file) then

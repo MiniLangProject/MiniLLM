@@ -3,7 +3,7 @@ package minillm.models.qwen3next
 
 function describe(api)
   register = api("decoder")
-  preset = api("compatibilityPreset")
+  preset = api("preset")
   createLoader = api("textLoader")
   read = api("qwen.read")
   loader = createLoader("qwen3next", "Qwen3 Next", function(file) => read(file, "qwen3next"), void, true)

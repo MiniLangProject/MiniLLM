@@ -4,6 +4,8 @@ package std.llm_tensor
 import std.bytes as raw
 import std.llm_gguf as gguf
 import std.llm_iq as iq
+import std.llm_iq2 as iq2
+import std.io.file as files
 import std.math as math
 
 const TENSOR_ERROR = 1791
@@ -36,9 +38,17 @@ struct Matrix
   rowBytes
   data
   accelerator
+  source = void
+  rowCompute = void
 
   function upload(compute, keepHostCopy)
     if this.accelerator is not void then return true end if
+    if this.source is not void then
+#if defined(MLLM_MINILANG_VULKAN)
+      this.rowCompute = compute
+#endif
+      return true
+    end if
     prepared = compute.prepare(this.data, this.width, this.rows, this.kind)
     this.accelerator = prepared
     if not keepHostCopy then this.data = void end if
@@ -77,6 +87,16 @@ struct Matrix
     if this.accelerator is not void or typeof(input) != "array" or len(input) != this.width or first < 0 or count < 1 or first + count > this.rows then
       return error(TENSOR_ERROR, "invalid CPU projection slice")
     end if
+    if this.source is not void then
+      weights = this.source.read(first * this.rowBytes, count * this.rowBytes)
+      if this.rowCompute is not void then
+        packed = packFloat32(input)
+        projection = this.rowCompute.multiplyStreamed(weights, packed, this.width, count, this.kind)
+        return unpackFloat32(projection)
+      end if
+      resident = Matrix(this.width, count, this.kind, this.rowBytes, weights, void)
+      return resident.multiplyWithPool(input, pool)
+    end if
     parts = 1
     if pool is not void then parts = math.min(pool.workerCount(), (count + 63) div 64) end if
     output = void
@@ -101,6 +121,21 @@ struct Matrix
     if pool is not void then parts = math.min(pool.workerCount(), (this.rows + 63) div 64) end if
     if parts == 1 then return _singleTile(this, inputs) end if
     return _parallelRows(this, inputs, pool, parts)
+  end function
+end struct
+
+struct TensorSource
+  path
+  offset
+  size
+
+  function read(start, length)
+    if start < 0 or length < 1 or start > this.size - length or length > gguf.MAX_TENSOR_BYTES then return error(TENSOR_ERROR, "invalid expert data slice") end if
+    file = files.openRead(this.path)
+    defer file.close()
+    data = bytes(length, 0)
+    read = files.readExactAt(file, this.offset + start, data, 0, length)
+    return data
   end function
 end struct
 
@@ -236,6 +271,12 @@ function _matrix(model, name, width, rows, groups)
     tensorRows = 1
     if len(dimensions) == 2 then tensorRows = dimensions[1] end if
     if len(dimensions) > 2 or tensorRows != rows then return error(TENSOR_ERROR, "unexpected tensor shape: " + name) end if
+  end if
+  if groups > 0 and model.pageExperts then
+    offset = model.tensorLocation(tensor)
+    if tensor.byteCount % rows != 0 then return error(TENSOR_ERROR, "unaligned expert data: " + name) end if
+    return Matrix(width, rows, tensor.kind, tensor.byteCount div rows, void, void,
+      TensorSource(model.file.path, offset, tensor.byteCount))
   end if
   data = model.readTensor(tensor)
   return Matrix(width, rows, tensor.kind, len(data) div rows, data, void)
@@ -482,6 +523,56 @@ function _decodeIQ4(data, offset, output, start, levels)
   end for
 end function
 
+function _decodeQ2(data, offset, output, start)
+  d = gguf.float16(raw.readU16LE(data, offset + 80))
+  minimum = gguf.float16(raw.readU16LE(data, offset + 82))
+  for group = 0 to 15
+    scale = data[offset + group]
+    gain = d * (scale & 15)
+    bias = minimum * (scale >> 4)
+    position = offset + 16 + (group div 8) * 32 + (group & 1) * 16
+    shift = ((group div 2) & 3) * 2
+    for lane = 0 to 15
+      value = (data[position + lane] >> shift) & 3
+      output[start + group * 16 + lane] = gain * value - bias
+    end for
+  end for
+end function
+
+function _iq2Signs(signs)
+  parity = signs ^ (signs >> 4)
+  parity = parity ^ (parity >> 2)
+  parity = (parity ^ (parity >> 1)) & 1
+  return signs | (parity << 7)
+end function
+
+function _decodeIQ2(data, offset, output, start, grid, extraScale)
+  blockScale = gguf.float16(raw.readU16LE(data, offset))
+  for group = 0 to 7
+    codes = offset + 2 + group * 8
+    packed = raw.readU32LE(data, codes + 4)
+    for part = 0 to 3
+      index = data[codes + part]
+      signs = (packed >> (7 * part)) & 127
+      scale = packed >> 28
+      if extraScale then
+        value = raw.readU16LE(data, codes + part * 2)
+        index = value & 511
+        signs = value >> 9
+        scale = (data[offset + 66 + group] >> (4 * (part div 2))) & 15
+      end if
+      pattern = _iq2Signs(signs)
+      gain = blockScale * (0.5 + scale) * 0.25
+      for lane = 0 to 7
+        code = grid[index * 2 + lane div 4]
+        magnitude = (code >> ((lane & 3) * 8)) & 255
+        if ((pattern >> lane) & 1) != 0 then magnitude = -magnitude end if
+        output[start + group * 32 + part * 8 + lane] = gain * magnitude
+      end for
+    end for
+  end for
+end function
+
 function _decodeRow(data, kind, offset, width, output)
   if kind == gguf.TYPE_F32 then
     for i = 0 to width - 1
@@ -518,10 +609,20 @@ function _decodeRow(data, kind, offset, width, output)
   else
     grid = void
     if kind == gguf.TYPE_IQ3_XXS then grid = iq.grid3()
+    else if kind == gguf.TYPE_IQ2_XXS then grid = iq2.gridXXS()
+    else if kind == gguf.TYPE_IQ2_XS then grid = iq2.gridXS()
     else if kind == gguf.TYPE_IQ4_XS then grid = iq.levels4() end if
     for block = 0 to (width div 256) - 1
       start = block * 256
-      if kind == gguf.TYPE_Q3_K then
+      if kind == gguf.TYPE_Q2_K then
+        _decodeQ2(data, offset, output, start)
+        offset += 84
+      else if kind == gguf.TYPE_IQ2_XXS or kind == gguf.TYPE_IQ2_XS then
+        extraScale = kind == gguf.TYPE_IQ2_XS
+        _decodeIQ2(data, offset, output, start, grid, extraScale)
+        offset += 66
+        if extraScale then offset += 8 end if
+      else if kind == gguf.TYPE_Q3_K then
         _decodeQ3K(data, offset, output, start)
         offset += 110
       else if kind == gguf.TYPE_IQ3_XXS then

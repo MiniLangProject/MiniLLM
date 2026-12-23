@@ -96,6 +96,9 @@ struct Compute
   end function
 
   function prepare(weights, width, rows, kind)
+    if kind == gguf.TYPE_IQ2_XXS or kind == gguf.TYPE_IQ2_XS or kind == gguf.TYPE_Q2_K then
+      return error(DEVICE_ERROR, "This quantization requires the CPU or Vulkan backend")
+    end if
     layout = gguf.tensorLayout(kind)
     if layout is void or width < 1 or width > 32768 or rows < 1 or rows > 4194240 or width % layout[0] != 0 then return error(DEVICE_ERROR, "invalid GPU tensor shape") end if
     rowBytes = (width div layout[0]) * layout[1]

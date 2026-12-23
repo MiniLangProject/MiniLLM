@@ -11,7 +11,6 @@ import std.bytes as rawbytes
 import std.llm_gguf as gguf
 import std.llm_loaders as loaders
 import std.llm_model_plugins as plugins
-import std.llm_compat as compat
 import std.llm_json as json
 import std.ds.list as lists
 import std.math as math
@@ -286,21 +285,30 @@ function _get(state, resource, range, receiveTimeout, source)
   hostname = "huggingface.co"
   if source == MODEL_SCOPE then hostname = "www.modelscope.ai" end if
   label = sourceLabel(source)
+  headers = ""
+  if range then headers = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity" end if
+  code = try(getHttps(state, hostname, resource, headers, receiveTimeout))
+  if typeof(code) == "error" then return code end if
+  if code == 200 or (range and code == 206) then return code end if
+  if code == 401 or code == 403 then return _bad(label + " antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.") end if
+  if code == 429 then return _bad(label + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut.") end if
+  return _bad(label + " antwortete mit HTTP " + str(code) + ".")
+end function
+
+// Keep the request handles with the caller so large transfers can be streamed.
+function getHttps(state, hostname, resource, headers, receiveTimeout)
   state.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
   if state.session == 0 then return _bad("WinHTTP konnte nicht gestartet werden.") end if
   WinHttpSetTimeouts(state.session, 15000, 15000, 15000, receiveTimeout)
   state.connection = WinHttpConnect(state.session, hostname, 443, 0)
-  if state.connection == 0 then return _bad(label + " ist nicht erreichbar.") end if
+  if state.connection == 0 then return _bad(hostname + " ist nicht erreichbar.") end if
   state.request = WinHttpOpenRequest(state.connection, "GET", resource, 0, 0, 0, WINHTTP_FLAG_SECURE)
-  if state.request == 0 then return _bad("Anfrage an " + label + " konnte nicht erstellt werden.") end if
-  if range then
-    header = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity"
-    if not WinHttpAddRequestHeaders(state.request, header, 0xFFFFFFFF, 0x20000000) then
-      return _bad("GGUF-Header-Anfrage konnte nicht vorbereitet werden.")
-    end if
+  if state.request == 0 then return _bad("Anfrage an " + hostname + " konnte nicht erstellt werden.") end if
+  if headers != "" and not WinHttpAddRequestHeaders(state.request, headers, 0xFFFFFFFF, 0x20000000) then
+    return _bad("HTTP-Anfrage konnte nicht vorbereitet werden.")
   end if
   if not WinHttpSendRequest(state.request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(state.request, 0) then
-    return _bad("Anfrage an " + label + " konnte nicht gestartet werden.")
+    return _bad("Anfrage an " + hostname + " konnte nicht gestartet werden.")
   end if
   status = bytes(4)
   size = bytes(4)
@@ -308,11 +316,7 @@ function _get(state, resource, range, receiveTimeout, source)
   if not WinHttpQueryHeaders(state.request, WINHTTP_QUERY_STATUS_CODE_NUMBER, 0, status, size, 0) then
     return _bad("HTTP-Status konnte nicht gelesen werden.")
   end if
-  code = rawbytes.readU32LE(status, 0)
-  if code == 200 or (range and code == 206) then return code end if
-  if code == 401 or code == 403 then return _bad(label + " antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.") end if
-  if code == 429 then return _bad(label + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut.") end if
-  return _bad(label + " antwortete mit HTTP " + str(code) + ".")
+  return rawbytes.readU32LE(status, 0)
 end function
 
 function _queryValue(value)
@@ -572,11 +576,7 @@ function inspect(repo, filename, revision, projectorName, context, source = HUGG
     projectorBytes = projector.fileSize
   end if
   preset = matchingPreset(repo, filename)
-  useCompatibility = preset is not void and preset.compatibility and source == HUGGING_FACE and revision == preset.revision
-  report = loaders.inspect(checkedModel[0], context, projector, useCompatibility)
-  if useCompatibility and not compat.available() then
-    report.problems = report.problems + ["Lokale Laufzeit fehlt. Starte scripts/windows/setup-compat.ps1 vor der Ausführung."]
-  end if
+  report = loaders.inspect(checkedModel[0], context, projector)
   tested = []
   if source == HUGGING_FACE and preset is not void and revision == preset.revision and revision != "main" then
     if preset.textTests != "" then tested = [preset.textTests] end if

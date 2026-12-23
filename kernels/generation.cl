@@ -901,3 +901,240 @@ OP(pcm) {
     global short *dst=(global short*)(a+p.s1);
     dst[i]=convert_short_sat_rte(32767.f*tanh(a[p.s2+i]));
 }
+// Nemotron caches and activations use float word offsets. Weights retain the
+// ONNX byte layout and affine scales, so the dense dot products accumulate
+// integers before applying the scales.
+__kernel void nem_quant(__global uchar *w, __global float *a, int16 p) {
+    __local float lo[128], hi[128], scale, zero;
+    uint lane = get_local_id(0);
+    float l = 0.0f, h = 0.0f;
+    for (int i = lane; i < p.s2; i += 128) {
+        float x = a[p.s0 + i];
+        l = fmin(l, x); h = fmax(h, x);
+    }
+    lo[lane] = l; hi[lane] = h;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 64; step > 0; step >>= 1) {
+        if (lane < step) {
+            lo[lane] = fmin(lo[lane], lo[lane + step]);
+            hi[lane] = fmax(hi[lane], hi[lane + step]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0) {
+        scale = (hi[0] - lo[0]) / 255.0f;
+        if (scale == 0.0f) scale = 1.0f;
+        zero = clamp(rint(-lo[0] / scale), 0.0f, 255.0f);
+        a[p.s1 + p.s2] = scale;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int i = lane; i < p.s2; i += 128) {
+        float q = rint(a[p.s0 + i] / scale) + zero;
+        ((__global int *)a)[p.s1 + i] = (int)clamp(q, 0.0f, 255.0f) - (int)zero;
+    }
+}
+
+__kernel void nem_linear(__global uchar *w, __global float *a, int16 p) {
+    int out = get_global_id(0), row = get_global_id(1);
+    if (out >= p.s4 || row >= p.s5) return;
+    int sum = 0;
+    __global int *x = (__global int *)a + p.s0 + row * p.s3;
+    // Both exported MatMul and pointwise Conv are used as affine projections.
+    // Pointwise convolutions have output-major weights.
+    if (p.s9 == 1) {
+        __global uchar *b = w + p.s2 + out * p.s3;
+        for (int k = 0; k < p.s3; ++k)
+            sum += x[k] * ((int)b[k] - p.s7);
+    } else {
+        __global uchar *b = w + p.s2 + out;
+        if (p.s9 == 2) {
+            for (int k = 0; k < p.s3; ++k)
+                sum += x[k] * ((int)as_char(b[k * p.s4]) - p.s7);
+        } else {
+            for (int k = 0; k < p.s3; ++k)
+                sum += x[k] * ((int)b[k * p.s4] - p.s7);
+        }
+    }
+    float y = (float)sum * (a[p.s0 + p.s3 * p.s5] * as_float(p.s6));
+    if (p.s8 >= 0) y += ((__global float *)(w + p.s8))[out];
+    a[p.s1 + row * p.s4 + out] = y;
+}
+
+__kernel void nem_norm(__global uchar *w, __global float *a, int16 p) {
+    __local float sums[128], squares[128], mean, gain;
+    int lane = get_local_id(0), row = get_group_id(0);
+    int i = row * p.s2;
+    float sum = 0.0f;
+    for (int j = lane; j < p.s2; j += 128) sum += a[p.s0 + i + j];
+    sums[lane] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 64; step > 0; step >>= 1) {
+        if (lane < step) sums[lane] += sums[lane + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0) mean = sums[0] / p.s2;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sq = 0.0f;
+    for (int j = lane; j < p.s2; j += 128) {
+        float v = a[p.s0 + i + j] - mean;
+        sq += v * v;
+    }
+    squares[lane] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 64; step > 0; step >>= 1) {
+        if (lane < step) squares[lane] += squares[lane + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0) gain = rsqrt(squares[0] / p.s2 + 1.0e-5f);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int j = lane; j < p.s2; j += 128)
+        a[p.s1 + i + j] = ((a[p.s0 + i + j] - mean) * gain)
+            * ((__global float *)(w + p.s3))[j] + ((__global float *)(w + p.s4))[j];
+}
+
+__kernel void nem_point(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    if (at >= p.s2) return;
+    float x = a[p.s0 + at];
+    if (p.s3 == 0) x = fmax(0.0f, x);
+    if (p.s3 == 1) x = x / (1.0f + exp(-x));
+    if (p.s3 == 2) x += as_float(p.s4) * a[p.s1 + at];
+    if (p.s3 == 3) x = a[p.s1 + at];
+    a[p.s0 + at] = x;
+}
+
+// Convolution subsampling uses an implicit 2/1 pad over time and frequency.
+// The activation layout is time, frequency, channel.
+__kernel void nem_subsample(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    int time = p.s5 / 2 + 1, frequency = p.s6 / 2 + 1;
+    if (at >= time * frequency * 256) return;
+    int c = at % 256, t = at / (frequency * 256), f = (at / 256) % frequency;
+    int input_channels = p.s7;
+    __global int *x = (__global int *)a + p.s0;
+    int sum = 0;
+    for (int y = 0; y < 3; ++y) {
+        int j = t * 2 + y - 2;
+        if (j < 0 || j >= p.s5) continue;
+        for (int z = 0; z < 3; ++z) {
+            int k = f * 2 + z - 2;
+            if (k < 0 || k >= p.s6) continue;
+            sum += x[(j * p.s6 + k) * input_channels + (input_channels == 1 ? 0 : c)]
+                 * ((int)w[p.s2 + c * 9 + y * 3 + z] - p.s4);
+        }
+    }
+    float y = (float)sum * (a[p.s0 + p.s5 * p.s6 * input_channels] * as_float(p.s3));
+    a[p.s1 + at] = y + ((__global float *)(w + p.s8))[c];
+}
+
+__kernel void nem_reorder(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    if (at >= p.s2 * p.s3 * p.s4) return;
+    int f = at % p.s3, c = (at / p.s3) % p.s4, t = at / (p.s3 * p.s4);
+    a[p.s1 + at] = a[p.s0 + (t * p.s3 + f) * p.s4 + c];
+}
+
+__kernel void nem_attend(__global uchar *w, __global float *a, int16 p) {
+    __local float weights[64], reduction[64];
+    int lane = get_local_id(0), q = get_group_id(0) % 2, h = get_group_id(0) / 2;
+    int start = 56 - p.s7;
+    float score = -INFINITY;
+    if (lane >= start && lane < 58) {
+        __global float *u = (__global float *)(w + p.s5) + h * 128;
+        __global float *v = (__global float *)(w + p.s6) + h * 128;
+        __global float *query = a + p.s0 + q * 1024 + h * 128;
+        __global float *key = a + p.s1 + lane * 1024 + h * 128;
+        __global float *rel = a + p.s3 + (lane + 1 - q) * 1024 + h * 128;
+        float dot = 0.0f;
+        for (int i = 0; i < 128; ++i)
+            dot += (query[i] + u[i]) * key[i] + (query[i] + v[i]) * rel[i];
+        score = dot * 0.08838834765f;
+    }
+    reduction[lane] = score;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 32; step > 0; step >>= 1) {
+        if (lane < step) reduction[lane] = fmax(reduction[lane], reduction[lane + step]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    weights[lane] = exp(score - reduction[0]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    reduction[lane] = weights[lane];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 32; step > 0; step >>= 1) {
+        if (lane < step) reduction[lane] += reduction[lane + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int i = lane; i < 128; i += 64) {
+        float sum = 0.0f;
+        for (int j = start; j < 58; ++j)
+            sum += weights[j] * a[p.s2 + j * 1024 + h * 128 + i];
+        a[p.s4 + q * 1024 + h * 128 + i] = sum / reduction[0];
+    }
+}
+
+__kernel void nem_glu(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    if (at >= 2048) return;
+    int i = p.s0 + (at / 1024) * 2048 + at % 1024;
+    a[p.s1 + at] = a[i] / (1.0f + exp(-a[i + 1024]));
+}
+
+__kernel void nem_depth(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    if (at >= 2048) return;
+    int c = at % 1024, frame = at / 1024;
+    int sum = 0;
+    for (int j = 0; j < 9; ++j)
+        sum += ((__global int *)a)[p.s0 + (frame + j) * 1024 + c]
+             * ((int)w[p.s2 + c * 9 + j] - p.s4);
+    a[p.s1 + at] = (float)sum * (a[p.s0 + 10240] * as_float(p.s3));
+}
+
+__kernel void nem_prompt(__global uchar *w, __global float *a, int16 p) {
+    int at = get_global_id(0);
+    if (at >= 2 * 1152) return;
+    int c = at % 1152;
+    a[p.s1 + at] = c < 1024 ? a[p.s0 + (at / 1152) * 1024 + c] : (float)(c - 1024 == p.s2);
+}
+
+__kernel void nem_embedding(__global uchar *w, __global float *a, int16 p) {
+    int i = get_global_id(0);
+    if (i < 640) a[p.s0 + i] = ((int)w[p.s1 + p.s2 * 640 + i] - p.s3) * as_float(p.s4);
+}
+
+__kernel void nem_lstm(__global uchar *w, __global float *a, int16 p) {
+    int i = get_global_id(0);
+    if (i >= 640) return;
+    __global float *b = (__global float *)(w + p.s4);
+    float z[4];
+    for (int g = 0; g < 4; ++g) {
+        int j = i + g * 640;
+        z[g] = a[p.s0 + j] + a[p.s1 + j] + b[j] + b[j + 2560];
+    }
+    float cell = a[p.s3 + i] / (1.0f + exp(-z[2])) + tanh(z[3]) / (1.0f + exp(-z[0]));
+    a[p.s3 + i] = cell;
+    a[p.s2 + i] = tanh(cell) / (1.0f + exp(-z[1]));
+}
+
+__kernel void nem_argmax(__global uchar *w, __global float *a, int16 p) {
+    __local float scores[128];
+    __local int indices[128];
+    int lane = get_local_id(0);
+    float maxval = -INFINITY;
+    int index = 0;
+    for (int j = lane; j < p.s2; j += 128) {
+        float value = a[p.s0 + j];
+        if (value > maxval) { maxval = value; index = j; }
+    }
+    scores[lane] = maxval; indices[lane] = index;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 64; step > 0; step >>= 1) {
+        if (lane < step && (scores[lane + step] > scores[lane]
+            || (scores[lane + step] == scores[lane] && indices[lane + step] < indices[lane]))) {
+            scores[lane] = scores[lane + step];
+            indices[lane] = indices[lane + step];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lane == 0) ((__global int *)a)[p.s1] = indices[0];
+}

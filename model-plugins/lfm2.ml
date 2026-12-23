@@ -3,7 +3,7 @@ package minillm.models.lfm2
 
 function describe(api)
   register = api("decoder")
-  preset = api("compatibilityPreset")
+  preset = api("preset")
   createLoader = api("textLoader")
   read = api("lfm2.read")
   loader = createLoader("lfm2", "LFM2", read, void, true)

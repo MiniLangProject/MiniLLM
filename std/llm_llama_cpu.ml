@@ -287,11 +287,12 @@ function attend(model, query, key, value, state, position)
   return attention(model, query, state, position + 1)
 end function
 
-function attention(model, query, state, tokenCount, sinks = void, window = 0, concentration = 1.0)
+function attention(model, query, state, tokenCount, sinks = void, window = 0, concentration = 1.0, chunk = 0)
   width = model.headWidth
   output = array(model.headCount * width, 0.0)
   first = 0
   if window > 0 then first = math.max(0, tokenCount - window) end if
+  if chunk > 0 then first = ((tokenCount - 1) div chunk) * chunk end if
   scores = array(tokenCount - first)
   scale = concentration * concentration / math.sqrt(width)
   groupSize = model.headCount div model.kvHeadCount

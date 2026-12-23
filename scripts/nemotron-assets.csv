@@ -1,3 +1,2 @@
 Model,File,Url,Sha256
-nemotron-runtime,sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts-lib.tar.bz2,https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts-lib.tar.bz2,a1253e665c4f236119c443c8932a8acfca32a546c78c05962d483c9a0eae21b7
 nemotron-model,sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11.tar.bz2,https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11.tar.bz2,a81909a1780d84cff16d73c15e13e67d9d81d8839faf14870d507d8499f7a61a

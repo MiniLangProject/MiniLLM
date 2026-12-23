@@ -5,8 +5,6 @@ package std.llm_chat
 import std.llm as llm
 #if TARGET_OS == "windows"
 import std.llm_remote as remote
-import std.llm_compat as compat
-import std.llm_model_plugins as modelPlugins
 #endif
 import std.llm_settings as cfg
 import std.llm_json as json
@@ -423,6 +421,7 @@ function _safeContent(value)
   if typeof(value) != "string" then return false end if
   if str.contains(value, "<|im_start|>") or str.contains(value, "<|im_end|>") then return false end if
   if str.contains(value, "<|start_header_id|>") or str.contains(value, "<|end_header_id|>") or str.contains(value, "<|eot_id|>") or str.contains(value, "<|begin_of_text|>") then return false end if
+  if str.contains(value, "<|header_start|>") or str.contains(value, "<|header_end|>") or str.contains(value, "<|eot|>") then return false end if
   return true
 end function
 
@@ -475,7 +474,7 @@ function _toolSystem(tools, systemPrompt, profile)
     end for
     prompt = prompt + "\nIf a <tool_response> is already present after your call, do not call a tool again for this request. The tool response is authoritative: answer with its returned value."
   end if
-  if profile == "llama3" or profile == "chatml" then
+  if profile == "llama3" or profile == "llama4" or profile == "chatml" then
     prompt = prompt + "\n\nNever answer with only the function name. To call a tool, emit the complete tag structure. Replace every VALUE with an actual argument."
     for i = 0 to len(tools) - 1
       tool = tools[i]
@@ -728,14 +727,6 @@ struct Chat
       return _bad("remote inference is available on Windows")
 #endif
     end if
-#if TARGET_OS == "windows"
-    if modelPlugins.compatibilityPreset(settings.modelPath) is not void then
-      compatible = try(compat.open(settings))
-      if typeof(compatible) == "error" then return compatible end if
-      if progress is not void then progress.session(1, 1) end if
-      return Chat(remote.RemoteModel(compatible.backend), compatible, settings, "remote", list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
-    end if
-#endif
     model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend, progress))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
@@ -747,6 +738,7 @@ struct Chat
       else if model.handle.loader.architecture == "qwen3" and str.contains(template, "enable_thinking") then profile = "qwen3"
       else if str.contains(template, "<asr_text>") then profile = "qwen3asr"
       else if str.contains(template, "<|start_header_id|>") then profile = "llama3"
+      else if str.contains(template, "<|header_start|>") then profile = "llama4"
       else if str.contains(template, "<function=") then profile = "qwen35"
       else if str.contains(template, "<tool_call>") then profile = "qwen25"
       else if str.contains(template, "<|im_start|>") then profile = "chatml"
@@ -1108,40 +1100,50 @@ struct Chat
     if len(this.summary) > 0 then system = system + "\n\nConversation summary:\n" + this.summary end if
     if not _safeContent(system) then return _bad("system prompt contains ChatML delimiter") end if
     output = sb.StringBuilder.new()
+    header = "<|im_start|>"
+    separator = "\n"
+    ending = "<|im_end|>\n"
+    if this.profile == "llama3" then
+      header = "<|start_header_id|>"
+      separator = "<|end_header_id|>\n\n"
+      ending = "<|eot_id|>"
+    else if this.profile == "llama4" then
+      header = "<|header_start|>"
+      separator = "<|header_end|>\n\n"
+      ending = "<|eot|>"
+    end if
     if len(system) > 0 or this.profile == "qwen35" then
-      if this.profile == "llama3" then output.appendString("<|start_header_id|>system<|end_header_id|>\n\n")
-      else output.appendString("<|im_start|>system\n") end if
+      output.appendString(header + "system" + separator)
       output.appendString(system)
-      if this.profile == "llama3" then output.appendString("<|eot_id|>")
-      else output.appendString("<|im_end|>\n") end if
+      output.appendString(ending)
     end if
     toolOpen = false
     if this.messages.len() > 0 then
     for i = 0 to this.messages.len() - 1
       message = this.messages.get(i)
+      // Retain migrated tool records in saved history without replaying HTTP tool calls.
+      if message.remoteCallId != "" or (message.remoteCalls != "" and message.content == "") then continue end if
       if message.role == "tool" then
         if this.profile == "qwen35" or this.profile == "qwen25" or this.profile == "qwen3" then
           if not toolOpen then output.appendString("<|im_start|>user") toolOpen = true end if
           output.appendString("\n<tool_response>\n")
           output.appendString(message.content)
           output.appendString("\n</tool_response>")
-        else if this.profile == "llama3" then
-          output.appendString("<|start_header_id|>tool<|end_header_id|>\n\n" + message.content + "<|eot_id|>")
         else
-          output.appendString("<|im_start|>tool\n" + message.content + "<|im_end|>\n")
+          role = "tool"
+          if this.profile == "llama4" then role = "ipython" end if
+          output.appendString(header + role + separator + message.content + ending)
         end if
       else
         if toolOpen then output.appendString("<|im_end|>\n") toolOpen = false end if
-        if this.profile == "llama3" then output.appendString("<|start_header_id|>" + message.role + "<|end_header_id|>\n\n")
-        else output.appendString("<|im_start|>" + message.role + "\n") end if
+        output.appendString(header + message.role + separator)
         if message.role == "user" and len(message.mediaPaths) > 0 then
           for j = 0 to len(message.mediaPaths) - 1
             output.appendString("<__media__>\n")
           end for
         end if
         output.appendString(message.content)
-        if this.profile == "llama3" then output.appendString("<|eot_id|>")
-        else output.appendString("<|im_end|>\n") end if
+        output.appendString(ending)
       end if
     end for
     end if
@@ -1149,11 +1151,10 @@ struct Chat
       if this.profile == "qwen25" then output.appendString("\nUse the tool result above to answer the original request. Do not call a tool again for this request.") end if
       output.appendString("<|im_end|>\n")
     end if
-    if this.profile == "llama3" then output.appendString("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    else if this.profile == "qwen35" or this.profile == "qwen3" then
+    if this.profile == "qwen35" or this.profile == "qwen3" then
       if _qwenThinking(this.profile, this.settings.reasoningMode) then output.appendString("<|im_start|>assistant\n" + QWEN_THINK_PREFIX)
       else output.appendString("<|im_start|>assistant\n" + QWEN_NONTHINK_PREFIX) end if
-    else output.appendString("<|im_start|>assistant\n") end if
+    else output.appendString(header + "assistant" + separator) end if
     return output.toString()
   end function
 
@@ -1192,8 +1193,15 @@ struct Chat
   end function
 
   function applyHistory(history)
-    compatibleProfile = _matchingHistoryProfile(this.profile, history.profile) or (this.profile == "remote" and this.settings.remoteEndpoint == "")
-    if history.modelPath != this.settings.modelPath or not compatibleProfile or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    // Older builds stored conversations for some local GGUFs in the HTTP format.
+    legacyLocal = history.profile == "remote" and this.profile != "remote" and this.settings.remoteEndpoint == ""
+    if history.modelPath != this.settings.modelPath or (not legacyLocal and not _matchingHistoryProfile(this.profile, history.profile)) or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    if legacyLocal then
+      if not _safeContent(history.summary) then return _bad("unsafe saved summary") end if
+      for each message in history.messages
+        if not _safeContent(message.content) then return _bad("unsafe saved message") end if
+      end for
+    end if
     this.reset()
     this.summary = history.summary
     this.messages.addAll(history.messages)

@@ -29,6 +29,7 @@ import std.llm_modules as modules
 import std.llm_json as json
 import std.llm_markdown_rtf as markdown
 import std.llm_generation as generation
+import std.llm_setup as setup
 import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_capture_windows as capture
@@ -194,7 +195,8 @@ const SB_BOTTOM = 7
 const SB_VERT = 1
 const SB_CTL = 2
 const DRAWER_PROFILE_COMMON = 11
-const DRAWER_TOOLS_COMMON = 10
+const DRAWER_SETUP = 10
+const DRAWER_TOOLS_COMMON = 13
 const DRAWER_PROFILE_FOOTER = 12
 const BM_GETCHECK = 0xF0
 const BM_SETCHECK = 0xF1
@@ -251,6 +253,9 @@ const ID_PROFILE_DELETE = 256
 const ID_RESPONSE_DISPLAY = 257
 const ID_CATALOG_TAB = 258
 const ID_LOCAL_MODELS_TAB = 259
+const ID_SETUP_TAB = 360
+const ID_SETUP_MODEL = 361
+const ID_SETUP_INSTALL = 362
 const ID_CATALOG_SEARCH = 260
 const ID_CATALOG_RESULTS = 261
 const ID_CATALOG_VARIANT = 262
@@ -401,6 +406,12 @@ struct HubControls
   previewWarning
   modelStamp
   projectorStamp
+  setupTab = 0
+  setupModel = 0
+  setupDetails = 0
+  setupButton = 0
+  setupModels = []
+  setupStop = void
 end struct
 
 struct CatalogControls
@@ -607,7 +618,7 @@ struct SpeechInput
   nemotronModel
   lastQwenUse
   questionEndedAt
-  nemotronBytes
+  nemotronGpuBytes
 end struct
 
 struct LoadEvent
@@ -1098,7 +1109,7 @@ function _renderViews(directory)
     _syncChatModel()
     _toggleDrawer()
     for each page in [[5, "02-allgemein"], [1, "03-profil"], [2, "04-erweitert"], [3, "05-katalog"],
-        [8, "06-lokale-modelle"], [6, "07-berechtigungen"], [7, "08-module"], [4, "09-projektnotizen"], [9, "10-ressourcen"]]
+        [8, "06-lokale-modelle"], [6, "07-berechtigungen"], [7, "08-module"], [4, "09-projektnotizen"], [9, "10-ressourcen"], [DRAWER_SETUP, "13-modelleinrichtung"]]
       _selectDrawerPage(page[0])
       if page[0] == 4 then SetWindowTextW(gNav.memoryEdit, "Projektziel\r\nDie Notizen fassen Entscheidungen für spätere Chats zusammen.\r\n\r\nOffen\r\n- Modellprofil für den nächsten Test auswählen.") end if
       if page[0] == 9 and (IsWindowVisible(gProfileUi.listBox) or IsWindowVisible(gApp.modelLoad)) then return error(1785, "Profile controls visible in Resources") end if
@@ -1147,8 +1158,8 @@ function _paintSettings(hdc, width, height)
   FillRect(hdc, _rect(sidebar, 79, width, 80), gSkin.borderBrush)
   FillRect(hdc, _rect(sidebar, height - 51, width, height - 50), gSkin.borderBrush)
   _drawText(hdc, "Einstellungen", 22, 24, 229, 59, gSkin.titleFont, gPalette.text, DT_SINGLELINE)
-  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload", "Ressourcen"]
-  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen.", "Geladene Modelle und freier CPU- und GPU-Speicher."]
+  titles = ["Modellprofile", "Modellprofile", "Modellkatalog", "Projektgedächtnis", "Allgemein", "Werkzeuge und Rechte", "Werkzeuge und Rechte", "Lokale Modelle und Direktdownload", "Ressourcen", "Bild- und Sprachmodelle"]
+  hints = ["Quelle, Antwortlänge und System-Prompt pro Profil festlegen.", "Ausführung, Kontext und Sampling für das ausgewählte Profil.", "GGUF-Modelle finden, prüfen und herunterladen.", "Gemeinsame Notizen für alle Chats des Projekts.", "Design und Antwortanzeige für die Chat-Anwendung.", "Zugriff auf Dateien und Gesprächskontext festlegen.", "Installierte Module verwalten und ihre Werkzeuge freigeben.", "Installierte Modelle nutzen oder Hugging-Face-Dateien direkt auswählen.", "Geladene Modelle und freier CPU- und GPU-Speicher.", "Fehlende Dateien prüfen, herunterladen und für Chats freischalten."]
   index = gLayout.drawerPage - 1
   _drawText(hdc, titles[index], gLayout.drawerX, 18, width - 24, 54, gSkin.titleFont, gPalette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
   _drawText(hdc, hints[index], gLayout.drawerX, 55, width - 24, 78, gSkin.smallFont, gPalette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
@@ -1176,9 +1187,10 @@ function _drawButton(pointer)
   if id == ID_CLEAR or id == ID_SEND or id == ID_LOAD_MODEL or id == ID_HUB_DOWNLOAD or id == ID_SAVE_MEMORY or id == ID_RIGHTS_SAVE or id == ID_MODULE_INSTALL then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if id == ID_IMAGE or id == ID_AUDIO or id == ID_FILE then brush = gSkin.inputBrush textColor = gPalette.muted end if
   page = gLayout.drawerPage
-  selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7)) or (id == ID_RESOURCES_TAB and page == 9)
+  selected = (id == ID_GENERAL_TAB and page == 5) or (id == ID_MODEL_TAB and (page == 1 or page == 2)) or (id == ID_HUB_TAB and (page == 3 or page == 8 or page == DRAWER_SETUP)) or (id == ID_RIGHTS_TAB and (page == 6 or page == 7)) or (id == ID_RESOURCES_TAB and page == 9)
   selected = selected or (id == ID_PROFILE_BASIC and page == 1) or (id == ID_TUNING_TAB and page == 2) or (id == ID_TOOL_RULES_TAB and page == 6) or (id == ID_MODULES_TAB and page == 7)
   selected = selected or (id == ID_CATALOG_TAB and page == 3 and gCatalog.source == hub.HUGGING_FACE) or (id == ID_MODELSCOPE_TAB and page == 3 and gCatalog.source == hub.MODEL_SCOPE) or (id == ID_LOCAL_MODELS_TAB and page == 8)
+  selected = selected or (id == ID_SETUP_TAB and page == DRAWER_SETUP)
   if selected then brush = gSkin.accentBrush textColor = gPalette.sidebar end if
   if (state & 4) != 0 then brush = gSkin.panelBrush textColor = gPalette.muted end if
   if (state & 1) != 0 then brush = gSkin.borderBrush textColor = gPalette.text end if
@@ -1783,13 +1795,8 @@ function _refreshResources()
     detail = detail + gLoad.name + " · wird geladen (" + str(gLoad.percent) + " %)\r\n\r\n"
     found = true
   end if
-  if gApp.conversation is not void and not (gLoad.active and gLoad.worker is void) and gApp.conversation.settings.remoteEndpoint == "" then
-    loaded = paths.fileName(gApp.conversation.settings.modelPath)
-    if gApp.conversation.profile == "remote" then
-      detail += loaded + "\r\n  " + gApp.conversation.model.device + " · eigener lokaler Prozess\r\n\r\n"
-    else
-      detail += _resourceModel(loaded, gApp.conversation.model, gApp.conversation.settings.projectorPath)
-    end if
+  if gApp.conversation is not void and not (gLoad.active and gLoad.worker is void) and gApp.conversation.profile != "remote" then
+    detail = detail + _resourceModel(paths.fileName(gApp.conversation.settings.modelPath), gApp.conversation.model, gApp.conversation.settings.projectorPath)
     found = true
   end if
   if gSpeechInput.recognizer is not void then
@@ -1800,8 +1807,8 @@ function _refreshResources()
   if gSpeechInput.nemotronModel is not void then
     path = paths.join(_nemotronDirectory(), "encoder.int8.onnx")
     size = try(fs.fileSize(path))
-    detail = detail + "Nemotron · CPU\r\n"
-    if gSpeechInput.nemotronBytes > 0 then detail = detail + "  RAM: ca. " + _memoryLabel(gSpeechInput.nemotronBytes) + "\r\n" end if
+    detail = detail + "Nemotron · OpenCL\r\n"
+    if gSpeechInput.nemotronGpuBytes > 0 then detail = detail + "  GPU-Puffer: " + _memoryLabel(gSpeechInput.nemotronGpuBytes) + "\r\n" end if
     if typeof(size) == "int" then detail = detail + "  Encoder-Datei: " + _memoryLabel(size) + "\r\n" end if
     detail = detail + "\r\n"
     found = true
@@ -2626,6 +2633,7 @@ function _buildControls(hwnd)
   gCatalog.catalogTab = _control("BUTTON", "Hugging Face", WS_TABSTOP | BS_OWNERDRAW, 22, 174, 148, 34, ID_CATALOG_TAB)
   gCatalog.modelScopeTab = _control("BUTTON", "ModelScope", WS_TABSTOP | BS_OWNERDRAW, 180, 174, 138, 34, ID_MODELSCOPE_TAB)
   gCatalog.localTab = _control("BUTTON", "Lokale Modelle", WS_TABSTOP | BS_OWNERDRAW, 328, 174, 160, 34, ID_LOCAL_MODELS_TAB)
+  gHub.setupTab = _control("BUTTON", "Einrichtung", WS_TABSTOP | BS_OWNERDRAW, 496, 174, 130, 34, ID_SETUP_TAB)
   gCatalog.query = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 224, 242, 32, 0)
   SendMessageTextW(gCatalog.query, 0x1501, 1, "Modellname oder Autor/Name")
   gCatalog.search = _control("BUTTON", "Suchen", WS_TABSTOP | BS_OWNERDRAW, 265, 224, 102, 32, ID_CATALOG_SEARCH)
@@ -2655,6 +2663,16 @@ function _buildControls(hwnd)
   gHub.projectorEdit = _control("EDIT", "", WS_TABSTOP | 0x80, 22, 464, 302, 28, ID_HUB_PROJECTOR)
   gHub.previewEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 22, 501, 302, 75, 0)
   gHub.downloadButton = _control("BUTTON", "Modell prüfen", WS_TABSTOP | BS_OWNERDRAW, 22, 583, 302, 40, ID_HUB_DOWNLOAD)
+  gLayout.buildingPage = DRAWER_SETUP
+  _control("STATIC", "Modell auswählen", 0, 22, 224, 302, 20, 0)
+  gHub.setupModel = _control("COMBOBOX", "", WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, 22, 248, 520, 200, ID_SETUP_MODEL)
+  gHub.setupDetails = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 22, 295, 520, 200, 0)
+  gHub.setupButton = _control("BUTTON", "Dateien herunterladen", WS_TABSTOP | BS_OWNERDRAW, 22, 509, 280, 40, ID_SETUP_INSTALL)
+  gHub.setupModels = generation.catalog()
+  for each model in gHub.setupModels
+    SendMessageTextW(gHub.setupModel, CB_ADDSTRING, 0, model.name)
+  end for
+  SendMessageW(gHub.setupModel, CB_SETCURSEL, 0, 0)
   gLayout.buildingPage = 4
   _control("STATIC", "PROJEKTNOTIZEN", 0, 22, 191, 302, 20, 0)
   gNav.memoryEdit = _control("EDIT", "", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 22, 217, 302, 330, 0)
@@ -2790,11 +2808,12 @@ function _drawerPlacement(item, width, height)
     rightX = left + 18
     right = width - rightX
     if item.y == 174 then
-      tab = (width - 16) div 3
+      tab = (width - 24) div 4
       w = math.min(160, tab)
       x = 0
       if child == gCatalog.modelScopeTab then x = w + 8 end if
       if child == gCatalog.localTab then x = (w + 8) * 2 end if
+      if child == gHub.setupTab then x = (w + 8) * 3 end if
     else if child == gCatalog.query then w = left - 94
     else if child == gCatalog.search then x = left - 86 w = 86
     else if child == gCatalog.sort then w = left
@@ -3044,7 +3063,7 @@ function _showDrawerItems()
     if item.hwnd == gSpeechInput.model or item.hwnd == gSpeechInput.projector then show = show and gWorkspace.asrEngine != "nemotron" end if
     if item.hwnd == gSpeechInput.nemotronStatus then show = show and gWorkspace.asrEngine == "nemotron" end if
     if page == 3 and (item.hwnd == gHub.previewEdit or item.hwnd == gHub.downloadButton) then show = true end if
-    if page == 8 and (item.hwnd == gCatalog.catalogTab or item.hwnd == gCatalog.modelScopeTab or item.hwnd == gCatalog.localTab) then show = true end if
+    if (page == 8 or page == DRAWER_SETUP) and (item.hwnd == gCatalog.catalogTab or item.hwnd == gCatalog.modelScopeTab or item.hwnd == gCatalog.localTab or item.hwnd == gHub.setupTab) then show = true end if
     if show and profilesPage then
       hiddenFields = gProfileUi.remoteFields
       if remoteMode then hiddenFields = gProfileUi.localFields end if
@@ -3097,6 +3116,7 @@ function _toggleDrawer()
     else if gLayout.drawerPage == 7 then _syncRightsControls() _refreshModuleList() SetFocus(gAccess.moduleList)
     else if gLayout.drawerPage == 3 then SetFocus(gCatalog.query)
     else if gLayout.drawerPage == 9 then _refreshResources() SetFocus(gResources.details)
+    else if gLayout.drawerPage == DRAWER_SETUP then _refreshSetup() SetFocus(gHub.setupModel)
     else SetFocus(gHub.installedCombo) end if
   else
     _showHistory(gApp.drawerTranscriptView)
@@ -3135,6 +3155,7 @@ function _selectDrawerPage(page)
     SetFocus(gCatalog.query)
     if not gCatalog.searched and not gHub.downloading and gApp.smokeMode == "" then _startCatalogSearch() end if
   else if page == 9 then _refreshResources() SetFocus(gResources.details)
+  else if page == DRAWER_SETUP then _refreshSetup() SetFocus(gHub.setupModel)
   else _refreshInstalled() SetFocus(gHub.installedCombo) end if
   _syncHubControls()
 end function
@@ -3307,7 +3328,96 @@ function _syncHubControls()
   if browsing then SetWindowTextW(gCatalog.search, "Abbrechen")
   else SetWindowTextW(gCatalog.search, "Suchen") end if
   ready = gLayout.drawerPage != 3 or len(gCatalog.variants) > 0
-  EnableWindow(gHub.downloadButton, not browsing and (ready or not idle))
+  EnableWindow(gHub.downloadButton, not browsing and gHub.operation != "asset_setup" and (ready or not idle))
+  EnableWindow(gHub.setupModel, idle)
+  _syncSetupButton()
+end function
+
+function _selectedSetup()
+  global gHub
+  index = SendMessageW(gHub.setupModel, CB_GETCURSEL, 0, 0)
+  if index >= 0 and index < len(gHub.setupModels) then return gHub.setupModels[index] end if
+end function
+
+function _syncSetupButton()
+  global gHub
+  if gHub.operation == "asset_setup" then
+    SetWindowTextW(gHub.setupButton, "Einrichtung abbrechen")
+    EnableWindow(gHub.setupButton, true)
+    return
+  end if
+  model = _selectedSetup()
+  missing = model is not void and model.missing(generation.directory()) != ""
+  label = "Dateien vollständig"
+  if missing then label = "Fehlende Dateien herunterladen" end if
+  SetWindowTextW(gHub.setupButton, label)
+  EnableWindow(gHub.setupButton, not gHub.downloading and missing)
+end function
+
+function _refreshSetup()
+  global gHub
+  model = _selectedSetup()
+  if model is void then
+    SetWindowTextW(gHub.setupDetails, "Keine Generator-Plugins installiert.")
+    return
+  end if
+  folder = generation.directory()
+  text = folder + "\r\n\r\n"
+  for each weight in model.weights
+    line = "Fehlt: "
+    if fs.isFile(paths.join(folder, weight)) then line = "Vorhanden: " end if
+    text += line + weight + "\r\n"
+  end for
+  if model.missing(folder) == "" then
+    if _generatorSelectable(model) then text += "\r\nBereit für einen neuen Chat."
+    else text += "\r\nDieses Modell benötigt einen passenden GPU-Treiber oder eine unterstützte GPU." end if
+  end if
+  SetWindowTextW(gHub.setupDetails, text)
+  _syncSetupButton()
+end function
+
+function _cancelHubTransfer()
+  global gHub
+  if gHub.setupStop is not void then gHub.setupStop.set()
+  else gHub.worker.Stop() end if
+end function
+
+function _setupWorker(request)
+  location = try(setup.install(request[0], request[1], request[2]))
+  if typeof(location) == "error" then
+    kind = "error"
+    if request[2].tryWait() then kind = "setup_cancelled" end if
+    request[1].Send(hub.HubEvent(kind, location.message, 0, 0, ""))
+    return false
+  end if
+  request[1].Send(hub.HubEvent("setup_done", "Modelldateien eingerichtet.", 0, 0, location))
+  return true
+end function
+
+function _startSetup()
+  global gHub, gApp
+  if gHub.operation == "asset_setup" then _cancelHubTransfer() return end if
+  if gApp.closing or gHub.downloading then return end if
+  model = _selectedSetup()
+  if model is void or model.missing(generation.directory()) == "" then return end if
+  events = try(channels.Channel.new(64))
+  if typeof(events) == "error" then _settingsStatus(events.message) return end if
+  stop = try(threads.Event.new(true, false))
+  if typeof(stop) == "error" then events.Dispose() _settingsStatus(stop.message) return end if
+  worker = Thread(_setupWorker, "MiniLLMGui-model-setup")
+  if not worker.Start([model.key, events, stop]) then
+    events.Dispose()
+    stop.close()
+    _settingsStatus("Modelleinrichtung konnte nicht gestartet werden.")
+    return
+  end if
+  gHub.events = events
+  gHub.worker = worker
+  gHub.setupStop = stop
+  gHub.operation = "asset_setup"
+  gHub.downloading = true
+  _syncHubControls()
+  _settingsStatus("Modelldateien werden vorbereitet …")
 end function
 
 function _catalogWorker(request)
@@ -3656,10 +3766,17 @@ function _handleHubEvent(event)
   global gApp, gHub, gCatalog, gLayout
   if event.kind == "catalog_search" then _showCatalogResults(event.entries) return end if
   if event.kind == "catalog_files" then _showCatalogFiles(event.entries) return end if
-  if event.kind == "progress" then
+  if event.kind == "progress" or event.kind == "verify" then
     label = "Download: " + event.message + " – " + str(event.doneBytes >> 20) + " MiB"
+    if event.kind == "verify" then label = "Prüfsumme: " + event.message end if
     if event.totalBytes > 0 then label = label + " / " + str(event.totalBytes >> 20) + " MiB" end if
     _settingsStatus(label)
+    return
+  end if
+  if event.kind == "setup_cancelled" then _settingsStatus("Einrichtung pausiert. Teil-Dateien bleiben für die Fortsetzung erhalten.") return end if
+  if event.kind == "setup_done" then
+    _refreshProfiles()
+    _settingsStatus(event.message)
     return
   end if
   if event.kind == "error" then
@@ -3704,7 +3821,7 @@ function _handleHubEvent(event)
 end function
 
 function _pollHub()
-  global gApp, gHub, gCatalog
+  global gApp, gHub, gCatalog, gProfileUi
   if not gHub.downloading then return end if
   for i = 0 to 99
     received = gHub.events.TryReceive()
@@ -3725,6 +3842,7 @@ function _pollHub()
   gHub.events.Dispose()
   gHub.events = void
   gHub.worker = void
+  if gHub.setupStop is not void then gHub.setupStop.close() gHub.setupStop = void end if
   gHub.downloading = false
   operation = gHub.operation
   gHub.operation = ""
@@ -3732,6 +3850,7 @@ function _pollHub()
   gHub.modelTarget = ""
   gHub.projectorTarget = ""
   _syncHubControls()
+  if operation == "asset_setup" then _refreshSetup() end if
   if workerStatus == "Stopped" then
     if operation == "catalog_search" then SetWindowTextW(gCatalog.status, "Suche abgebrochen.")
     else if operation == "catalog_files" then SetWindowTextW(gHub.previewEdit, "Dateiliste abgebrochen.")
@@ -3746,6 +3865,14 @@ function _pollHub()
   SetWindowTextW(gHub.downloadButton, button)
   if gApp.closing then
     if gApp.worker is void and not _speechActive() then DestroyWindow(gApp.hwnd) end if
+    return
+  end if
+  if gApp.smokeMode == "--smoke-setup-generator" then
+    model = _selectedSetup()
+    result = _readText(gProfileUi.pageStatus)
+    if model is not void and model.missing(generation.directory()) == "" and _chatOptionIndex("generator:" + model.key) >= 0 then result = "generator setup ok" end if
+    fs.writeAllText(gApp.smokeOutput, result)
+    DestroyWindow(gApp.hwnd)
     return
   end if
   if gApp.smokeMode == "--smoke-hub" or gApp.smokeMode == "--smoke-hub-preview" then
@@ -3985,7 +4112,7 @@ end function
 function _setupTurnTools(conversation, turn)
   conversation.tools.clear()
   policy = turn.policy
-  if conversation.profile == "qwen3asr" or (turn.settings.remoteEndpoint != "" and not policy.remoteTools) then return true end if
+  if conversation.profile == "qwen3asr" or (conversation.profile == "remote" and not policy.remoteTools) then return true end if
   installed = turn.modules
   toolsToAdd = [
     ["web_search", "Search public websites and return source URLs and excerpts. Send only public search terms.", [chat.TypedParameter("query", "Public web search query", true, "string")], _webSearch],
@@ -4301,7 +4428,7 @@ function _generatorJob(generator, text)
   global gApp, gWorkspace, gImageWidthEdit, gImageHeightEdit, gImageSizes, gMosaicCheck, gMosaicColumnsEdit, gMosaicRowsEdit
   if gApp.mediaPath != "" or gApp.filePath != "" then return error(1785, "Bitte wähle für Anhänge ein Chatmodell.") end if
   missing = generator.missing(generation.directory())
-  if missing != "" then return error(1785, "Zum Einrichten scripts/windows/setup-generators.ps1 -Model " + generator.key + " starten. Es fehlt " + missing) end if
+  if missing != "" then return error(1785, "Öffne Einstellungen → Modellkatalog → Einrichtung. Es fehlt " + missing) end if
   folder = try(_generatedDirectory())
   if typeof(folder) == "error" then return folder end if
   name = generator.key + "-" + uuid.v4() + generator.extension
@@ -4478,6 +4605,7 @@ function _loadModel()
   _status("Modell wird geladen ...")
   UpdateWindow(gApp.hwnd)
   _closeQwenSpeechModel()
+  _closeNemotronModel()
   gInference.images.close()
   if gApp.conversation is not void then gApp.conversation.close() end if
   gApp.conversation = void
@@ -4693,6 +4821,7 @@ end function
 
 function _worker(request)
   global gApp, gInference
+  _closeNemotronModel()
   turn = request[0]
   events = request[1]
   if turn.generator is not void or turn.readParts is not void then
@@ -5049,16 +5178,20 @@ function _decodeLiveSpeech(stream, live, signal)
 end function
 
 function _liveSpeechWorker(request)
-  global gSpeechInput
+  global gSpeechInput, gInference
   signal = request[2]
   if signal.tryWait() then return "" end if
   if gSpeechInput.nemotronModel is void then
-    before = resources.processBytes()
     speech = modelPlugins.streamingSpeech("nemotron")
     if speech is void or speech.open is void then return error(1785, "Das Nemotron-Modell-Plugin fehlt.") end if
+    gInference.images.close()
+    _closeQwenSpeechModel()
+    _closeChatRuntime()
     open = speech.open
-    gSpeechInput.nemotronModel = try(open(request[0]))
-    gSpeechInput.nemotronBytes = math.max(0, resources.processBytes() - before)
+    model = try(open(request[0]))
+    if typeof(model) == "error" then return model end if
+    gSpeechInput.nemotronModel = model
+    gSpeechInput.nemotronGpuBytes = model.gpuBytes()
   end if
   if signal.tryWait() then return "" end if
   stream = gSpeechInput.nemotronModel.stream()
@@ -5103,7 +5236,7 @@ function _closeNemotronModel()
   if gSpeechInput.nemotronModel is not void then
     gSpeechInput.nemotronModel.close()
     gSpeechInput.nemotronModel = void
-    gSpeechInput.nemotronBytes = 0
+    gSpeechInput.nemotronGpuBytes = 0
   end if
 end function
 
@@ -6206,6 +6339,9 @@ function _command(id)
   if id == ID_CATALOG_TAB then _selectCatalogSource(hub.HUGGING_FACE) return end if
   if id == ID_MODELSCOPE_TAB then _selectCatalogSource(hub.MODEL_SCOPE) return end if
   if id == ID_LOCAL_MODELS_TAB then _selectDrawerPage(8) return end if
+  if id == ID_SETUP_TAB then _selectDrawerPage(DRAWER_SETUP) return end if
+  if id == ID_SETUP_MODEL then _refreshSetup() return end if
+  if id == ID_SETUP_INSTALL then _startSetup() return end if
   if id == ID_CATALOG_SEARCH then _startCatalogSearch() return end if
   if id == ID_CATALOG_RESULTS then _selectCatalogModel() return end if
   if id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then _catalogChoiceChanged() return end if
@@ -6457,7 +6593,7 @@ function _wndproc(hwnd, message, wParam, lParam)
     else if id == ID_CHAT_MODEL then
       if notification == 7 then _refreshProfiles()
       else if notification == 1 then _command(id) end if
-    else if id == ID_PROFILE_KIND or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR then
+    else if id == ID_PROFILE_KIND or id == ID_RESPONSE_DISPLAY or id == ID_VOICE or id == ID_ASR_ENGINE or id == ID_CATALOG_VARIANT or id == ID_CATALOG_PROJECTOR or id == ID_SETUP_MODEL then
       if notification == 1 then _command(id) end if
     else if id == ID_PROJECT_LIST or id == ID_CHAT_LIST or id == ID_PROFILE_PICK or id == ID_CATALOG_RESULTS then
       if notification == 1 then _command(id) end if
@@ -6482,13 +6618,13 @@ function _wndproc(hwnd, message, wParam, lParam)
     else if gApp.worker is not void then
       gApp.closing = true
       _cancelRunning()
-      if gHub.downloading then gHub.worker.Stop() end if
+      if gHub.downloading then _cancelHubTransfer() end if
       _status("Beenden nach Abbruch ...")
     else if _speechActive() then
       gApp.closing = true
       _cancelSpeech()
-      if gHub.downloading then gHub.worker.Stop() end if
-    else if gHub.downloading then gApp.closing = true gHub.worker.Stop() _status("Download wird beendet ...")
+      if gHub.downloading then _cancelHubTransfer() end if
+    else if gHub.downloading then gApp.closing = true _cancelHubTransfer() _status("Download wird beendet ...")
     else
       archived = try(_autosaveChat())
       if typeof(archived) == "error" then _error(archived.message) return 0 end if
@@ -6548,7 +6684,7 @@ function main(args)
       if len(args) != 2 then return 2 end if
       smokeMode = args[0]
       smokeOutput = args[1]
-    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" or args[0] == "--smoke-generate-mosaic" then
+    else if args[0] == "--smoke-preview" or args[0] == "--smoke-file" or args[0] == "--smoke-chat-menu" or args[0] == "--smoke-generate" or args[0] == "--smoke-generate-mosaic" or args[0] == "--smoke-setup-generator" then
       if len(args) != 3 and not (len(args) == 4 and args[0] == "--smoke-generate" and args[1] == "drama3" and args[3] == "--play") then return 2 end if
       smokeMode = args[0]
       smokeMediaPath = args[1]
@@ -6690,6 +6826,24 @@ function main(args)
   UpdateWindow(hwnd)
   _layout()
   if smokeOutput != "" then
+    if smokeMode == "--smoke-setup-generator" then
+      _command(ID_DRAWER)
+      _command(ID_HUB_TAB)
+      _command(ID_SETUP_TAB)
+      for i = 0 to len(gHub.setupModels) - 1
+        if gHub.setupModels[i].key == smokeMediaPath then
+          SendMessageW(gHub.setupModel, CB_SETCURSEL, i, 0)
+          _command(ID_SETUP_MODEL)
+          _command(ID_SETUP_INSTALL)
+          break
+        end if
+      end for
+      if not gHub.downloading then
+        fs.writeAllText(smokeOutput, "generator setup did not start")
+        DestroyWindow(hwnd)
+        return 1
+      end if
+    end if
     if smokeMode == "--smoke-render-views" then
       result = try(_renderViews(smokeOutput))
       if typeof(result) == "error" then
@@ -6810,6 +6964,8 @@ function main(args)
       catalogPage = IsWindowVisible(gCatalog.query) and IsWindowVisible(gCatalog.results) and not IsWindowVisible(gHub.repoEdit)
       _command(ID_LOCAL_MODELS_TAB)
       thirdPage = catalogPage and IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gApp.tuning.gpuLayers)
+      _command(ID_SETUP_TAB)
+      setupPage = IsWindowVisible(gHub.setupModel) and IsWindowVisible(gHub.setupDetails) and IsWindowVisible(gHub.setupButton) and not IsWindowVisible(gHub.repoEdit)
       _command(ID_RIGHTS_TAB)
       rightsPage = IsWindowVisible(gAccess.folderList) and IsWindowVisible(gAccess.apply) and not IsWindowVisible(gHub.repoEdit)
       defaultSafe = gWorkspace.defaultPolicy.allows("read_project_file") and not gWorkspace.defaultPolicy.allows("write_project_file")
@@ -6828,7 +6984,7 @@ function main(args)
       _command(ID_DRAWER)
       closed = not IsWindowVisible(gApp.modelEdit) and not IsWindowVisible(gApp.tuning.gpuLayers) and not IsWindowVisible(gHub.repoEdit) and not IsWindowVisible(gAccess.moduleList)
       result = "drawer failed"
-      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and profileSaved and thirdPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
+      if displayPersisted and generalPage and firstPage and pathsVisible and pathsHidden and secondPage and profileSaved and thirdPage and setupPage and rightsPage and defaultSafe and rightsSaved and modulesPage and moduleGranted and closed and themeChanged and lightApplied and themeRestored and IsWindowVisible(gNav.projectList) and IsWindowVisible(gNav.chatList) and IsWindowVisible(gLayout.drawerButton) then result = "drawer ok" end if
       fs.writeAllText(smokeOutput, result)
       DestroyWindow(hwnd)
       if result == "drawer ok" then return 0 else return 1 end if
@@ -6912,7 +7068,7 @@ function main(args)
         DestroyWindow(hwnd)
         return 1
       end if
-    else if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" then
+    else if smokeMode != "--smoke-hub" and smokeMode != "--smoke-hub-preview" and smokeMode != "--smoke-setup-generator" then
       if smokeMode == "--smoke-tool" then SendMessageW(gApp.demoCheck, BM_SETCHECK, 1, 0) _command(ID_DEMO) end if
       _loadModel()
       if gApp.conversation is void then fs.writeAllText(smokeOutput, "model load failed") DestroyWindow(hwnd) return 1 end if

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Meta Llama 4 decoder: grouped-query attention blocks and mixture-of-experts
-// feed-forwards with top-k routing over raw router logits (sigmoid weights)
-// plus an always-on shared expert. The GGUF carries a rope_freqs.weight
-// tensor that does not hold usable frequencies, so rotary angles are computed
-// from the rope metadata exactly like the reference implementation.
+// feed-forwards with sigmoid routing and an always-on shared expert.
 package std.llm_llama4_cpu
 
 import std.llm_tensor as tensor
@@ -14,6 +11,7 @@ import std.math as math
 const LLAMA4_ERROR = 1799
 
 struct Layer
+  chunk
   attentionNorm
   query
   key
@@ -53,6 +51,7 @@ struct Llama4Model
   contextLimit
   epsilon
   rope
+  window
   expertCount
   activeExperts
   expertFfn
@@ -60,6 +59,21 @@ struct Llama4Model
   embedding
   finalNorm
   output
+
+  function upload(compute, gpuLayers, progress = void)
+    start = math.max(0, len(this.layers) - gpuLayers)
+    if gpuLayers < 0 then start = 0 end if
+    total = len(this.layers) - start + 1
+    for i = 0 to len(this.layers) - 1
+      for each weights in this.layers[i].projections()
+        if weights.source is not void or i >= start then uploaded = weights.upload(compute, false) end if
+      end for
+      if progress is not void and i >= start then progress.upload(i - start + 1, total) end if
+    end for
+    if start == 0 then uploaded = this.output.upload(compute, true) end if
+    if progress is not void then progress.upload(total, total) end if
+    return true
+  end function
 
   function newSession(context)
     if typeof(context) != "int" or context < 1 or context > this.contextLimit then
@@ -101,9 +115,7 @@ struct Llama4Session
       query = layer.query.multiplyWithPool(normalized, this.pool)
       key = layer.key.multiplyWithPool(normalized, this.pool)
       value = layer.value.multiplyWithPool(normalized, this.pool)
-      cpu.rotate(query, model.headCount, model.headWidth, model.rope, this.position, true)
-      cpu.rotate(key, model.kvHeadCount, model.headWidth, model.rope, this.position, true)
-      attended = cpu.attend(model, query, key, value, this.states[i], this.position)
+      attended = _attend(model, layer, query, key, value, this.states[i], this.position)
       projected = layer.attentionOut.multiplyWithPool(attended, this.pool)
       cpu.addResidual(hidden, projected)
       if layer.router is void then
@@ -139,9 +151,7 @@ struct Llama4Session
       attended = array(count)
       for j = 0 to count - 1
         position = this.position + j
-        cpu.rotate(queries[j], model.headCount, model.headWidth, model.rope, position, true)
-        cpu.rotate(keys[j], model.kvHeadCount, model.headWidth, model.rope, position, true)
-        attended[j] = cpu.attend(model, queries[j], keys[j], values[j], this.states[i], position)
+        attended[j] = _attend(model, layer, queries[j], keys[j], values[j], this.states[i], position)
       end for
       projected = layer.attentionOut.multiplyBatch(attended, this.pool)
       for j = 0 to count - 1
@@ -188,6 +198,39 @@ function _sigmoid(value)
   return 1.0 / (1.0 + math.exp(-value))
 end function
 
+function _rmsHeads(values, heads, width, epsilon)
+  for head = 0 to heads - 1
+    offset = head * width
+    squares = 0.0
+    for i = offset to offset + width - 1
+      squares = squares + values[i] * values[i]
+    end for
+    factor = 1.0 / math.sqrt(squares / width + epsilon)
+    for i = offset to offset + width - 1
+      values[i] = values[i] * factor
+    end for
+  end for
+end function
+
+function _attend(model, layer, query, key, value, cache, position)
+  if layer.chunk > 0 or model.window == 0 then
+    cpu.rotate(query, model.headCount, model.headWidth, model.rope, position, false)
+    cpu.rotate(key, model.kvHeadCount, model.headWidth, model.rope, position, false)
+    if model.expertCount != 128 then
+      _rmsHeads(query, model.headCount, model.headWidth, model.epsilon)
+      _rmsHeads(key, model.kvHeadCount, model.headWidth, model.epsilon)
+    end if
+  else
+    temperature = 1.0 + 0.1 * math.ln(1.0 + ((position + 1) div 8192))
+    for i = 0 to len(query) - 1
+      query[i] = query[i] * temperature
+    end for
+  end if
+  cache.keys[position] = key
+  cache.values[position] = value
+  return cpu.attention(model, query, cache, position + 1, void, 0, 1.0, layer.chunk)
+end function
+
 // Llama 4 routing selects the top-k raw router logits and converts each into
 // a sigmoid weight; unselected experts contribute nothing and the shared
 // expert always contributes with weight one.
@@ -227,6 +270,7 @@ function _moe(layer, model, normalized, hidden, pool)
 end function
 
 function readModel(file)
+  file.pageExperts = true
   vocab = tokenizer.load(file)
   template = file.scalar("tokenizer.chat_template", "")
   width = cpu.positiveInteger(file, "llama4.embedding_length", 16384, 0)
@@ -251,9 +295,14 @@ function readModel(file)
   for i = 0 to len(rope) - 1
     rope[i] = math.pow(base, -(i * 2.0) / rotaryWidth)
   end for
+  chunk = file.scalar("llama4.attention.sliding_window", 8192)
+  if typeof(chunk) != "int" or chunk < 0 then return error(LLAMA4_ERROR, "invalid Llama 4 attention window") end if
+  interval = cpu.positiveInteger(file, "llama4.attention.sliding_window_pattern", 256, 4)
   layers = array(blocks)
   for i = 0 to blocks - 1
     prefix = "blk." + str(i) + "."
+    localChunk = chunk
+    if (i + 1) % interval == 0 then localChunk = 0 end if
     attentionNorm = tensor.vector(file, prefix + "attn_norm.weight", width)
     feedForwardNorm = tensor.vector(file, prefix + "ffn_norm.weight", width)
     query = tensor.load(file, prefix + "attn_q.weight", width, headWidth * heads)
@@ -268,13 +317,13 @@ function readModel(file)
       sharedGate = tensor.load(file, prefix + "ffn_gate_shexp.weight", width, expertFfn)
       sharedUp = tensor.load(file, prefix + "ffn_up_shexp.weight", width, expertFfn)
       sharedDown = tensor.load(file, prefix + "ffn_down_shexp.weight", expertFfn, width)
-      layers[i] = Layer(attentionNorm, query, key, value, attentionOut, feedForwardNorm, void, void, void, router, expertGate, expertUp, expertDown, sharedGate, sharedUp, sharedDown)
+      layers[i] = Layer(localChunk, attentionNorm, query, key, value, attentionOut, feedForwardNorm, void, void, void, router, expertGate, expertUp, expertDown, sharedGate, sharedUp, sharedDown)
     else
       ffn = cpu.positiveInteger(file, "llama4.feed_forward_length", 131072, 0)
       gate = tensor.load(file, prefix + "ffn_gate.weight", width, ffn)
       up = tensor.load(file, prefix + "ffn_up.weight", width, ffn)
       down = tensor.load(file, prefix + "ffn_down.weight", ffn, width)
-      layers[i] = Layer(attentionNorm, query, key, value, attentionOut, feedForwardNorm, gate, up, down, void, void, void, void, void, void, void)
+      layers[i] = Layer(localChunk, attentionNorm, query, key, value, attentionOut, feedForwardNorm, gate, up, down, void, void, void, void, void, void, void)
     end if
   end for
   vocabSize = len(vocab.tokens)
@@ -282,5 +331,5 @@ function readModel(file)
   output = embedding
   if file.tensors.has("output.weight") then output = tensor.load(file, "output.weight", width, vocabSize) end if
   finalNorm = tensor.vector(file, "output_norm.weight", width)
-  return Llama4Model(vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, expertCount, activeExperts, expertFfn, layers, embedding, finalNorm, output)
+  return Llama4Model(vocab, template, width, headWidth, heads, kvHeads, context, epsilon, rope, chunk, expertCount, activeExperts, expertFfn, layers, embedding, finalNorm, output)
 end function

@@ -22,9 +22,7 @@ reader uses `std.json` from the compiler checkout.
 tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
 kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
 kernels that MiniLang loads and executes through the drivers. Windows and
-Linux use system libraries to read images and audio. Four Windows catalog presets use an
-optional local `llama.cpp` runtime for additional GGUF formats and efficient
-memory-mapped inference.
+Linux use system libraries to read images and audio.
 
 `std.llm_chat` provides chat, agents, and tool calls. Tool handlers and
 optional approval callbacks are MiniLang functions.
@@ -148,14 +146,9 @@ On Windows, Hugging Face models live under
 `%APPDATA%\MiniLLM\Models\<author>--<repository>`. ModelScope models live under
 `%APPDATA%\MiniLLM\Models\ModelScope\<author>--<repository>`.
 Both sources appear in **Local models** and can be selected for a profile.
-On Windows, the catalog presets for LFM2 350M, Qwen3-VL MoE 30B, Qwen3 Next
-80B and Llama 4 Scout use a local compatibility runtime. Install it once with
-`scripts/windows/setup-compat.ps1`. The script verifies the pinned archive.
-MiniLLM starts the runtime on loopback when a matching GGUF is loaded and
-stops it when the model closes. These entries use the model's embedded chat
-template and start with memory-mapped CPU inference. Choose Vulkan explicitly
-to offload layers. Large checkpoints can still be slow on a machine that has
-to page weights from disk.
+The native Vulkan decoder supports the LFM2 350M, Qwen3-VL MoE 30B,
+Qwen3 Next 80B and Llama 4 Scout presets. The MoE decoders load the selected
+experts on demand. An SSD helps shorten prompt processing for these models.
 
 The GUI saves profiles and the default selection in
 `%APPDATA%\MiniLLM\model-profiles.json`. It can import the previous
@@ -261,14 +254,14 @@ downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a GPU
 
 For live text as you speak, run `scripts/windows/install-nemotron.ps1` once,
 then select **Nemotron 3.5 · Live** under **Einstellungen → Allgemein →
-Spracheingabe**. This installs the multilingual INT8 160 ms model and the
-sherpa-onnx runtime in `%APPDATA%\MiniLLM\Speech\Nemotron`. Nemotron runs
-locally on the CPU and detects the spoken language automatically, including
-German and English.
+Spracheingabe**. This installs the multilingual INT8 160 ms model in
+`%APPDATA%\MiniLLM\Speech\Nemotron`. MiniLang reads its ONNX weights and
+performs local streaming recognition using OpenCL. Nemotron detects the
+spoken language automatically, including German and English.
 
-- After its first use, Nemotron stays in system memory while the current chat
-  is open, including during idle time. Switching chats or speech engines and
-  closing the app release it.
+- Nemotron uses about 704 MiB of OpenCL buffers. It stays ready while the
+  current chat is idle. Starting another inference task, switching chats or
+  speech engines, or closing the app releases those buffers.
 - Qwen3-ASR stays ready for up to 60 seconds of idle time. A chat or generation
   job releases its GPU memory.
 - **Diktieren** records from the Windows default microphone. Click **Fertig**
@@ -342,11 +335,16 @@ MiniLLM runs the models in the application process. MiniLang handles text
 encoding, sampling, model execution, decoding and file output. A GPU build
 uses the existing MiniLang OpenCL driver and [arithmetic kernels](kernels/generation.cl)
 for generation, including when chat uses Vulkan or CUDA. Install a 64-bit
-OpenCL loader and the GPU vendor's OpenCL driver. The setup scripts download
-only [weights and tokenizer data](scripts/generators.csv) and check SHA-256. Review
-each model's license before use. The `all` option installs the three standard
-models (about 36 GB). Replace `all` with a single ID to install just that model.
-Install `flux3-int8` separately. It adds 6.15 GB if `flux3` is already installed.
+OpenCL loader and the GPU vendor's OpenCL driver. The Windows desktop app
+downloads [weights and tokenizer data](scripts/generators.csv) under
+**Settings → Model catalog → Setup**. Pick a generator to see its required
+files and download the missing ones. The app checks SHA-256 before making a
+download available and keeps partial files for the next attempt.
+
+On Windows, the CLI provides the same download with
+`MiniLLCli --setup-generator flux3`. The setup scripts remain available
+for batch installs. The `all` script option also downloads the optional
+FLUX INT8 weights, for about 41 GB in total. Review each model's license before use.
 
 ```powershell
 .\build\windows-x64\MiniLLCli.exe --check-generators

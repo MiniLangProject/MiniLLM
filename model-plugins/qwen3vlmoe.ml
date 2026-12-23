@@ -3,7 +3,7 @@ package minillm.models.qwen3vlmoe
 
 function describe(api)
   register = api("decoder")
-  preset = api("compatibilityPreset")
+  preset = api("preset")
   createLoader = api("textLoader")
   read = api("qwen.readDense")
   loader = createLoader("qwen3vlmoe", "Qwen3-VL MoE", function(file) => read(file, "qwen3vlmoe", false), void, false)

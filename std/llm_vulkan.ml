@@ -173,6 +173,7 @@ struct Compute
   packedDot
   storageRange
   integrated
+  streamed
 
   function close()
     if this.device != 0 then
@@ -205,6 +206,31 @@ struct Compute
 
   function prepareSystem(weights, width, rows, kind)
     return this._prepareWeights(weights, width, rows, kind, true)
+  end function
+
+  function multiplyStreamed(weights, input, width, rows, kind)
+    if this.device == 0 then return error(VULKAN_ERROR, "Vulkan compute is closed") end if
+    layout = gguf.tensorLayout(kind)
+    if layout is void then return error(VULKAN_ERROR, "unsupported expert encoding") end if
+    rowBytes = (width div layout[0]) * layout[1]
+    if len(weights) != rows * rowBytes or len(input) != width * 4 then return error(VULKAN_ERROR, "invalid expert projection shape") end if
+    if not this.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    defer this.mutex.release()
+    key = str(kind) + ":" + str(width) + ":" + str(rows)
+    matrix = this.streamed.get(key)
+    if matrix is void then
+      matrix = _prepare(this, weights, width, rows, rowBytes, kind, len(input), false, true)
+      this.streamed.set(key, matrix)
+    else
+      offset = 0
+      for each job in matrix.parts
+        buffer = job.buffers[0]
+        count = (job.buffers[2].size div 4) * rowBytes
+        _copyWeights(buffer.address, weights, offset, count, buffer.size)
+        offset += count
+      end for
+    end if
+    return _multiply(matrix, input)
   end function
 
   function _prepareWeights(weights, width, rows, kind, systemMemory)
@@ -462,7 +488,7 @@ function _openDevice(instance, allowSoftware, api)
     return mutex
   end if
   return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0,
-    subgroup32, not (dotFeature is void), selected[4], selected[5] == 1)
+    subgroup32, not (dotFeature is void), selected[4], selected[5] == 1, map.HashMap.new())
 end function
 
 function open()
@@ -778,8 +804,9 @@ function _program(compute, kind)
   return program
 end function
 
-function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, systemMemory = false)
+function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, systemMemory = false, mutable = false)
   program = _program(compute, kind)
+  mappedWeights = mutable or kind == spirv.DELTA_STATE
   chunkRows = (MAX_STORAGE_BYTES - 4) div rowBytes
   parts = []
   offset = 0
@@ -788,7 +815,7 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, sys
     count = remaining
     if count > chunkRows then count = chunkRows end if
     length = count * rowBytes
-    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, kind == spirv.DELTA_STATE, systemMemory))
+    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, mappedWeights, systemMemory))
     if typeof(job) == "error" then
       for each part in parts
         part.close()
