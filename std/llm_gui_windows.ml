@@ -535,7 +535,7 @@ end function
 
 const CHAT_METRICS_WIDTH = 350
 
-function paint(hwnd, skin, palette, width, height, drawerPage, title, detail, heading, hint, language = "en")
+function paint(hwnd, skin, palette, width, height, drawerPage, title, detail, heading, hint, language = "en", loadText = "", loadPercent = -1, composerOffset = COMPOSER_TOP_OFFSET)
   paint = bytes(72, 0)
   target = BeginPaint(hwnd, paint)
   if target == 0 then return end if
@@ -572,7 +572,17 @@ function paint(hwnd, skin, palette, width, height, drawerPage, title, detail, he
     _drawText(hdc, detail, 29, height - 59, 215, height - 35, skin.smallFont, palette.muted, DT_SINGLELINE | DT_END_ELLIPSIS)
     mainRight = width
     _drawText(hdc, title, 278, 22, mainRight - CHAT_METRICS_WIDTH - 32, 58, skin.titleFont, palette.text, DT_SINGLELINE | DT_END_ELLIPSIS)
-    if heading != "" then
+    if loadText != "" then
+      centerY = 130 + ((height - 330) >> 1)
+      centerX = 247 + ((mainRight - 247) >> 1)
+      left = centerX - 160
+      right = centerX + 160
+      _drawText(hdc, loadText, 278, centerY - 38, mainRight - 24, centerY - 6, skin.normalFont, palette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+      if loadPercent >= 0 and loadPercent <= 100 then
+        FillRect(hdc, _rect(left, centerY, right, centerY + 6), skin.borderBrush)
+        FillRect(hdc, _rect(left, centerY, left + ((right - left) * loadPercent div 100), centerY + 6), skin.accentBrush)
+      end if
+    else if heading != "" then
       centerY = 130 + ((height - 330) >> 1)
       _drawText(hdc, heading, 278, centerY - 45, mainRight - 24, centerY + 5, skin.titleFont, palette.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
       _drawText(hdc, hint, 278, centerY + 13, mainRight - 24, centerY + 43, skin.normalFont, palette.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
@@ -580,7 +590,7 @@ function paint(hwnd, skin, palette, width, height, drawerPage, title, detail, he
     chatWidth = mainRight - 247 - 56
     chatLeft = 247 + ((mainRight - 247 - chatWidth) >> 1)
     SelectObject(hdc, skin.inputBrush)
-    RoundRect(hdc, chatLeft, height - COMPOSER_TOP_OFFSET, chatLeft + chatWidth, height - 55, 22, 22)
+    RoundRect(hdc, chatLeft, height - composerOffset, chatLeft + chatWidth, height - 55, 22, 22)
   end if
   BitBlt(target, 0, 0, width, height, memoryDC, 0, 0, 0x00CC0020)
   SelectObject(memoryDC, oldBitmap)
