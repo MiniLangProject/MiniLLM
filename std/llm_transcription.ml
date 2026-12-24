@@ -2,7 +2,6 @@
 package std.llm_transcription
 
 import std.llm as llm
-import std.llm_backend as backends
 import std.llm_chat as chat
 import std.fs as fs
 import std.string as strings
@@ -10,9 +9,9 @@ import std.string as strings
 const ASR_ERROR = 1797
 const PROMPT = "<|im_start|>user\n<__media__>\nTranscribe this audio.<|im_end|>\n<|im_start|>assistant\n"
 
-function transcribe(modelPath, projectorPath, audio, backend = "auto", stopSignal = void)
+function transcribe(modelPath, projectorPath, audio, backend = "auto", stopSignal = void, device = "")
   if typeof(audio) == "string" and not fs.isFile(audio) then return error(ASR_ERROR, "Audiodatei nicht gefunden.") end if
-  recognizer = Recognizer.open(modelPath, projectorPath, backend)
+  recognizer = Recognizer.open(modelPath, projectorPath, backend, device)
   result = try(recognizer.recognize(audio, stopSignal))
   recognizer.close()
   return result
@@ -24,11 +23,11 @@ struct Recognizer
   modelPath
   projectorPath
 
-  static function open(modelPath, projectorPath, backend = "auto")
-    if backends.availableGpu() == "" or backend == "cpu" then return error(ASR_ERROR, "Transkription benötigt einen GPU-Build.") end if
+  static function open(modelPath, projectorPath, backend = "auto", device = "")
+    if backend == "cpu" then return error(ASR_ERROR, "Transcription requires a compatible GPU and audio projector.") end if
     if not fs.isFile(modelPath) or not fs.isFile(projectorPath) then return error(ASR_ERROR, "ASR-Modell oder Audioprojektor nicht gefunden.") end if
-    model = llm.Model.open(modelPath, true, -1, backend)
-    session = try(_openSession(model, projectorPath))
+    model = llm.Model.open(modelPath, true, -1, backend, void, device, projectorPath)
+    session = try(_openSession(model))
     if typeof(session) == "error" then
       model.close()
       return session
@@ -49,10 +48,9 @@ struct Recognizer
   end function
 end struct
 
-function _openSession(model, projectorPath)
+function _openSession(model)
   template = model.chatTemplate()
   if not strings.contains(template, "<asr_text>") then return error(ASR_ERROR, "Qwen3-ASR-Modell erwartet.") end if
-  attached = model.attachProjector(projectorPath)
   if not model.supportsAudio() then return error(ASR_ERROR, "Qwen3-ASR-Audioprojektor erwartet.") end if
   return model.newSession(2048)
 end function

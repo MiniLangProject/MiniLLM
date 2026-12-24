@@ -30,10 +30,10 @@ function status(code, operation)
   return true
 end function
 
-function open(driver, name, storageRange, packedDot = false)
+function open(driver, name, storageRange, packedDot = false, backend = "")
   mutex = try(threads.Lock.new())
   if typeof(mutex) == "error" then driver.close() return mutex end if
-  return Compute(driver, name, storageRange, packedDot, 0, mutex, map.HashMap.new(), map.HashMap.new(), void)
+  return Compute(driver, name, storageRange, packedDot, 0, mutex, map.HashMap.new(), map.HashMap.new(), void, backend)
 end function
 
 struct Compute
@@ -46,6 +46,7 @@ struct Compute
   buffers
   kernels
   scratch
+  backend
 
   function close()
     if this.driver is void then return true end if
@@ -307,7 +308,7 @@ end function
 
 function _releaseGraph(graph)
 #if defined(MLLM_MINILANG_CUDA)
-  if graph.sequence != 0 then graph.compute.driver.releaseSequence(graph.sequence) end if
+  if graph.compute.backend == "cuda" and graph.sequence != 0 then graph.compute.driver.releaseSequence(graph.sequence) end if
 #endif
   for each kernel in graph.ownedKernels
     graph.compute.driver.releaseKernel(kernel)
@@ -388,18 +389,20 @@ end function
 
 function _stepKernel(graph, name, buffer, parameters)
 #if defined(MLLM_MINILANG_OPENCL)
-  driver = graph.compute.driver
-  kernel = driver.kernel(name)
-  graph.ownedKernels = graph.ownedKernels + [kernel]
-  bound = driver.bind(kernel, buffer.handle, graph.arena.handle, parameters)
-  return kernel
-#else
-  return graph.compute.kernel(name)
+  if graph.compute.backend == "opencl" then
+    driver = graph.compute.driver
+    kernel = driver.kernel(name)
+    graph.ownedKernels = graph.ownedKernels + [kernel]
+    bound = driver.bind(kernel, buffer.handle, graph.arena.handle, parameters)
+    return kernel
+  end if
 #endif
+  return graph.compute.kernel(name)
 end function
 
-function _dispatch(driver, arena, steps, position, count, limit)
+function _dispatch(compute, arena, steps, position, count, limit)
   if limit <= 0 then return true end if
+  driver = compute.driver
   for i = 0 to limit - 1
     step = steps[i]
     x = step.x
@@ -415,10 +418,12 @@ function _dispatch(driver, arena, steps, position, count, limit)
       end if
     end if
 #if defined(MLLM_MINILANG_OPENCL)
-    launched = driver.launchBound(kernel, x, step.y, z, step.localX, step.localY)
-#else
-    launched = driver.launch(kernel, step.backing, arena, step.parameters, x, step.y, z, step.localX, step.localY)
+    if compute.backend == "opencl" then
+      launched = driver.launchBound(kernel, x, step.y, z, step.localX, step.localY)
+      continue
+    end if
 #endif
+    launched = driver.launch(kernel, step.backing, arena, step.parameters, x, step.y, z, step.localX, step.localY)
   end for
   return true
 end function
@@ -426,7 +431,7 @@ end function
 function _launch(graph, position, count, wantLogits, mode)
 #if defined(MLLM_MINILANG_CUDA)
   driver = graph.compute.driver
-  if wantLogits and count == 1 and graph.sequenceGroups >= 0 then
+  if graph.compute.backend == "cuda" and wantLogits and count == 1 and graph.sequenceGroups >= 0 then
     groups = position div 64 + 1
     if groups > graph.sequenceGroups or mode != graph.sequenceMode then
       // Grow the captured launch range geometrically. Attention kernels guard
@@ -455,13 +460,13 @@ end function
 function _recordPass(graph, position, count, wantLogits, mode)
   driver = graph.compute.driver
   arena = graph.arena.handle
-  launched = _dispatch(driver, arena, graph.body, position, count, len(graph.body))
+  launched = _dispatch(graph.compute, arena, graph.body, position, count, len(graph.body))
   if not wantLogits then return true end if
   limit = len(graph.head)
   if mode == 0 then limit -= 2 end if
   if mode == 2 then limit -= 1 end if
-  launched = _dispatch(driver, arena, graph.head, position, 1, limit)
-  if mode == 2 then return _dispatch(driver, arena, graph.sampling, position, 1, len(graph.sampling)) end if
+  launched = _dispatch(graph.compute, arena, graph.head, position, 1, limit)
+  if mode == 2 then return _dispatch(graph.compute, arena, graph.sampling, position, 1, len(graph.sampling)) end if
   return launched
 end function
 

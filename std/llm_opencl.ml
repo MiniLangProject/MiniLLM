@@ -3,6 +3,7 @@ package std.llm_opencl
 
 import std.bytes as raw
 import std.llm_device_compute as nativeGpu
+import std.llm_driver_status as driverStatus
 #if defined(MLLM_MINILANG_OPENCL)
 import std.llm_device_source as chatKernels
 #endif
@@ -10,51 +11,51 @@ import std.math as math
 import std.process as process
 
 #if TARGET_OS == "windows"
-extern function _platforms(count as u32, platforms as ptr, returned as ptr) from "OpenCL.dll" symbol "clGetPlatformIDs" returns i32
-extern function _devices(platform as ptr, flags as u64, count as u32, devices as ptr, returned as ptr) from "OpenCL.dll" symbol "clGetDeviceIDs" returns i32
-extern function _deviceInfo(device as ptr, key as u32, size as u64, result as bytes, returned as ptr) from "OpenCL.dll" symbol "clGetDeviceInfo" returns i32
-extern function _context(properties as ptr, count as u32, devices as bytes, notify as ptr, user as ptr, code as bytes) from "OpenCL.dll" symbol "clCreateContext" returns ptr
-extern function _queue(context as ptr, device as ptr, properties as u64, code as bytes) from "OpenCL.dll" symbol "clCreateCommandQueue" returns ptr
-extern function _source(context as ptr, count as u32, strings as bytes, lengths as bytes, code as bytes) from "OpenCL.dll" symbol "clCreateProgramWithSource" returns ptr
-extern function _build(program as ptr, count as u32, devices as bytes, options as cstr, notify as ptr, user as ptr) from "OpenCL.dll" symbol "clBuildProgram" returns i32
-extern function _buildInfo(program as ptr, device as ptr, key as u32, size as u64, result as ptr, returned as ptr) from "OpenCL.dll" symbol "clGetProgramBuildInfo" returns i32
-extern function _kernel(program as ptr, name as cstr, code as bytes) from "OpenCL.dll" symbol "clCreateKernel" returns ptr
-extern function _buffer(context as ptr, flags as u64, size as u64, data as ptr, code as bytes) from "OpenCL.dll" symbol "clCreateBuffer" returns ptr
-extern function _write(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as ptr, n as u32, events as ptr, result as ptr) from "OpenCL.dll" symbol "clEnqueueWriteBuffer" returns i32
-extern function _read(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as bytes, n as u32, events as ptr, result as ptr) from "OpenCL.dll" symbol "clEnqueueReadBuffer" returns i32
-extern function _zero(queue as ptr, buffer as ptr, value as bytes, valueSize as u64, offset as u64, size as u64, n as u32, events as ptr, result as ptr) from "OpenCL.dll" symbol "clEnqueueFillBuffer" returns i32
-extern function _copy(queue as ptr, fromBuffer as ptr, toBuffer as ptr, source as u64, destination as u64, size as u64, n as u32, events as ptr, result as ptr) from "OpenCL.dll" symbol "clEnqueueCopyBuffer" returns i32
-extern function _argument(kernel as ptr, index as u32, size as u64, value as ptr) from "OpenCL.dll" symbol "clSetKernelArg" returns i32
-extern function _enqueue(queue as ptr, kernel as ptr, dimensions as u32, offset as ptr, globalSize as bytes, localSize as bytes, n as u32, events as ptr, result as ptr) from "OpenCL.dll" symbol "clEnqueueNDRangeKernel" returns i32
-extern function _finish(queue as ptr) from "OpenCL.dll" symbol "clFinish" returns i32
-extern function _releaseContext(handle as ptr) from "OpenCL.dll" symbol "clReleaseContext" returns i32
-extern function _releaseCommandQueue(handle as ptr) from "OpenCL.dll" symbol "clReleaseCommandQueue" returns i32
-extern function _releaseProgram(handle as ptr) from "OpenCL.dll" symbol "clReleaseProgram" returns i32
-extern function _releaseKernel(handle as ptr) from "OpenCL.dll" symbol "clReleaseKernel" returns i32
-extern function _releaseMemObject(handle as ptr) from "OpenCL.dll" symbol "clReleaseMemObject" returns i32
+extern function _platforms(count as u32, platforms as ptr, returned as ptr) from "MiniLLMDrivers.dll" symbol "clGetPlatformIDs" returns i32
+extern function _devices(platform as ptr, flags as u64, count as u32, devices as ptr, returned as ptr) from "MiniLLMDrivers.dll" symbol "clGetDeviceIDs" returns i32
+extern function _deviceInfo(device as ptr, key as u32, size as u64, result as bytes, returned as ptr) from "MiniLLMDrivers.dll" symbol "clGetDeviceInfo" returns i32
+extern function _context(properties as ptr, count as u32, devices as bytes, notify as ptr, user as ptr, code as bytes) from "MiniLLMDrivers.dll" symbol "clCreateContext" returns ptr
+extern function _queue(context as ptr, device as ptr, properties as u64, code as bytes) from "MiniLLMDrivers.dll" symbol "clCreateCommandQueue" returns ptr
+extern function _source(context as ptr, count as u32, strings as bytes, lengths as bytes, code as bytes) from "MiniLLMDrivers.dll" symbol "clCreateProgramWithSource" returns ptr
+extern function _build(program as ptr, count as u32, devices as bytes, options as cstr, notify as ptr, user as ptr) from "MiniLLMDrivers.dll" symbol "clBuildProgram" returns i32
+extern function _buildInfo(program as ptr, device as ptr, key as u32, size as u64, result as ptr, returned as ptr) from "MiniLLMDrivers.dll" symbol "clGetProgramBuildInfo" returns i32
+extern function _kernel(program as ptr, name as cstr, code as bytes) from "MiniLLMDrivers.dll" symbol "clCreateKernel" returns ptr
+extern function _buffer(context as ptr, flags as u64, size as u64, data as ptr, code as bytes) from "MiniLLMDrivers.dll" symbol "clCreateBuffer" returns ptr
+extern function _write(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as ptr, n as u32, events as ptr, result as ptr) from "MiniLLMDrivers.dll" symbol "clEnqueueWriteBuffer" returns i32
+extern function _read(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as bytes, n as u32, events as ptr, result as ptr) from "MiniLLMDrivers.dll" symbol "clEnqueueReadBuffer" returns i32
+extern function _zero(queue as ptr, buffer as ptr, value as bytes, valueSize as u64, offset as u64, size as u64, n as u32, events as ptr, result as ptr) from "MiniLLMDrivers.dll" symbol "clEnqueueFillBuffer" returns i32
+extern function _copy(queue as ptr, fromBuffer as ptr, toBuffer as ptr, source as u64, destination as u64, size as u64, n as u32, events as ptr, result as ptr) from "MiniLLMDrivers.dll" symbol "clEnqueueCopyBuffer" returns i32
+extern function _argument(kernel as ptr, index as u32, size as u64, value as ptr) from "MiniLLMDrivers.dll" symbol "clSetKernelArg" returns i32
+extern function _enqueue(queue as ptr, kernel as ptr, dimensions as u32, offset as ptr, globalSize as bytes, localSize as bytes, n as u32, events as ptr, result as ptr) from "MiniLLMDrivers.dll" symbol "clEnqueueNDRangeKernel" returns i32
+extern function _finish(queue as ptr) from "MiniLLMDrivers.dll" symbol "clFinish" returns i32
+extern function _releaseContext(handle as ptr) from "MiniLLMDrivers.dll" symbol "clReleaseContext" returns i32
+extern function _releaseCommandQueue(handle as ptr) from "MiniLLMDrivers.dll" symbol "clReleaseCommandQueue" returns i32
+extern function _releaseProgram(handle as ptr) from "MiniLLMDrivers.dll" symbol "clReleaseProgram" returns i32
+extern function _releaseKernel(handle as ptr) from "MiniLLMDrivers.dll" symbol "clReleaseKernel" returns i32
+extern function _releaseMemObject(handle as ptr) from "MiniLLMDrivers.dll" symbol "clReleaseMemObject" returns i32
 #else
-extern function _platforms(count as u32, platforms as ptr, returned as ptr) from "libOpenCL.so.1" symbol "clGetPlatformIDs" returns i32
-extern function _devices(platform as ptr, flags as u64, count as u32, devices as ptr, returned as ptr) from "libOpenCL.so.1" symbol "clGetDeviceIDs" returns i32
-extern function _deviceInfo(device as ptr, key as u32, size as u64, result as bytes, returned as ptr) from "libOpenCL.so.1" symbol "clGetDeviceInfo" returns i32
-extern function _context(properties as ptr, count as u32, devices as bytes, notify as ptr, user as ptr, code as bytes) from "libOpenCL.so.1" symbol "clCreateContext" returns ptr
-extern function _queue(context as ptr, device as ptr, properties as u64, code as bytes) from "libOpenCL.so.1" symbol "clCreateCommandQueue" returns ptr
-extern function _source(context as ptr, count as u32, strings as bytes, lengths as bytes, code as bytes) from "libOpenCL.so.1" symbol "clCreateProgramWithSource" returns ptr
-extern function _build(program as ptr, count as u32, devices as bytes, options as cstr, notify as ptr, user as ptr) from "libOpenCL.so.1" symbol "clBuildProgram" returns i32
-extern function _buildInfo(program as ptr, device as ptr, key as u32, size as u64, result as ptr, returned as ptr) from "libOpenCL.so.1" symbol "clGetProgramBuildInfo" returns i32
-extern function _kernel(program as ptr, name as cstr, code as bytes) from "libOpenCL.so.1" symbol "clCreateKernel" returns ptr
-extern function _buffer(context as ptr, flags as u64, size as u64, data as ptr, code as bytes) from "libOpenCL.so.1" symbol "clCreateBuffer" returns ptr
-extern function _write(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as ptr, n as u32, events as ptr, result as ptr) from "libOpenCL.so.1" symbol "clEnqueueWriteBuffer" returns i32
-extern function _read(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as bytes, n as u32, events as ptr, result as ptr) from "libOpenCL.so.1" symbol "clEnqueueReadBuffer" returns i32
-extern function _zero(queue as ptr, buffer as ptr, value as bytes, valueSize as u64, offset as u64, size as u64, n as u32, events as ptr, result as ptr) from "libOpenCL.so.1" symbol "clEnqueueFillBuffer" returns i32
-extern function _copy(queue as ptr, fromBuffer as ptr, toBuffer as ptr, source as u64, destination as u64, size as u64, n as u32, events as ptr, result as ptr) from "libOpenCL.so.1" symbol "clEnqueueCopyBuffer" returns i32
-extern function _argument(kernel as ptr, index as u32, size as u64, value as ptr) from "libOpenCL.so.1" symbol "clSetKernelArg" returns i32
-extern function _enqueue(queue as ptr, kernel as ptr, dimensions as u32, offset as ptr, globalSize as bytes, localSize as bytes, n as u32, events as ptr, result as ptr) from "libOpenCL.so.1" symbol "clEnqueueNDRangeKernel" returns i32
-extern function _finish(queue as ptr) from "libOpenCL.so.1" symbol "clFinish" returns i32
-extern function _releaseContext(handle as ptr) from "libOpenCL.so.1" symbol "clReleaseContext" returns i32
-extern function _releaseCommandQueue(handle as ptr) from "libOpenCL.so.1" symbol "clReleaseCommandQueue" returns i32
-extern function _releaseProgram(handle as ptr) from "libOpenCL.so.1" symbol "clReleaseProgram" returns i32
-extern function _releaseKernel(handle as ptr) from "libOpenCL.so.1" symbol "clReleaseKernel" returns i32
-extern function _releaseMemObject(handle as ptr) from "libOpenCL.so.1" symbol "clReleaseMemObject" returns i32
+extern function _platforms(count as u32, platforms as ptr, returned as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clGetPlatformIDs" returns i32
+extern function _devices(platform as ptr, flags as u64, count as u32, devices as ptr, returned as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clGetDeviceIDs" returns i32
+extern function _deviceInfo(device as ptr, key as u32, size as u64, result as bytes, returned as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clGetDeviceInfo" returns i32
+extern function _context(properties as ptr, count as u32, devices as bytes, notify as ptr, user as ptr, code as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "clCreateContext" returns ptr
+extern function _queue(context as ptr, device as ptr, properties as u64, code as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "clCreateCommandQueue" returns ptr
+extern function _source(context as ptr, count as u32, strings as bytes, lengths as bytes, code as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "clCreateProgramWithSource" returns ptr
+extern function _build(program as ptr, count as u32, devices as bytes, options as cstr, notify as ptr, user as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clBuildProgram" returns i32
+extern function _buildInfo(program as ptr, device as ptr, key as u32, size as u64, result as ptr, returned as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clGetProgramBuildInfo" returns i32
+extern function _kernel(program as ptr, name as cstr, code as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "clCreateKernel" returns ptr
+extern function _buffer(context as ptr, flags as u64, size as u64, data as ptr, code as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "clCreateBuffer" returns ptr
+extern function _write(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as ptr, n as u32, events as ptr, result as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clEnqueueWriteBuffer" returns i32
+extern function _read(queue as ptr, buffer as ptr, blocking as u32, offset as u64, size as u64, data as bytes, n as u32, events as ptr, result as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clEnqueueReadBuffer" returns i32
+extern function _zero(queue as ptr, buffer as ptr, value as bytes, valueSize as u64, offset as u64, size as u64, n as u32, events as ptr, result as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clEnqueueFillBuffer" returns i32
+extern function _copy(queue as ptr, fromBuffer as ptr, toBuffer as ptr, source as u64, destination as u64, size as u64, n as u32, events as ptr, result as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clEnqueueCopyBuffer" returns i32
+extern function _argument(kernel as ptr, index as u32, size as u64, value as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clSetKernelArg" returns i32
+extern function _enqueue(queue as ptr, kernel as ptr, dimensions as u32, offset as ptr, globalSize as bytes, localSize as bytes, n as u32, events as ptr, result as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clEnqueueNDRangeKernel" returns i32
+extern function _finish(queue as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clFinish" returns i32
+extern function _releaseContext(handle as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clReleaseContext" returns i32
+extern function _releaseCommandQueue(handle as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clReleaseCommandQueue" returns i32
+extern function _releaseProgram(handle as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clReleaseProgram" returns i32
+extern function _releaseKernel(handle as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clReleaseKernel" returns i32
+extern function _releaseMemObject(handle as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "clReleaseMemObject" returns i32
 #endif
 
 struct Driver
@@ -153,20 +154,15 @@ function _property(device, key, size)
   return nativeGpu.readPointer(data)
 end function
 
-function _select(minimumGroup)
+function _catalog(minimumGroup)
+  ready = driverStatus.require(1, "OpenCL")
   count = bytes(4)
   checked = nativeGpu.status(_platforms(0, 0, nativeBytesPtr(count)), "clGetPlatformIDs")
   platforms = raw.readU32LE(count, 0)
   handles = bytes(platforms * 8)
   checked = nativeGpu.status(_platforms(platforms, nativeBytesPtr(handles), 0), "clGetPlatformIDs")
-  requested = process.environment("MINILLM_GPU_DEVICE")
-  if requested is not void and requested != "" then
-    requested = toNumber(requested)
-    if typeof(requested) != "int" or requested < 0 then return error(nativeGpu.DEVICE_ERROR, "MINILLM_GPU_DEVICE must be a non-negative integer") end if
-  else requested = -1 end if
-  selected = 0
+  found = []
   index = 0
-  best = -1
   for i = 0 to platforms - 1
     platform = nativeGpu.readPointer(handles, i * 8)
     code = _devices(platform, 4, 0, 0, nativeBytesPtr(count))
@@ -182,16 +178,38 @@ function _select(minimumGroup)
       littleEndian = _property(device, 0x1026, 4)
       group = _property(device, 0x1004, 8)
       if available == 0 or compiler == 0 or littleEndian == 0 or group < minimumGroup then continue end if
-      if requested == index then return device end if
-      index = index + 1
       unified = _property(device, 0x1035, 4)
       memory = _property(device, 0x101F, 8)
-      score = memory + (1 - unified) * 1099511627776
-      if score > best then best = score selected = device end if
+      name = bytes(256)
+      checked = nativeGpu.status(_deviceInfo(device, 0x102B, len(name), name, 0), "clGetDeviceInfo device name")
+      found = found + [[index, raw.decodeUtf8Z(name), memory, unified == 0, device]]
+      index = index + 1
     end for
   end for
-  if requested >= 0 or selected == 0 then return error(nativeGpu.DEVICE_ERROR, "no matching OpenCL GPU with a device compiler") end if
-  return selected
+  if len(found) == 0 then return error(nativeGpu.DEVICE_ERROR, "no matching OpenCL GPU with a device compiler") end if
+  return found
+end function
+
+function devices(minimumGroup = 128)
+  return _catalog(minimumGroup)
+end function
+
+function _select(minimumGroup, ordinal)
+  found = _catalog(minimumGroup)
+  if ordinal < 0 then
+    requested = process.environment("MINILLM_GPU_DEVICE")
+    if requested is not void and requested != "" then
+      ordinal = toNumber(requested)
+      if typeof(ordinal) != "int" or ordinal < 0 then return error(nativeGpu.DEVICE_ERROR, "MINILLM_GPU_DEVICE must be a non-negative integer") end if
+    end if
+  end if
+  if ordinal >= len(found) then return error(nativeGpu.DEVICE_ERROR, "Requested OpenCL device is unavailable") end if
+  if ordinal >= 0 then return found[ordinal][4] end if
+  best = found[0]
+  for each candidate in found
+    if (candidate[3] and not best[3]) or (candidate[3] == best[3] and candidate[2] > best[2]) then best = candidate end if
+  end for
+  return best[4]
 end function
 
 function _initialize(driver, device, programText)
@@ -218,8 +236,8 @@ function _initialize(driver, device, programText)
   return error(nativeGpu.DEVICE_ERROR, "OpenCL kernel build failed (" + str(built) + "): " + raw.decodeUtf8Z(log))
 end function
 
-function compileProgram(programText, minimumGroup = 128, allowMma = false, requireInt8 = false)
-  device = _select(minimumGroup)
+function compileProgram(programText, minimumGroup = 128, allowMma = false, requireInt8 = false, ordinal = -1)
+  device = _select(minimumGroup, ordinal)
   name = bytes(256)
   checked = nativeGpu.status(_deviceInfo(device, 0x102B, len(name), name, 0), "clGetDeviceInfo device name")
   limit = _property(device, 0x1010, 8)
@@ -252,8 +270,8 @@ function compileProgram(programText, minimumGroup = 128, allowMma = false, requi
 end function
 
 #if defined(MLLM_MINILANG_OPENCL)
-function open()
-  compiled = compileProgram(chatKernels.source())
-  return nativeGpu.open(compiled[0], compiled[1], math.min(compiled[2], 1073741824))
+function open(ordinal = -1)
+  compiled = compileProgram(chatKernels.source(), 128, false, false, ordinal)
+  return nativeGpu.open(compiled[0], compiled[1], math.min(compiled[2], 1073741824), false, "opencl")
 end function
 #endif

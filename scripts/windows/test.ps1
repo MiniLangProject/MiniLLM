@@ -7,6 +7,7 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 . (Join-Path $PSScriptRoot 'compiler.ps1')
 $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
+if (!(Test-Path -LiteralPath $compiler)) { $compiler = Join-Path $compilerRoot 'mlc.exe' }
 $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot
 if ($ModelPath -eq '') {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
@@ -14,12 +15,12 @@ if ($ModelPath -eq '') {
 }
 if (-not (Test-Path -LiteralPath $ModelPath)) { throw "Missing GGUF model: $ModelPath" }
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
-$outputFolder = 'build/windows-x64'
-if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
+$outputFolder = "build/windows-x64-$($Backend.ToLowerInvariant())"
 [IO.Directory]::CreateDirectory((Join-Path $repo $outputFolder)) | Out-Null
 if ($Backend -ne 'Vulkan') {
   & (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin
 } else {
+  & (Join-Path $PSScriptRoot 'build-driver-bridge.ps1') -Output (Join-Path $repo $outputFolder)
   & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output (Join-Path $repo $outputFolder)
 }
 $runtimeOptions = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')

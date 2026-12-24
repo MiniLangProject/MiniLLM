@@ -45,7 +45,10 @@ struct Matrix
     if this.accelerator is not void then return true end if
     if this.source is not void then
 #if defined(MLLM_MINILANG_VULKAN)
+      if compute.backend != "vulkan" then return error(TENSOR_ERROR, "Mapped tensor offload requires Vulkan. Use Vulkan or CPU for this model.") end if
       this.rowCompute = compute
+#else
+      return error(TENSOR_ERROR, "Mapped tensor offload requires Vulkan. Use CPU for this model.")
 #endif
       return true
     end if

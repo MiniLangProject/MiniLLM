@@ -6,8 +6,8 @@ param(
   [string]$CompilerRoot = '',
   [string]$MiniGuiRoot = '',
   [switch]$DownloadTestModel,
-  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
-  [string]$Backend = 'Vulkan',
+  [ValidateSet('All', 'CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'All',
   [string]$NvrtcBin = '',
   [switch]$CpuOnly
 )
@@ -21,7 +21,7 @@ if ($DownloadTestModel) {
 & (Join-Path $PSScriptRoot 'build.ps1') -App Gui -CompilerRoot $CompilerRoot -MiniGuiRoot $MiniGuiRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
 $outputFolder = 'build/windows-x64'
 if ($CpuOnly) { $Backend = 'CPU' }
-if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
+if ($Backend -ne 'All') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
 $executable = Join-Path $repo "$outputFolder/MiniLLMGui.exe"
 $launchArguments = @()
 if ($SettingsPath -ne '') {

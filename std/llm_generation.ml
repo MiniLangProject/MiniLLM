@@ -5,6 +5,7 @@ package std.llm_generation
 import std.llm_model_plugins as plugins
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
 import std.llm_generation_compute as compute
+import std.llm_opencl as opencl
 import std.llm_vae as vae
 #endif
 import std.llm_generation_media as generatedMedia
@@ -114,7 +115,8 @@ end function
 
 function available()
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-  return true
+  suitable = try(opencl.devices(256))
+  return typeof(suitable) != "error" and len(suitable) > 0
 #else
   return false
 #endif
@@ -126,7 +128,7 @@ function checkDevice()
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
   return compute.probe()
 #else
-  return _bad("This CPU build supports chat only. Install a GPU build for media generation.")
+  return _bad("Media generation requires a compatible OpenCL GPU.")
 #endif
 end function
 

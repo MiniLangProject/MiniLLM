@@ -411,6 +411,7 @@ struct ProfileControls
   showPathsButton
   showPaths
   draftKind
+  deviceOptions = []
 end struct
 
 gProfiles = void
@@ -470,6 +471,35 @@ function _setChoices(control, choices)
   selected = gui.Control.getSelectedIndex(control)
   gui.Control.setItems(control, labels)
   if selected >= 0 then gui.Control.setSelectedIndex(control, selected) end if
+end function
+
+function _setDeviceChoices(settings)
+  global gProfileUi
+  labels = [["Automatic", "Automatisch"], "CPU"]
+  options = [["auto", ""], ["cpu", ""]]
+  for each device in backends.discover().devices
+    options = options + [[device.backend, device.id]]
+    labels = labels + [device.displayName()]
+  end for
+  selected = -1
+  requestedBackend = settings.backend
+  requestedDevice = settings.device
+  if requestedDevice == "cpu" then requestedBackend = "cpu" requestedDevice = "" end if
+  if settings.backend == "auto" and settings.device == "" and settings.gpuLayers == 0 then requestedBackend = "cpu" end if
+  for i = 0 to len(options) - 1
+    if (options[i][0] == requestedBackend or requestedDevice != "") and options[i][1] == requestedDevice then selected = i break end if
+  end for
+  if selected < 0 then
+    selected = len(options)
+    options = options + [[requestedBackend, settings.device]]
+    label = backends.label(requestedBackend)
+    if settings.device != "" then label = label + " · " + settings.device + _tr(" (unavailable)", " (nicht verfügbar)")
+    else label = label + _tr(" (default device)", " (Standardgerät)") end if
+    labels = labels + [label]
+  end if
+  gProfileUi.deviceOptions = options
+  _setChoices(gProfileUi.backend, labels)
+  gui.Control.setSelectedIndex(gProfileUi.backend, selected)
 end function
 
 function _changeLanguage()
@@ -1329,12 +1359,7 @@ function _showSettings()
   if settings.remoteUsage then usage = 1 end if
   gui.Control.setChecked(gProfileUi.remoteSampling, sampling == 1)
   gui.Control.setChecked(gProfileUi.remoteUsage, usage == 1)
-  backendIndex = 0
-  gpu = backends.availableGpu()
-  if settings.backend == "cpu" or (settings.backend == "auto" and not settings.requireGpu and settings.gpuLayers <= 0) then backendIndex = 1
-  else if gpu != "" and settings.backend == gpu then backendIndex = 2
-  else if settings.backend != "auto" then backendIndex = -1 end if
-  gui.Control.setSelectedIndex(gProfileUi.backend, backendIndex)
+  _setDeviceChoices(settings)
   localPath = settings.modelPath
   if kind == 1 then localPath = "" end if
   gui.Control.setText(gApp.modelEdit, localPath)
@@ -1496,11 +1521,8 @@ function _buildControls()
   gPrompt.systemEdit = _control("TextArea", "", 260, 485, 400, 76, 0)
 
   gLayout.buildingPage = 2
-  backendLabel = _control("Label", ["Backend", "Ausführung"], 260, 224, 280, 20, 0)
-  gProfileUi.backend = _control("ComboBox", "", 260, 247, 280, 146, 0)
-  backendChoices = [["Automatic", "Automatisch"], "CPU"]
-  if backends.availableGpu() != "" then backendChoices = backendChoices + [backends.label(backends.availableGpu())] end if
-  _setChoices(gProfileUi.backend, backendChoices)
+  backendLabel = _control("Label", ["Execution device", "Ausführungsgerät"], 260, 224, 400, 20, 0)
+  gProfileUi.backend = _control("ComboBox", "", 260, 247, 400, 210, 0)
   gApp.tempEdit = _tuningField(["Temperature", "Temperatur"], "0.0", 260, 288)
   gApp.tuning = TuningControls(
     _tuningField(["GPU layers", "GPU-Layer"], "-1", 260, 459),
@@ -2866,15 +2888,12 @@ function _settingsFromControls()
     end if
   else
     execution = gui.Control.getSelectedIndex(gProfileUi.backend)
-    if execution < 0 then return error(1784, _tr("Select an available backend for this profile under Advanced.", "Wähle unter Erweitert eine verfügbare Ausführung für dieses Profil.")) end if
-    gpu = backends.availableGpu()
-    settings.backend = "auto"
-    if execution == 1 then settings.backend = "cpu"
-    else if execution == 2 then settings.backend = gpu end if
-    settings.requireGpu = gpu != "" and settings.backend != "cpu"
-    if settings.requireGpu then
-      if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
-    else settings.gpuLayers = 0 end if
+    if execution < 0 or execution >= len(gProfileUi.deviceOptions) then return error(1784, _tr("Select an execution device under Advanced.", "Wähle unter Erweitert ein Ausführungsgerät.")) end if
+    selection = gProfileUi.deviceOptions[execution]
+    settings.backend = selection[0]
+    settings.device = selection[1]
+    settings.requireGpu = false
+    if settings.backend != "cpu" and settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
   end if
   valid = try(settings.validate())
   if typeof(valid) == "error" then return valid end if
@@ -3069,7 +3088,7 @@ function _loadModel()
   gInference.boundChatId = ""
   gInference.modelKey = _runtimeKey(gApp.settings)
   _showHistory()
-  _status(_tr("Loaded: ", "Geladen: ") + opened.model.device + " / " + opened.profile)
+  _status(_tr("Loaded: ", "Geladen: ") + _effectiveExecution(opened) + " / " + opened.profile)
   saved = try(_persistAppSettings())
   if gLayout.drawerOpen then _toggleDrawer() end if
   gui.Control.focus(gApp.inputEdit)
@@ -3132,7 +3151,15 @@ function _fileExcerpt(path)
 end function
 
 function _runtimeKey(settings)
-  return json.stringify(json.array([json.string(settings.modelPath), json.string(settings.projectorPath), json.string(settings.backend), json.number(settings.gpuLayers), json.bool(settings.requireGpu), json.number(settings.contextTokens), json.number(settings.batchTokens), json.number(settings.threads), json.string(settings.chatProfile), json.string(settings.reasoningMode)]))
+  return json.stringify(json.array([json.string(settings.modelPath), json.string(settings.projectorPath), json.string(settings.backend), json.string(settings.device), json.number(settings.gpuLayers), json.bool(settings.requireGpu), json.number(settings.contextTokens), json.number(settings.batchTokens), json.number(settings.threads), json.string(settings.chatProfile), json.string(settings.reasoningMode)]))
+end function
+
+function _effectiveExecution(conversation)
+  if conversation is void then return "" end if
+  if conversation.profile == "remote" then return "Remote" end if
+  active = conversation.model.execution()
+  if active.fallbackReason != "" then return _tr("CPU fallback", "CPU-Rückfall") + " · " + active.fallbackReason end if
+  return active.deviceName + " · " + conversation.session.executionBackend()
 end function
 
 function _prepareRuntime(settings)
@@ -3642,7 +3669,7 @@ function _startSpeech(voiceTurn)
   if live then
     if not nemotron.installed(folder) then return error(1785, _tr("Nemotron is missing. Run scripts/windows/install-nemotron.ps1.", "Nemotron fehlt. Führe scripts/windows/install-nemotron.ps1 aus.")) end if
   else
-    if backends.availableGpu() == "" then return error(1785, _tr("Qwen3 ASR requires a GPU build.", "Qwen3-ASR benötigt einen GPU-Build.")) end if
+    if backends.availableGpu() == "" then return error(1785, _tr("Qwen3 ASR requires a compatible GPU.", "Qwen3-ASR benötigt eine kompatible GPU.")) end if
     if modelPaths[0] == "" or modelPaths[1] == "" or not fs.isFile(modelPaths[0]) or not fs.isFile(modelPaths[1]) then
       return error(1785, _tr("Select the Qwen3 ASR model and audio projector under Settings → General.", "Unter Einstellungen → Allgemein das Qwen3-ASR-Modell und den Audioprojektor auswählen."))
     end if
@@ -4485,12 +4512,17 @@ function _checkQueueSmoke()
 end function
 
 function _doneStatus(stats)
+  global gApp
   reason = [stats.finishReason, stats.finishReason]
   if stats.finishReason == "repetition" then reason = ["Repetition stopped", "Wiederholung gestoppt"] end if
   if stats.finishReason == "context_limit" then reason = ["Context window full", "Kontextfenster voll"] end if
   if stats.finishReason == "max_tokens" then reason = ["Output limit reached", "Ausgabelimit erreicht"] end if
   if stats.finishReason == "length" then reason = ["Provider limit reached", "Anbieterlimit erreicht"] end if
   elapsed = str(stats.elapsedMs) + " ms"
+  execution = _effectiveExecution(gApp.conversation)
+  if execution != "" then
+    reason = [reason[0] + " · " + execution, reason[1] + " · " + execution]
+  end if
   if stats.outputTokens <= 0 then return ["Done · " + elapsed + " · " + reason[0], "Fertig · " + elapsed + " · " + reason[1]] end if
   count = str(stats.outputTokens)
   tail = ", " + chat.formatTokenRate(chat.tokensPerSecond(stats)) + " Tok/s, " + elapsed + ", "

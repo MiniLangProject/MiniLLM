@@ -67,6 +67,7 @@ struct Arena
   grid3
   levels4
   packedQ8
+  backend
 
   function space(words)
     offset = this.nextWord
@@ -130,7 +131,7 @@ struct Arena
     biasOffset = 0
     supported = this.packedQ8 and matrix.kind == gguf.TYPE_Q8_0
 #if defined(MLLM_MINILANG_VULKAN)
-    supported = supported or shaders.packedKind(matrix.kind)
+    if this.backend == "vulkan" then supported = supported or shaders.packedKind(matrix.kind) end if
 #endif
     if this.packed > 0 and supported then
       operation = shaders.DOT_PROJECT + matrix.kind
@@ -189,6 +190,7 @@ struct Arena
 
   function projectQkv(layer, scratch)
 #if defined(MLLM_MINILANG_CUDA)
+    if this.backend != "cuda" then return false end if
     if this.packed <= 0 or this.packedSource != scratch.norm then return false end if
     query = layer.query
     key = layer.key
@@ -245,6 +247,7 @@ struct Arena
 
   function expertGate(layer, output, rows, routes, picks)
 #if defined(MLLM_MINILANG_CUDA)
+    if this.backend != "cuda" then return false end if
     if this.packed == 0 then return false end if
     gate = layer.gate.accelerator.graphParts
     up = layer.up.accelerator.graphParts
@@ -304,7 +307,7 @@ function open(model, compute, context, requestedBatch)
   gptOss = model is oss.Model
   flashAttention = false
 #if defined(MLLM_MINILANG_CUDA)
-  flashAttention = gptOss and compute.packedDot and model.headWidth == 64 and len(model.rope) == 32
+  flashAttention = compute.backend == "cuda" and gptOss and compute.packedDot and model.headWidth == 64 and len(model.rope) == 32
 #endif
   scoreWords = model.headCount * (context + 1)
   if flashAttention then
@@ -315,19 +318,19 @@ function open(model, compute, context, requestedBatch)
   batch = math.min(math.min(MAX_BATCH, requestedBatch), math.max(1, MAX_ATTENTION_SCRATCH_BYTES div scoreBytes))
 #if defined(MLLM_MINILANG_VULKAN) and TARGET_OS == "windows"
   // Keep the scalar prefill on Windows integrated GPUs within a short submission.
-  if compute.integrated and not compute.packedDot then batch = math.min(batch, 4) end if
+  if compute.backend == "vulkan" and compute.integrated and not compute.packedDot then batch = math.min(batch, 4) end if
 #endif
   kvWords = context * model.headWidth * model.kvHeadCount * 2
   if flashAttention then kvWords = kvWords div 2 end if
   if kvWords * 4 > compute.storageRange then return end if
-  arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, gptOss)
+  arena = Arena(8, batch, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, gptOss, compute.backend)
   recurrent = not llama and not gptOss and model.recurrent
   input = arena.space(shaders.INPUT_WORDS * batch)
   hidden = arena.vector(model.width)
   deviceEmbedding = model.embedding.accelerator is not void
   packedDot = gptOss and compute.packedDot
 #if defined(MLLM_MINILANG_VULKAN)
-  packedDot = compute.packedDot
+  if compute.backend == "vulkan" then packedDot = compute.packedDot end if
 #endif
   scratch = _scratch(arena, model, scoreWords, packedDot, llama or gptOss, hidden)
   experts = void
@@ -425,7 +428,7 @@ function open(model, compute, context, requestedBatch)
   sampling = []
   candidateOutput = 0
 #if defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-  if groups >= gpuPlan.CANDIDATE_LIMIT and groups <= gpuPlan.CANDIDATE_TILE_LIMIT then
+  if compute.backend != "vulkan" and groups >= gpuPlan.CANDIDATE_LIMIT and groups <= gpuPlan.CANDIDATE_TILE_LIMIT then
     candidateOutput = arena.space(2 + gpuPlan.CANDIDATE_CAPACITY * 2)
     arena.head = lists.List.new()
     args = [logits, model.output.rows, partial, shaders.LOGITS_TILE, groups, candidateOutput, gpuPlan.CANDIDATE_CAPACITY]

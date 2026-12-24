@@ -20,6 +20,24 @@ function _error(message)
   return error(LLM_ERROR, message)
 end function
 
+/// Enumerate device IDs and names. A GPU can appear under more than one backend.
+function devices()
+  return backends.devices()
+end function
+
+function deviceDiscovery()
+  return backends.discover()
+end function
+
+struct Execution
+  requestedBackend
+  requestedDevice
+  backend
+  deviceId
+  deviceName
+  fallbackReason
+end struct
+
 
 /// A GGUF model resident in the current process. Call close() explicitly.
 struct Model
@@ -28,16 +46,49 @@ struct Model
   gpuBytesEstimate
   activeSessions
   closed
+  path
+  requestedBackend
+  requestedDevice
+  requireGpu
+  gpuLayers
+  projectorPath
 
-  static function open(path, requireGpu = true, gpuLayers = -1, backend = "auto", progress = void)
+  static function open(path, requireGpu = false, gpuLayers = -1, backend = "auto", progress = void, device = "", projectorPath = "")
     if typeof(path) != "string" or len(path) == 0 then return _error("model path must be a non-empty string") end if
     if typeof(requireGpu) != "bool" then return _error("requireGpu must be bool") end if
     if typeof(gpuLayers) != "int" or gpuLayers < -1 or gpuLayers > 10000 then return _error("gpuLayers must be -1 or between 0 and 10000") end if
     if not backends.valid(backend) then return _error("invalid execution backend") end if
+    requested = backends.validateDevice(backend, device)
+    if typeof(projectorPath) != "string" then return _error("projectorPath must be text") end if
     if backend == "auto" and requireGpu and gpuLayers == 0 then return _error("GPU requested with no GPU layers") end if
-    handle = try(engine.openEngine(path, requireGpu, gpuLayers, backend, progress))
+    handle = try(engine.openEngine(path, requireGpu, gpuLayers, backend, progress, device, projectorPath))
     if typeof(handle) == "error" then return handle end if
-    return std.llm.Model(handle, handle.device, handle.gpuBytes, 0, false)
+    return std.llm.Model(handle, handle.device, handle.gpuBytes, 0, false, path, backend, device, requireGpu, gpuLayers, projectorPath)
+  end function
+
+  function execution()
+    if this.closed then return _error("model is closed") end if
+    return Execution(this.requestedBackend, this.requestedDevice, this.handle.backend, this.handle.deviceId, this.device, this.handle.fallbackReason)
+  end function
+
+  // Switch at an idle boundary. Failed selection leaves the previous model available.
+  function selectDevice(backend, device = "", progress = void)
+    if this.closed then return _error("model is closed") end if
+    if this.activeSessions != 0 then return _error("close model sessions before switching devices") end if
+    if this.requestedBackend == backend and this.requestedDevice == device then return this.execution() end if
+    layers = this.gpuLayers
+    if layers == 0 then layers = -1 end if
+    replacement = try(Model.open(this.path, false, layers, backend, progress, device, this.projectorPath))
+    if typeof(replacement) == "error" then return replacement end if
+    this.handle.close()
+    this.handle = replacement.handle
+    this.device = replacement.device
+    this.gpuBytesEstimate = replacement.gpuBytesEstimate
+    this.requestedBackend = backend
+    this.requestedDevice = device
+    this.requireGpu = false
+    this.gpuLayers = layers
+    return this.execution()
   end function
 
   function newSession(contextTokens = 2048)
@@ -51,6 +102,8 @@ struct Model
     if typeof(path) != "string" or len(path) == 0 then return _error("projector path must be non-empty") end if
     if this.activeSessions != 0 then return _error("attach the image projector before creating sessions") end if
     attached = try(this.handle.attachProjector(path))
+    if typeof(attached) == "error" then return attached end if
+    this.projectorPath = path
     this.gpuBytesEstimate = this.handle.gpuBytes
     return attached
   end function
@@ -81,7 +134,21 @@ struct Model
       batchTokens = 512
       if batchTokens > contextTokens then batchTokens = contextTokens end if
     end if
-    handle = engine.newGeneration(this.handle, contextTokens, batchTokens, threads)
+    handle = try(engine.newGeneration(this.handle, contextTokens, batchTokens, threads))
+    if typeof(handle) == "error" then
+      if this.activeSessions != 0 or this.projectorPath != "" or this.requireGpu or this.requestedBackend != "auto" or this.requestedDevice != "" or this.handle.backend == "cpu" then return handle end if
+      reason = this.device + ": " + handle.message
+      fallback = try(engine.openEngine(this.path, false, 0, "cpu"))
+      if typeof(fallback) == "error" then return handle end if
+      retry = try(engine.newGeneration(fallback, contextTokens, batchTokens, threads))
+      if typeof(retry) == "error" then fallback.close() return retry end if
+      this.handle.close()
+      this.handle = fallback
+      this.handle.fallbackReason = reason
+      this.device = fallback.device
+      this.gpuBytesEstimate = 0
+      handle = retry
+    end if
     this.activeSessions = this.activeSessions + 1
     return std.llm.Session(handle, this, false)
   end function

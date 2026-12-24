@@ -6,8 +6,8 @@ param(
   [string]$SettingsPath = '',
   [string]$CompilerRoot = '',
   [switch]$DemoTools,
-  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
-  [string]$Backend = 'Vulkan',
+  [ValidateSet('All', 'CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'All',
   [string]$NvrtcBin = '',
   [switch]$CpuOnly,
   [ValidateSet('flux3', 'flux3-int8', 'sd35', 'sd35-int8', 'drama3')]
@@ -46,7 +46,7 @@ if (!$mediaMode -and $ModelPath -eq '' -and $SettingsPath -eq '') {
 & (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin -CpuOnly:$CpuOnly
 $outputFolder = 'build/windows-x64'
 if ($CpuOnly) { $Backend = 'CPU' }
-if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
+if ($Backend -ne 'All') { $outputFolder += "-$($Backend.ToLowerInvariant())" }
 $executable = Join-Path $repo "$outputFolder/MiniLLCli.exe"
 $arguments = @()
 if ($SettingsPath -ne '') { $arguments += @('--settings', [IO.Path]::GetFullPath($SettingsPath)) }

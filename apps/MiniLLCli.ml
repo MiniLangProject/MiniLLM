@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // In-process GGUF chat and optional local image and speech generators.
 import std.llm_chat as chat
+import std.llm as llm
 import std.llm_settings as cfg
 import std.llm_generation as generation
 import std.llm_model_plugins as plugins
@@ -29,6 +30,7 @@ end function
 function _usage()
   print "usage: MiniLLCli --list-generators"
   print "       MiniLLCli --list-models"
+  print "       MiniLLCli --devices"
   print "       MiniLLCli --check-generators"
 #if TARGET_OS == "windows"
   print "       MiniLLCli --setup-generator sd35|sd35-int8|flux3|flux3-int8|drama3"
@@ -38,9 +40,9 @@ function _usage()
   print "       Images: [--width N] [--height N] [--steps N] [--mosaic-columns 1..4] [--mosaic-rows 1..4] [--count N]"
   print "       Speech: [--cpu-expert-layers N] [--prompt MORE_TEXT]..."
   print "       Add --play for live speech playback. Voices: --voice 1|2|3|random"
-  print "       MiniLLCli --transcribe FILE --model ASR.gguf --projector AUDIO.gguf [--backend auto|vulkan|cuda|opencl]"
+  print "       MiniLLCli --transcribe FILE --model ASR.gguf --projector AUDIO.gguf [--backend auto|vulkan|cuda|opencl] [--device ID]"
   print "       MiniLLCli --model MODEL.gguf [--settings FILE.json|FILE.xml] [--demo-tools]"
-  print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--gpu-layers N]"
+  print "       [--context N] [--batch N] [--threads N] [--backend auto|cpu|vulkan|cuda|opencl] [--device ID] [--gpu-layers N]"
   print "       [--max-tokens N] [--temperature N] [--top-k N] [--top-p N]"
   print "       --max-tokens 0 disables the fixed output limit (default)"
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
@@ -52,7 +54,7 @@ function _usage()
   print "       [--host IPv4] [--port N] (default: 127.0.0.1:8080)"
   print "       MINILLM_API_KEY enables Bearer authentication and is required outside loopback."
   print "In chat: /image PATH | QUESTION, /audio PATH | QUESTION, /save PATH, /load PATH, /stats"
-  print "         /system TEXT, /reasoning MODE"
+  print "         /system TEXT, /reasoning MODE, /devices, /device auto|cpu|BACKEND|DEVICE_ID"
 end function
 
 function _transcribe(args)
@@ -60,6 +62,7 @@ function _transcribe(args)
   model = ""
   projector = ""
   backend = "auto"
+  device = ""
   if len(args) > 2 then
     for i = 1 to (len(args) div 2) - 1
       option = args[i * 2]
@@ -67,11 +70,12 @@ function _transcribe(args)
       if option == "--model" then model = value
       else if option == "--projector" then projector = value
       else if option == "--backend" then backend = value
+      else if option == "--device" then device = value
       else print "Unknown transcription option: " + option return 2 end if
     end for
   end if
   if model == "" or projector == "" then _usage() return 2 end if
-  result = try(transcription.transcribe(model, projector, args[1], backend))
+  result = try(transcription.transcribe(model, projector, args[1], backend, void, device))
   if typeof(result) == "error" then print result.message return 1 end if
   print result
   return 0
@@ -150,7 +154,7 @@ function _generate(args)
 end function
 
 function _setOption(settings, option, value)
-  if option == "--cpu" then settings.backend = "cpu" settings.requireGpu = false settings.gpuLayers = 0 return true end if
+  if option == "--cpu" then settings.backend = "cpu" settings.device = "" settings.requireGpu = false settings.gpuLayers = 0 return true end if
   if option == "--projector" then settings.projectorPath = value return true end if
   if option == "--chat-profile" then settings.chatProfile = value return true end if
   if option == "--context-overflow" then settings.contextOverflow = value return true end if
@@ -158,6 +162,7 @@ function _setOption(settings, option, value)
   if option == "--batch" then settings.batchTokens = toNumber(value) return true end if
   if option == "--threads" then settings.threads = toNumber(value) return true end if
   if option == "--backend" then settings.backend = value return true end if
+  if option == "--device" then settings.device = value return true end if
   if option == "--gpu-layers" then settings.gpuLayers = toNumber(value) return true end if
   if option == "--max-tokens" then settings.maxTokens = toNumber(value) return true end if
   if option == "--timeout-ms" then settings.timeoutMs = toNumber(value) return true end if
@@ -242,6 +247,27 @@ function _listModels()
   return 0
 end function
 
+function _listDevices()
+  print "cpu  CPU"
+  available = llm.deviceDiscovery()
+  for each device in available.devices
+    print device.id + "  " + device.displayName() + "  " + str(device.memoryBytes div 1048576) + " MiB"
+  end for
+  for each reason in available.unavailable
+    print reason
+  end for
+  return 0
+end function
+
+function _execution(conversation)
+  print "Execution backend " + conversation.session.executionBackend()
+  print "Device " + conversation.model.device
+  if conversation.profile != "remote" then
+    active = conversation.model.execution()
+    if active.fallbackReason != "" then print "Automatic CPU fallback: " + active.fallbackReason end if
+  end if
+end function
+
 function main(args)
 #if TARGET_OS == "windows"
   if len(args) == 2 and args[0] == "--setup-generator" then
@@ -252,6 +278,7 @@ function main(args)
   end if
 #endif
   if len(args) == 1 and args[0] == "--list-models" then return _listModels() end if
+  if len(args) == 1 and args[0] == "--devices" then return _listDevices() end if
   if len(args) == 1 and args[0] == "--check-generators" then
     result = try(generation.checkDevice())
     if typeof(result) == "error" then print result.message return 1 end if
@@ -265,7 +292,7 @@ function main(args)
       missing = model.missing(root)
       status = "installed"
       if missing != "" then status = "missing " + missing end if
-      if not generation.available() then status = status + " (requires GPU build)" end if
+      if not generation.available() then status = status + " (requires a compatible OpenCL GPU)" end if
       print model.key + "  " + model.name + "  " + model.extension + "  " + status
     end for
     return 0
@@ -322,7 +349,7 @@ function main(args)
     if voice == "" then voice = "1" end if
     if voice != "1" and voice != "2" and voice != "3" and voice != "random" then print "Choose voice 1, 2, 3 or random." return 2 end if
     if not generation.available() or not generation.speechReady() then
-      print "Reading replies requires a GPU build and the Drama 3 model."
+      print "Reading replies requires a compatible OpenCL GPU and the Drama 3 model."
       return 2
     end if
   else if voice != "" then print "Use --voice with --read-aloud, --read-aloud-live or --generate drama3." return 2 end if
@@ -353,13 +380,25 @@ function main(args)
   agent = chat.Agent.create(conversation)
   speechSession = generation.ImageSession.create()
   print "MiniLang chat on " + conversation.model.device + " (" + conversation.profile + "). /reset clears history; /exit quits."
-  print "Execution backend " + conversation.session.executionBackend()
+  _execution(conversation)
   if demoTools then print "Demo tool: add_numbers(a, b)" end if
   while true
     print "you>"
     line = input()
     if line is void then break end if
     if line == "/exit" or line == "/quit" then break end if
+    if line == "/devices" then _listDevices() continue end if
+    if strings.startsWith(line, "/device ") then
+      selection = strings.trim(strings.substr(line, 8, len(line) - 8))
+      backend = selection
+      id = ""
+      if strings.contains(selection, ":") then backend = "auto" id = selection end if
+      speechSession.close()
+      changed = try(conversation.selectDevice(backend, id))
+      if typeof(changed) == "error" then print "error: " + changed.message
+      else settings = conversation.settings _execution(conversation) end if
+      continue
+    end if
     if line == "/reset" then conversation.reset() print "History cleared." continue end if
     if line == "/system" then settings.systemPrompt = "" print "System prompt cleared." continue end if
     if strings.startsWith(line, "/system ") then

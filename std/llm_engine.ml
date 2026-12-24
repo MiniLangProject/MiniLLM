@@ -96,6 +96,8 @@ struct Engine
   modelBytes
   projectorGpuBytes
   projectorCpuBytes
+  deviceId = "cpu"
+  fallbackReason = ""
 
   function attachProjector(path)
 #if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
@@ -125,29 +127,21 @@ struct Engine
   end function
 end struct
 
-function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", progress = void)
-  available = backends.availableGpu()
-  selected = "cpu"
-  if requestedBackend == "auto" then
-    if requireGpu or gpuLayers > 0 then selected = available end if
-  else
-    selected = requestedBackend
-    if selected != "cpu" and gpuLayers == 0 then gpuLayers = -1 end if
-  end if
-  if selected == "" or (selected != "cpu" and selected != available) then
-    supported = "CPU"
-    if available != "" then supported = supported + " and " + backends.label(available) end if
-    return error(1793, "requested backend " + requestedBackend + " is unavailable in this build (" + supported + ")")
+function _openOn(path, choice, gpuLayers, projectorPath, progress)
+  compute = void
+  if choice is not void then
+    compute = backends.open(choice.backend, choice.ordinal)
   end if
   opened = try(_openModel(path, progress))
-  if typeof(opened) == "error" then return opened end if
+  if typeof(opened) == "error" then
+    if compute is not void then compute.close() end if
+    return opened
+  end if
   model = opened[0]
   loader = opened[1]
   loadedBytes = opened[2]
   separateOutput = opened[3]
-  if selected != "cpu" then
-    compute = try(backends.open())
-    if typeof(compute) == "error" then return compute end if
+  if compute is not void then
     uploaded = try(model.upload(compute, gpuLayers, progress))
     if typeof(uploaded) == "error" then
       compute.close()
@@ -155,15 +149,47 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", prog
     end if
     splitMemory = false
 #if defined(MLLM_MINILANG_VULKAN)
-    if gpuLayers > 0 and gpuLayers < len(model.layers) and loader.openGraph is not void then
+    if choice.backend == "vulkan" and gpuLayers > 0 and gpuLayers < len(model.layers) and loader.openGraph is not void then
       splitMemory = gpuDecoder.prepareSplitWeights(model, compute)
     end if
 #endif
-    return Engine(model, compute, backends.label(selected) + " · " + compute.name, compute.residentBytes, void, "", loader, selected, splitMemory,
-      _cpuResident(model, separateOutput), loadedBytes, 0, 0)
+    engine = Engine(model, compute, choice.displayName(), compute.residentBytes, void, "", loader, choice.backend, splitMemory,
+      _cpuResident(model, separateOutput), loadedBytes, 0, 0, choice.id)
+    if projectorPath != "" then
+      if progress is not void then progress.projector(0, 1) end if
+      attached = try(engine.attachProjector(projectorPath))
+      if typeof(attached) == "error" then engine.close() return attached end if
+      if progress is not void then progress.projector(1, 1) end if
+    end if
+    return engine
   end if
   if progress is not void then progress.cpuReady() end if
-  return Engine(model, void, "CPU", 0, void, "", loader, selected, false, _cpuResident(model, separateOutput), loadedBytes, 0, 0)
+  return Engine(model, void, "CPU", 0, void, "", loader, "cpu", false, _cpuResident(model, separateOutput), loadedBytes, 0, 0)
+end function
+
+function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", progress = void, deviceId = "", projectorPath = "")
+  automatic = requestedBackend == "auto" and deviceId == ""
+  if requestedBackend == "cpu" or deviceId == "cpu" or (automatic and gpuLayers == 0) then
+    if projectorPath != "" then return error(1796, "The selected projector requires a compatible GPU") end if
+    return _openOn(path, void, 0, "", progress)
+  end if
+  options = backends.candidates(requestedBackend, deviceId)
+  failures = options.unavailable
+  if gpuLayers == 0 then gpuLayers = -1 end if
+  for each choice in options.devices
+    result = try(_openOn(path, choice, gpuLayers, projectorPath, progress))
+    if typeof(result) != "error" then return result end if
+    failures = failures + [choice.displayName() + ": " + result.message]
+    // GGUF format and filesystem errors apply to every backend.
+    if result.code == 1793 and strings.startsWith(result.message, "unsupported MiniLang architecture") then return result end if
+  end for
+  reason = strings.join(failures, " | ")
+  if reason == "" then reason = "No suitable GPU was found" end if
+  if not automatic or requireGpu or projectorPath != "" then return error(1793, reason) end if
+  result = try(_openOn(path, void, 0, "", progress))
+  if typeof(result) == "error" then return result end if
+  result.fallbackReason = reason
+  return result
 end function
 
 struct MediaPrompt

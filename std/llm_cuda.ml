@@ -4,66 +4,67 @@ package std.llm_cuda
 import std.bytes as raw
 import std.llm_device_compute as nativeGpu
 import std.llm_cuda_program as ptx
+import std.llm_driver_status as driverStatus
 import std.process as process
 
 #if TARGET_OS == "windows"
-extern function _init(flags as u32) from "nvcuda.dll" symbol "cuInit" returns i32
-extern function _deviceCount(count as bytes) from "nvcuda.dll" symbol "cuDeviceGetCount" returns i32
-extern function _deviceGet(result as bytes, ordinal as i32) from "nvcuda.dll" symbol "cuDeviceGet" returns i32
-extern function _deviceName(result as bytes, length as i32, device as i32) from "nvcuda.dll" symbol "cuDeviceGetName" returns i32
-extern function _deviceMemory(result as bytes, device as i32) from "nvcuda.dll" symbol "cuDeviceTotalMem_v2" returns i32
-extern function _attribute(result as bytes, attribute as i32, device as i32) from "nvcuda.dll" symbol "cuDeviceGetAttribute" returns i32
-extern function _createContext(result as bytes, flags as u32, device as i32) from "nvcuda.dll" symbol "cuCtxCreate_v2" returns i32
-extern function _setContext(context as ptr) from "nvcuda.dll" symbol "cuCtxSetCurrent" returns i32
-extern function _destroyContext(context as ptr) from "nvcuda.dll" symbol "cuCtxDestroy_v2" returns i32
-extern function _finish() from "nvcuda.dll" symbol "cuCtxSynchronize" returns i32
-extern function _load(result as bytes, ptx as cstr) from "nvcuda.dll" symbol "cuModuleLoadData" returns i32
-extern function _unload(module as ptr) from "nvcuda.dll" symbol "cuModuleUnload" returns i32
-extern function _function(result as bytes, module as ptr, name as cstr) from "nvcuda.dll" symbol "cuModuleGetFunction" returns i32
-extern function _allocate(result as bytes, size as u64) from "nvcuda.dll" symbol "cuMemAlloc_v2" returns i32
-extern function _free(handle as u64) from "nvcuda.dll" symbol "cuMemFree_v2" returns i32
-extern function _write(destination as u64, source as ptr, size as u64) from "nvcuda.dll" symbol "cuMemcpyHtoD_v2" returns i32
-extern function _read(destination as bytes, source as u64, size as u64) from "nvcuda.dll" symbol "cuMemcpyDtoH_v2" returns i32
-extern function _copy(destination as u64, source as u64, size as u64, stream as ptr) from "nvcuda.dll" symbol "cuMemcpyDtoDAsync_v2" returns i32
-extern function _zero(destination as u64, value as u32, count as u64) from "nvcuda.dll" symbol "cuMemsetD32_v2" returns i32
-extern function _launch(kernel as ptr, x as u32, y as u32, z as u32, blockX as u32, blockY as u32, blockZ as u32, shared as u32, stream as ptr, parameters as bytes, extra as ptr) from "nvcuda.dll" symbol "cuLaunchKernel" returns i32
-extern function _streamCreate(result as bytes, flags as u32) from "nvcuda.dll" symbol "cuStreamCreate" returns i32
-extern function _streamDestroy(stream as ptr) from "nvcuda.dll" symbol "cuStreamDestroy_v2" returns i32
-extern function _captureBegin(stream as ptr, mode as u32) from "nvcuda.dll" symbol "cuStreamBeginCapture_v2" returns i32
-extern function _captureEnd(stream as ptr, result as bytes) from "nvcuda.dll" symbol "cuStreamEndCapture" returns i32
-extern function _instantiate(result as bytes, graph as ptr, flags as u64) from "nvcuda.dll" symbol "cuGraphInstantiateWithFlags" returns i32
-extern function _destroyGraph(graph as ptr) from "nvcuda.dll" symbol "cuGraphDestroy" returns i32
-extern function _destroyExec(executable as ptr) from "nvcuda.dll" symbol "cuGraphExecDestroy" returns i32
-extern function _launchGraph(executable as ptr, stream as ptr) from "nvcuda.dll" symbol "cuGraphLaunch" returns i32
+extern function _init(flags as u32) from "MiniLLMDrivers.dll" symbol "cuInit" returns i32
+extern function _deviceCount(count as bytes) from "MiniLLMDrivers.dll" symbol "cuDeviceGetCount" returns i32
+extern function _deviceGet(result as bytes, ordinal as i32) from "MiniLLMDrivers.dll" symbol "cuDeviceGet" returns i32
+extern function _deviceName(result as bytes, length as i32, device as i32) from "MiniLLMDrivers.dll" symbol "cuDeviceGetName" returns i32
+extern function _deviceMemory(result as bytes, device as i32) from "MiniLLMDrivers.dll" symbol "cuDeviceTotalMem_v2" returns i32
+extern function _attribute(result as bytes, attribute as i32, device as i32) from "MiniLLMDrivers.dll" symbol "cuDeviceGetAttribute" returns i32
+extern function _createContext(result as bytes, flags as u32, device as i32) from "MiniLLMDrivers.dll" symbol "cuCtxCreate_v2" returns i32
+extern function _setContext(context as ptr) from "MiniLLMDrivers.dll" symbol "cuCtxSetCurrent" returns i32
+extern function _destroyContext(context as ptr) from "MiniLLMDrivers.dll" symbol "cuCtxDestroy_v2" returns i32
+extern function _finish() from "MiniLLMDrivers.dll" symbol "cuCtxSynchronize" returns i32
+extern function _load(result as bytes, ptx as cstr) from "MiniLLMDrivers.dll" symbol "cuModuleLoadData" returns i32
+extern function _unload(module as ptr) from "MiniLLMDrivers.dll" symbol "cuModuleUnload" returns i32
+extern function _function(result as bytes, module as ptr, name as cstr) from "MiniLLMDrivers.dll" symbol "cuModuleGetFunction" returns i32
+extern function _allocate(result as bytes, size as u64) from "MiniLLMDrivers.dll" symbol "cuMemAlloc_v2" returns i32
+extern function _free(handle as u64) from "MiniLLMDrivers.dll" symbol "cuMemFree_v2" returns i32
+extern function _write(destination as u64, source as ptr, size as u64) from "MiniLLMDrivers.dll" symbol "cuMemcpyHtoD_v2" returns i32
+extern function _read(destination as bytes, source as u64, size as u64) from "MiniLLMDrivers.dll" symbol "cuMemcpyDtoH_v2" returns i32
+extern function _copy(destination as u64, source as u64, size as u64, stream as ptr) from "MiniLLMDrivers.dll" symbol "cuMemcpyDtoDAsync_v2" returns i32
+extern function _zero(destination as u64, value as u32, count as u64) from "MiniLLMDrivers.dll" symbol "cuMemsetD32_v2" returns i32
+extern function _launch(kernel as ptr, x as u32, y as u32, z as u32, blockX as u32, blockY as u32, blockZ as u32, shared as u32, stream as ptr, parameters as bytes, extra as ptr) from "MiniLLMDrivers.dll" symbol "cuLaunchKernel" returns i32
+extern function _streamCreate(result as bytes, flags as u32) from "MiniLLMDrivers.dll" symbol "cuStreamCreate" returns i32
+extern function _streamDestroy(stream as ptr) from "MiniLLMDrivers.dll" symbol "cuStreamDestroy_v2" returns i32
+extern function _captureBegin(stream as ptr, mode as u32) from "MiniLLMDrivers.dll" symbol "cuStreamBeginCapture_v2" returns i32
+extern function _captureEnd(stream as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "cuStreamEndCapture" returns i32
+extern function _instantiate(result as bytes, graph as ptr, flags as u64) from "MiniLLMDrivers.dll" symbol "cuGraphInstantiateWithFlags" returns i32
+extern function _destroyGraph(graph as ptr) from "MiniLLMDrivers.dll" symbol "cuGraphDestroy" returns i32
+extern function _destroyExec(executable as ptr) from "MiniLLMDrivers.dll" symbol "cuGraphExecDestroy" returns i32
+extern function _launchGraph(executable as ptr, stream as ptr) from "MiniLLMDrivers.dll" symbol "cuGraphLaunch" returns i32
 #else
-extern function _init(flags as u32) from "libcuda.so.1" symbol "cuInit" returns i32
-extern function _deviceCount(count as bytes) from "libcuda.so.1" symbol "cuDeviceGetCount" returns i32
-extern function _deviceGet(result as bytes, ordinal as i32) from "libcuda.so.1" symbol "cuDeviceGet" returns i32
-extern function _deviceName(result as bytes, length as i32, device as i32) from "libcuda.so.1" symbol "cuDeviceGetName" returns i32
-extern function _deviceMemory(result as bytes, device as i32) from "libcuda.so.1" symbol "cuDeviceTotalMem_v2" returns i32
-extern function _attribute(result as bytes, attribute as i32, device as i32) from "libcuda.so.1" symbol "cuDeviceGetAttribute" returns i32
-extern function _createContext(result as bytes, flags as u32, device as i32) from "libcuda.so.1" symbol "cuCtxCreate_v2" returns i32
-extern function _setContext(context as ptr) from "libcuda.so.1" symbol "cuCtxSetCurrent" returns i32
-extern function _destroyContext(context as ptr) from "libcuda.so.1" symbol "cuCtxDestroy_v2" returns i32
-extern function _finish() from "libcuda.so.1" symbol "cuCtxSynchronize" returns i32
-extern function _load(result as bytes, ptx as cstr) from "libcuda.so.1" symbol "cuModuleLoadData" returns i32
-extern function _unload(module as ptr) from "libcuda.so.1" symbol "cuModuleUnload" returns i32
-extern function _function(result as bytes, module as ptr, name as cstr) from "libcuda.so.1" symbol "cuModuleGetFunction" returns i32
-extern function _allocate(result as bytes, size as u64) from "libcuda.so.1" symbol "cuMemAlloc_v2" returns i32
-extern function _free(handle as u64) from "libcuda.so.1" symbol "cuMemFree_v2" returns i32
-extern function _write(destination as u64, source as ptr, size as u64) from "libcuda.so.1" symbol "cuMemcpyHtoD_v2" returns i32
-extern function _read(destination as bytes, source as u64, size as u64) from "libcuda.so.1" symbol "cuMemcpyDtoH_v2" returns i32
-extern function _copy(destination as u64, source as u64, size as u64, stream as ptr) from "libcuda.so.1" symbol "cuMemcpyDtoDAsync_v2" returns i32
-extern function _zero(destination as u64, value as u32, count as u64) from "libcuda.so.1" symbol "cuMemsetD32_v2" returns i32
-extern function _launch(kernel as ptr, x as u32, y as u32, z as u32, blockX as u32, blockY as u32, blockZ as u32, shared as u32, stream as ptr, parameters as bytes, extra as ptr) from "libcuda.so.1" symbol "cuLaunchKernel" returns i32
-extern function _streamCreate(result as bytes, flags as u32) from "libcuda.so.1" symbol "cuStreamCreate" returns i32
-extern function _streamDestroy(stream as ptr) from "libcuda.so.1" symbol "cuStreamDestroy_v2" returns i32
-extern function _captureBegin(stream as ptr, mode as u32) from "libcuda.so.1" symbol "cuStreamBeginCapture_v2" returns i32
-extern function _captureEnd(stream as ptr, result as bytes) from "libcuda.so.1" symbol "cuStreamEndCapture" returns i32
-extern function _instantiate(result as bytes, graph as ptr, flags as u64) from "libcuda.so.1" symbol "cuGraphInstantiateWithFlags" returns i32
-extern function _destroyGraph(graph as ptr) from "libcuda.so.1" symbol "cuGraphDestroy" returns i32
-extern function _destroyExec(executable as ptr) from "libcuda.so.1" symbol "cuGraphExecDestroy" returns i32
-extern function _launchGraph(executable as ptr, stream as ptr) from "libcuda.so.1" symbol "cuGraphLaunch" returns i32
+extern function _init(flags as u32) from "$ORIGIN/libminillm_drivers.so" symbol "cuInit" returns i32
+extern function _deviceCount(count as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "cuDeviceGetCount" returns i32
+extern function _deviceGet(result as bytes, ordinal as i32) from "$ORIGIN/libminillm_drivers.so" symbol "cuDeviceGet" returns i32
+extern function _deviceName(result as bytes, length as i32, device as i32) from "$ORIGIN/libminillm_drivers.so" symbol "cuDeviceGetName" returns i32
+extern function _deviceMemory(result as bytes, device as i32) from "$ORIGIN/libminillm_drivers.so" symbol "cuDeviceTotalMem_v2" returns i32
+extern function _attribute(result as bytes, attribute as i32, device as i32) from "$ORIGIN/libminillm_drivers.so" symbol "cuDeviceGetAttribute" returns i32
+extern function _createContext(result as bytes, flags as u32, device as i32) from "$ORIGIN/libminillm_drivers.so" symbol "cuCtxCreate_v2" returns i32
+extern function _setContext(context as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuCtxSetCurrent" returns i32
+extern function _destroyContext(context as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuCtxDestroy_v2" returns i32
+extern function _finish() from "$ORIGIN/libminillm_drivers.so" symbol "cuCtxSynchronize" returns i32
+extern function _load(result as bytes, ptx as cstr) from "$ORIGIN/libminillm_drivers.so" symbol "cuModuleLoadData" returns i32
+extern function _unload(module as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuModuleUnload" returns i32
+extern function _function(result as bytes, module as ptr, name as cstr) from "$ORIGIN/libminillm_drivers.so" symbol "cuModuleGetFunction" returns i32
+extern function _allocate(result as bytes, size as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemAlloc_v2" returns i32
+extern function _free(handle as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemFree_v2" returns i32
+extern function _write(destination as u64, source as ptr, size as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemcpyHtoD_v2" returns i32
+extern function _read(destination as bytes, source as u64, size as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemcpyDtoH_v2" returns i32
+extern function _copy(destination as u64, source as u64, size as u64, stream as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemcpyDtoDAsync_v2" returns i32
+extern function _zero(destination as u64, value as u32, count as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuMemsetD32_v2" returns i32
+extern function _launch(kernel as ptr, x as u32, y as u32, z as u32, blockX as u32, blockY as u32, blockZ as u32, shared as u32, stream as ptr, parameters as bytes, extra as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuLaunchKernel" returns i32
+extern function _streamCreate(result as bytes, flags as u32) from "$ORIGIN/libminillm_drivers.so" symbol "cuStreamCreate" returns i32
+extern function _streamDestroy(stream as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuStreamDestroy_v2" returns i32
+extern function _captureBegin(stream as ptr, mode as u32) from "$ORIGIN/libminillm_drivers.so" symbol "cuStreamBeginCapture_v2" returns i32
+extern function _captureEnd(stream as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "cuStreamEndCapture" returns i32
+extern function _instantiate(result as bytes, graph as ptr, flags as u64) from "$ORIGIN/libminillm_drivers.so" symbol "cuGraphInstantiateWithFlags" returns i32
+extern function _destroyGraph(graph as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuGraphDestroy" returns i32
+extern function _destroyExec(executable as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuGraphExecDestroy" returns i32
+extern function _launchGraph(executable as ptr, stream as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "cuGraphLaunch" returns i32
 #endif
 
 struct Driver
@@ -148,30 +149,45 @@ struct Driver
   end function
 end struct
 
-function _select()
+function _catalog()
+  ready = driverStatus.require(0, "CUDA")
+  checked = nativeGpu.status(_init(0), "cuInit")
   slot = bytes(8)
   checked = nativeGpu.status(_deviceCount(slot), "cuDeviceGetCount")
   count = raw.readU32LE(slot, 0)
   if count < 1 then return error(nativeGpu.DEVICE_ERROR, "no CUDA GPU found") end if
-  ordinal = process.environment("MINILLM_GPU_DEVICE")
-  if ordinal is not void and ordinal != "" then
-    ordinal = toNumber(ordinal)
-    if typeof(ordinal) != "int" or ordinal < 0 or ordinal >= count then
-      return error(nativeGpu.DEVICE_ERROR, "MINILLM_GPU_DEVICE does not identify a CUDA device")
-    end if
-    checked = nativeGpu.status(_deviceGet(slot, ordinal), "cuDeviceGet")
-    return raw.readU32LE(slot, 0)
-  end if
-  best = -1
-  selected = 0
+  found = []
   for i = 0 to count - 1
     checked = nativeGpu.status(_deviceGet(slot, i), "cuDeviceGet")
     device = raw.readU32LE(slot, 0)
     checked = nativeGpu.status(_deviceMemory(slot, device), "cuDeviceTotalMem")
     memory = nativeGpu.readPointer(slot)
-    if memory > best then best = memory selected = device end if
+    name = bytes(256)
+    checked = nativeGpu.status(_deviceName(name, len(name), device), "cuDeviceGetName")
+    found = found + [[i, raw.decodeUtf8Z(name), memory, true, device]]
   end for
-  return selected
+  return found
+end function
+
+function devices()
+  return _catalog()
+end function
+
+function _select(ordinal)
+  found = _catalog()
+  if ordinal < 0 then ordinal = process.environment("MINILLM_GPU_DEVICE") else ordinal = str(ordinal) end if
+  if ordinal is not void and ordinal != "" then
+    ordinal = toNumber(ordinal)
+    if typeof(ordinal) != "int" or ordinal < 0 or ordinal >= len(found) then
+      return error(nativeGpu.DEVICE_ERROR, "Requested CUDA device is unavailable")
+    end if
+    return found[ordinal][4]
+  end if
+  best = found[0]
+  for each candidate in found
+    if candidate[2] > best[2] then best = candidate end if
+  end for
+  return best[4]
 end function
 
 function _packedCapability(device)
@@ -182,9 +198,8 @@ function _packedCapability(device)
   return major * 10 + raw.readU32LE(value, 0) >= ptx.packedCapability()
 end function
 
-function open()
-  checked = nativeGpu.status(_init(0), "cuInit")
-  device = _select()
+function open(ordinal = -1)
+  device = _select(ordinal)
   name = bytes(256)
   checked = nativeGpu.status(_deviceName(name, len(name), device), "cuDeviceGetName")
   slot = bytes(8)
@@ -203,5 +218,5 @@ function open()
   created = try(nativeGpu.status(_streamCreate(slot, 0), "cuStreamCreate"))
   if typeof(created) == "error" then _unload(module) _destroyContext(context) return created end if
   driver = Driver(context, module, nativeGpu.readPointer(slot), values, parameters)
-  return nativeGpu.open(driver, raw.decodeUtf8Z(name), 1073741824, packed)
+  return nativeGpu.open(driver, raw.decodeUtf8Z(name), 1073741824, packed, "cuda")
 end function

@@ -29,30 +29,26 @@ optional approval callbacks are MiniLang functions.
 
 ## Backends
 
-Windows x64 builds the CLI and the GUI. Linux x64 builds the CLI. Every build
-includes CPU inference. Each GPU build also links to the driver for the
-selected backend and the system OpenCL loader for media generation. The CPU
-build runs on machines without a GPU driver and supports chat only.
+Windows x64 builds the CLI and GUI into `build/windows-x64`. Linux x64
+builds the CLI into `build/linux-x64`. Both distributions include CPU,
+Vulkan, CUDA and OpenCL. The bundled driver bridge loads GPU libraries on
+demand, and CPU chat runs without GPU drivers. Keep `MiniLLMDrivers.dll`
+or `libminillm_drivers.so`, the CPU kernel library when present, and
+`model-plugins/` beside the executable.
 
-| Backend | Windows output | Linux output | GPU requirements |
-| --- | --- | --- | --- |
-| CPU | `build/windows-x64-cpu` | `build/linux-x64` | None |
-| Vulkan | `build/windows-x64` | `build/linux-x64-vulkan` | Vulkan loader and GPU driver |
-| CUDA | `build/windows-x64-cuda` | `build/linux-x64-cuda` | NVIDIA driver that supports the embedded PTX |
-| OpenCL | `build/windows-x64-opencl` | `build/linux-x64-opencl` | OpenCL ICD and a GPU driver with an OpenCL C 1.2 compiler |
+| Backend | Runtime requirement |
+| --- | --- |
+| CPU | A supported GGUF model |
+| Vulkan | Vulkan loader and a compute-capable driver |
+| CUDA | NVIDIA driver supporting the embedded PTX |
+| OpenCL | OpenCL ICD with a GPU and an OpenCL C 1.2 compiler |
 
 ```powershell
-.\scripts\windows\build.ps1 -Backend CPU
-.\scripts\windows\build.ps1 -Backend Vulkan
-.\scripts\windows\build.ps1 -Backend OpenCL
-.\scripts\windows\build.ps1 -Backend CUDA -NvrtcBin 'C:\path\to\CUDA-12\bin'
+.\scripts\windows\build.ps1 -NvrtcBin 'C:\path\to\CUDA-12\bin'
 ```
 
 ```bash
-MLLM_BACKEND=cpu bash scripts/linux/build.sh
-MLLM_BACKEND=vulkan bash scripts/linux/build.sh
-MLLM_BACKEND=opencl bash scripts/linux/build.sh
-MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
+MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
 ```
 
 On Windows x64 the build looks for the Visual Studio x64 assembler and
@@ -71,20 +67,26 @@ formats, projectors, incompatible CPUs, and Linux use the portable CPU path
 when CPU inference is selected. FP32 rounding can change token choices
 compared with the scalar double-precision implementation.
 
-The CUDA build uses CUDA 12 NVRTC to compile PTX and embeds it in the
+The unified build uses CUDA 12 NVRTC to compile PTX and embeds it in the
 executables. Set the target with `-CudaArchitecture` on Windows or
 `MLLM_CUDA_ARCH` on Linux. The default is `compute_52`. On Windows the build
 also looks for NVRTC in the `bin` directory under `CUDA_PATH`. OpenCL compiles
 its kernels through the installed driver when a model is loaded.
 
-Use `--backend auto|cpu|vulkan|cuda|opencl` to choose the execution backend
-in the CLI. Use the `backend` key in JSON or XML, or the fourth argument to
-`Model.open`, to make the same choice in the API. `auto` uses `requireGpu`
-and `gpuLayers`. The GUI settings show the GPU backend for the current build
-and offer a CPU mode. Set `MINILLM_GPU_DEVICE` to a zero-based device index to
-select a particular device within the backend. By default, Vulkan and OpenCL
-prefer a discrete GPU. CUDA picks the visible GPU with the most memory. At
-startup the CLI reports the device and the actual execution path.
+Run `MiniLLCli --devices` for names and device IDs. Select a backend with
+`--backend auto|cpu|vulkan|cuda|opencl` or a concrete GPU with
+`--device vulkan:0`. The same options are available as `backend` and
+`device` in JSON or XML and under **Settings → Advanced → Execution device**
+in the GUI. The driver assigns device order, which can change after driver
+or hardware changes. Existing setups can still use `MINILLM_GPU_DEVICE`
+to select a backend-specific ordinal.
+
+Automatic prefers discrete GPUs and tries suitable devices. It reports the
+reason when it falls back to CPU. Setting `requireGpu=true` or supplying a
+projector requires a compatible GPU. A concrete device selection reports
+an error if initialization fails. Local image and speech generation
+requires OpenCL. Model architecture, projector and context size can restrict
+the usable execution paths.
 
 All GPU backends share the decoder plan and keep GGUF weights, the KV cache,
 batched prefill, and token selection on the GPU when running the full decoder
@@ -279,18 +281,14 @@ GGUF file.
 The Windows app uses **Qwen3-ASR** for local microphone transcription. In
 **Settings → General → Speech input**, select the ASR GGUF and its
 matching audio projector. The app also finds the Qwen3-ASR 0.6B Q8_0 pair
-downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a GPU build.
+downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a compatible GPU.
 
 For live text as you speak, run `scripts/windows/install-nemotron.ps1` once,
-then select **Nemotron 3.5 · Live** under **Einstellungen → Allgemein →
-Spracheingabe**. This installs the multilingual INT8 160 ms model in
-`%APPDATA%\MiniLLM\Speech\Nemotron`. MiniLang reads its ONNX weights and
-performs local streaming recognition using OpenCL. Nemotron detects the
-spoken language automatically, including German and English.
+then select **Nemotron 3.5 · Live** under **Settings → General → Speech input**.
+The desktop app runs the multilingual INT8 160 ms model with sherpa-onnx
+on the CPU from `%APPDATA%\MiniLLM\Speech\Nemotron`. Nemotron detects
+the spoken language automatically, including German and English.
 
-- Nemotron uses about 704 MiB of OpenCL buffers. It stays ready while the
-  current chat is idle. Starting another inference task, switching chats or
-  speech engines, or closing the app releases those buffers.
 - Qwen3-ASR stays ready for up to 60 seconds of idle time. A chat or generation
   job releases its GPU memory.
 - **Diktieren** records from the Windows default microphone. Click **Fertig**
@@ -602,7 +600,7 @@ and decoder attention. Pass the Q8_0 GGUF as its first argument to check FLUX at
 
 ## Terminal chat
 
-### Windows x64 with Vulkan
+### Windows x64
 
 ```powershell
 .\scripts\windows\MiniLLCli.ps1
@@ -626,13 +624,15 @@ tool calls and results as well.
 | `/audio FILE \| QUESTION` | Send audio and a question |
 | `/save FILE` and `/load FILE` | Save and load chat history |
 | `/stats` | Show the last response's statistics |
+| `/devices` | List devices and driver availability |
+| `/device cpu`, `/device auto`, `/device vulkan:0` | Switch device in the running chat |
 | `/system TEXT` | Set the system prompt for the next answer |
 | `/reasoning auto\|off\|on` | Set the Qwen3.5 reasoning mode |
 
-### Linux x64 with the CPU backend
+### Linux x64
 
 ```bash
-MINILANG_HOME=/path/to/MiniLangCompilerML bash scripts/linux/build.sh
+MINILANG_HOME=/path/to/MiniLangCompilerML MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
 build/linux-x64/MiniLLCli \
   --model build/Qwen_Qwen3.5-2B-Q4_K_M.gguf --cpu
 ```
@@ -644,7 +644,7 @@ as on Windows.
 
 Available options include `--settings`, `--model`, `--projector`,
 `--chat-profile`, `--context-overflow`, `--context`, `--batch`, `--threads`,
-`--backend`, `--gpu-layers`, `--cpu`, `--max-tokens`, `--timeout-ms`, `--stop`
+`--backend`, `--device`, `--gpu-layers`, `--cpu`, `--max-tokens`, `--timeout-ms`, `--stop`
 (repeatable), `--max-summary-chars`, `--temperature`, `--top-k`, `--top-p`,
 `--seed`, `--repeat-penalty`, `--max-tool-calls`, `--system`, and `--reasoning`.
 CLI values override values in the settings file. Relative model paths in a
@@ -704,6 +704,43 @@ Run `python tests/llm_server_smoke.py` against a running instance with a local
 text model to check model discovery, completions, and streaming.
 
 ## MiniLang API
+
+`llm.devices()` returns the usable device IDs, labels and memory sizes.
+`Model.execution()` reports the effective backend, device and fallback reason.
+Call `Model.selectDevice(backend, deviceId)` after closing that model's
+sessions, or use `Chat.selectDevice` between turns to retain history and
+tools. An unchanged selection reuses the loaded model. A failed transactional
+switch leaves the previous model available. Opening the replacement before
+releasing the previous model can require additional RAM or VRAM.
+
+For an embedded MiniLang application, use the generated import tree
+(`build/imports` on Windows, `build/linux-imports` on Linux) after building
+MiniLLM. Define `MLLM_MINILANG_VULKAN`, `MLLM_MINILANG_CUDA`, and
+`MLLM_MINILANG_OPENCL` when compiling your application. Ship the driver
+bridge and the `model-plugins` directory beside your executable. On Windows,
+define `MLLM_CPU_AVX2` and ship `MiniLLMCpu.dll` to enable the packed CPU
+path when it is present in your build.
+
+```minilang
+import std.llm as llm
+import std.llm_chat as chat
+import std.llm_settings as cfg
+
+function main(args)
+  for each device in llm.devices()
+    print device.id + " " + device.displayName()
+  end for
+  conversation = chat.Chat.open(cfg.Settings.defaults(args[0]))
+  selected = conversation.selectDevice("cpu")
+  print selected.deviceName
+  // Pass an ID returned by llm.devices(), for example "cuda:0".
+  if len(args) > 1 then
+    selected = conversation.selectDevice("auto", args[1])
+    print selected.deviceName
+  end if
+  conversation.close()
+end function
+```
 
 ```minilang
 import std.llm_chat as chat
@@ -782,7 +819,8 @@ unknown keys, and out-of-range values.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `backend` | `auto` | Select `cpu`, `vulkan`, `cuda`, or `opencl` |
-| `requireGpu` | `true` in GPU builds | Require a GPU when `backend=auto` |
+| `device` | `""` | Select a concrete device ID from `MiniLLCli --devices` |
+| `requireGpu` | `false` | Require a GPU when `backend=auto` |
 | `gpuLayers` | `-1` | Offload all supported layers, or set `0` for CPU |
 | `contextTokens` | `4096` | Maximum context length |
 | `batchTokens` | `512` | Upper bound on the token batch size for CPU text prompts |

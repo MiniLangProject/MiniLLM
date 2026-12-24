@@ -8,104 +8,105 @@ import std.llm_gguf as gguf
 import std.llm_spirv as spirv
 import std.llm_spirv_graph as graphSpv
 import std.llm_gpu_plan as gpuPlan
+import std.llm_driver_status as driverStatus
 import std.process as process
 import std.threading as threads
 
 #if TARGET_OS == "windows"
-extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "vulkan-1.dll" symbol "vkCreateInstance" returns i32
-extern function _destroyInstance(instance as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyInstance" returns void
-extern function _devices(instance as ptr, count as bytes, devices as bytes) from "vulkan-1.dll" symbol "vkEnumeratePhysicalDevices" returns i32
-extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
-extern function _properties(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceProperties" returns void
-extern function _properties2(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceProperties2" returns void
-extern function _features2(physical as ptr, features as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceFeatures2" returns void
-extern function _memoryProperties(physical as ptr, props as bytes) from "vulkan-1.dll" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
-extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "vulkan-1.dll" symbol "vkCreateDevice" returns i32
-extern function _destroyDevice(device as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyDevice" returns void
-extern function _deviceQueue(device as ptr, family as u32, index as u32, queue as bytes) from "vulkan-1.dll" symbol "vkGetDeviceQueue" returns void
-extern function _createBuffer(device as ptr, info as bytes, allocator as ptr, buffer as bytes) from "vulkan-1.dll" symbol "vkCreateBuffer" returns i32
-extern function _destroyBuffer(device as ptr, buffer as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyBuffer" returns void
-extern function _bufferRequirements(device as ptr, buffer as ptr, req as bytes) from "vulkan-1.dll" symbol "vkGetBufferMemoryRequirements" returns void
-extern function _allocMemory(device as ptr, info as bytes, allocator as ptr, mem as bytes) from "vulkan-1.dll" symbol "vkAllocateMemory" returns i32
-extern function _freeMemory(device as ptr, mem as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkFreeMemory" returns void
-extern function _bindMemory(device as ptr, buffer as ptr, mem as ptr, offset as u64) from "vulkan-1.dll" symbol "vkBindBufferMemory" returns i32
-extern function _mapMemory(device as ptr, mem as ptr, offset as u64, size as u64, flags as u32, address as bytes) from "vulkan-1.dll" symbol "vkMapMemory" returns i32
-extern function _unmapMemory(device as ptr, mem as ptr) from "vulkan-1.dll" symbol "vkUnmapMemory" returns void
-extern function _descriptorLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreateDescriptorSetLayout" returns i32
-extern function _destroyDescriptorLayout(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyDescriptorSetLayout" returns void
-extern function _descriptorPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreateDescriptorPool" returns i32
-extern function _destroyDescriptorPool(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyDescriptorPool" returns void
-extern function _allocateDescriptors(device as ptr, info as bytes, result as bytes) from "vulkan-1.dll" symbol "vkAllocateDescriptorSets" returns i32
-extern function _updateDescriptors(device as ptr, count as u32, writes as bytes, copyCount as u32, copies as ptr) from "vulkan-1.dll" symbol "vkUpdateDescriptorSets" returns void
-extern function _shader(device as ptr, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreateShaderModule" returns i32
-extern function _destroyShader(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyShaderModule" returns void
-extern function _pipelineLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreatePipelineLayout" returns i32
-extern function _destroyPipelineLayout(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyPipelineLayout" returns void
-extern function _computePipeline(device as ptr, cache as ptr, count as u32, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreateComputePipelines" returns i32
-extern function _destroyPipeline(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyPipeline" returns void
-extern function _commandPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "vulkan-1.dll" symbol "vkCreateCommandPool" returns i32
-extern function _destroyCommandPool(device as ptr, handle as ptr, allocator as ptr) from "vulkan-1.dll" symbol "vkDestroyCommandPool" returns void
-extern function _allocateCommand(device as ptr, info as bytes, result as bytes) from "vulkan-1.dll" symbol "vkAllocateCommandBuffers" returns i32
-extern function _beginCommand(command as ptr, info as bytes) from "vulkan-1.dll" symbol "vkBeginCommandBuffer" returns i32
-extern function _endCommand(command as ptr) from "vulkan-1.dll" symbol "vkEndCommandBuffer" returns i32
-extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr) from "vulkan-1.dll" symbol "vkCmdBindPipeline" returns void
-extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "vulkan-1.dll" symbol "vkCmdBindDescriptorSets" returns void
-extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "vulkan-1.dll" symbol "vkCmdPushConstants" returns void
-extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "vulkan-1.dll" symbol "vkCmdDispatch" returns void
-extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "vulkan-1.dll" symbol "vkCmdDispatchIndirect" returns void
-extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "vulkan-1.dll" symbol "vkCmdCopyBuffer" returns void
-extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "vulkan-1.dll" symbol "vkCmdFillBuffer" returns void
-extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "vulkan-1.dll" symbol "vkCmdPipelineBarrier" returns void
-extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "vulkan-1.dll" symbol "vkQueueSubmit" returns i32
-extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
+extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateInstance" returns i32
+extern function _destroyInstance(instance as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyInstance" returns void
+extern function _devices(instance as ptr, count as bytes, devices as bytes) from "MiniLLMDrivers.dll" symbol "vkEnumeratePhysicalDevices" returns i32
+extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "MiniLLMDrivers.dll" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
+extern function _properties(physical as ptr, props as bytes) from "MiniLLMDrivers.dll" symbol "vkGetPhysicalDeviceProperties" returns void
+extern function _properties2(physical as ptr, props as bytes) from "MiniLLMDrivers.dll" symbol "vkGetPhysicalDeviceProperties2" returns void
+extern function _features2(physical as ptr, features as bytes) from "MiniLLMDrivers.dll" symbol "vkGetPhysicalDeviceFeatures2" returns void
+extern function _memoryProperties(physical as ptr, props as bytes) from "MiniLLMDrivers.dll" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
+extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateDevice" returns i32
+extern function _destroyDevice(device as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyDevice" returns void
+extern function _deviceQueue(device as ptr, family as u32, index as u32, queue as bytes) from "MiniLLMDrivers.dll" symbol "vkGetDeviceQueue" returns void
+extern function _createBuffer(device as ptr, info as bytes, allocator as ptr, buffer as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateBuffer" returns i32
+extern function _destroyBuffer(device as ptr, buffer as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyBuffer" returns void
+extern function _bufferRequirements(device as ptr, buffer as ptr, req as bytes) from "MiniLLMDrivers.dll" symbol "vkGetBufferMemoryRequirements" returns void
+extern function _allocMemory(device as ptr, info as bytes, allocator as ptr, mem as bytes) from "MiniLLMDrivers.dll" symbol "vkAllocateMemory" returns i32
+extern function _freeMemory(device as ptr, mem as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkFreeMemory" returns void
+extern function _bindMemory(device as ptr, buffer as ptr, mem as ptr, offset as u64) from "MiniLLMDrivers.dll" symbol "vkBindBufferMemory" returns i32
+extern function _mapMemory(device as ptr, mem as ptr, offset as u64, size as u64, flags as u32, address as bytes) from "MiniLLMDrivers.dll" symbol "vkMapMemory" returns i32
+extern function _unmapMemory(device as ptr, mem as ptr) from "MiniLLMDrivers.dll" symbol "vkUnmapMemory" returns void
+extern function _descriptorLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateDescriptorSetLayout" returns i32
+extern function _destroyDescriptorLayout(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyDescriptorSetLayout" returns void
+extern function _descriptorPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateDescriptorPool" returns i32
+extern function _destroyDescriptorPool(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyDescriptorPool" returns void
+extern function _allocateDescriptors(device as ptr, info as bytes, result as bytes) from "MiniLLMDrivers.dll" symbol "vkAllocateDescriptorSets" returns i32
+extern function _updateDescriptors(device as ptr, count as u32, writes as bytes, copyCount as u32, copies as ptr) from "MiniLLMDrivers.dll" symbol "vkUpdateDescriptorSets" returns void
+extern function _shader(device as ptr, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateShaderModule" returns i32
+extern function _destroyShader(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyShaderModule" returns void
+extern function _pipelineLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreatePipelineLayout" returns i32
+extern function _destroyPipelineLayout(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyPipelineLayout" returns void
+extern function _computePipeline(device as ptr, cache as ptr, count as u32, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateComputePipelines" returns i32
+extern function _destroyPipeline(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyPipeline" returns void
+extern function _commandPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "MiniLLMDrivers.dll" symbol "vkCreateCommandPool" returns i32
+extern function _destroyCommandPool(device as ptr, handle as ptr, allocator as ptr) from "MiniLLMDrivers.dll" symbol "vkDestroyCommandPool" returns void
+extern function _allocateCommand(device as ptr, info as bytes, result as bytes) from "MiniLLMDrivers.dll" symbol "vkAllocateCommandBuffers" returns i32
+extern function _beginCommand(command as ptr, info as bytes) from "MiniLLMDrivers.dll" symbol "vkBeginCommandBuffer" returns i32
+extern function _endCommand(command as ptr) from "MiniLLMDrivers.dll" symbol "vkEndCommandBuffer" returns i32
+extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr) from "MiniLLMDrivers.dll" symbol "vkCmdBindPipeline" returns void
+extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "MiniLLMDrivers.dll" symbol "vkCmdBindDescriptorSets" returns void
+extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "MiniLLMDrivers.dll" symbol "vkCmdPushConstants" returns void
+extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "MiniLLMDrivers.dll" symbol "vkCmdDispatch" returns void
+extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "MiniLLMDrivers.dll" symbol "vkCmdDispatchIndirect" returns void
+extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "MiniLLMDrivers.dll" symbol "vkCmdCopyBuffer" returns void
+extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "MiniLLMDrivers.dll" symbol "vkCmdFillBuffer" returns void
+extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "MiniLLMDrivers.dll" symbol "vkCmdPipelineBarrier" returns void
+extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "MiniLLMDrivers.dll" symbol "vkQueueSubmit" returns i32
+extern function _wait(queue as ptr) from "MiniLLMDrivers.dll" symbol "vkQueueWaitIdle" returns i32
 extern function _copyMemory(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 #else
-extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "libvulkan.so.1" symbol "vkCreateInstance" returns i32
-extern function _destroyInstance(instance as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyInstance" returns void
-extern function _devices(instance as ptr, count as bytes, devices as bytes) from "libvulkan.so.1" symbol "vkEnumeratePhysicalDevices" returns i32
-extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
-extern function _properties(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceProperties" returns void
-extern function _properties2(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceProperties2" returns void
-extern function _features2(physical as ptr, features as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceFeatures2" returns void
-extern function _memoryProperties(physical as ptr, props as bytes) from "libvulkan.so.1" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
-extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "libvulkan.so.1" symbol "vkCreateDevice" returns i32
-extern function _destroyDevice(device as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyDevice" returns void
-extern function _deviceQueue(device as ptr, family as u32, index as u32, queue as bytes) from "libvulkan.so.1" symbol "vkGetDeviceQueue" returns void
-extern function _createBuffer(device as ptr, info as bytes, allocator as ptr, buffer as bytes) from "libvulkan.so.1" symbol "vkCreateBuffer" returns i32
-extern function _destroyBuffer(device as ptr, buffer as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyBuffer" returns void
-extern function _bufferRequirements(device as ptr, buffer as ptr, req as bytes) from "libvulkan.so.1" symbol "vkGetBufferMemoryRequirements" returns void
-extern function _allocMemory(device as ptr, info as bytes, allocator as ptr, mem as bytes) from "libvulkan.so.1" symbol "vkAllocateMemory" returns i32
-extern function _freeMemory(device as ptr, mem as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkFreeMemory" returns void
-extern function _bindMemory(device as ptr, buffer as ptr, mem as ptr, offset as u64) from "libvulkan.so.1" symbol "vkBindBufferMemory" returns i32
-extern function _mapMemory(device as ptr, mem as ptr, offset as u64, size as u64, flags as u32, address as bytes) from "libvulkan.so.1" symbol "vkMapMemory" returns i32
-extern function _unmapMemory(device as ptr, mem as ptr) from "libvulkan.so.1" symbol "vkUnmapMemory" returns void
-extern function _descriptorLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreateDescriptorSetLayout" returns i32
-extern function _destroyDescriptorLayout(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyDescriptorSetLayout" returns void
-extern function _descriptorPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreateDescriptorPool" returns i32
-extern function _destroyDescriptorPool(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyDescriptorPool" returns void
-extern function _allocateDescriptors(device as ptr, info as bytes, result as bytes) from "libvulkan.so.1" symbol "vkAllocateDescriptorSets" returns i32
-extern function _updateDescriptors(device as ptr, count as u32, writes as bytes, copyCount as u32, copies as ptr) from "libvulkan.so.1" symbol "vkUpdateDescriptorSets" returns void
-extern function _shader(device as ptr, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreateShaderModule" returns i32
-extern function _destroyShader(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyShaderModule" returns void
-extern function _pipelineLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreatePipelineLayout" returns i32
-extern function _destroyPipelineLayout(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyPipelineLayout" returns void
-extern function _computePipeline(device as ptr, cache as ptr, count as u32, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreateComputePipelines" returns i32
-extern function _destroyPipeline(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyPipeline" returns void
-extern function _commandPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "libvulkan.so.1" symbol "vkCreateCommandPool" returns i32
-extern function _destroyCommandPool(device as ptr, handle as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyCommandPool" returns void
-extern function _allocateCommand(device as ptr, info as bytes, result as bytes) from "libvulkan.so.1" symbol "vkAllocateCommandBuffers" returns i32
-extern function _beginCommand(command as ptr, info as bytes) from "libvulkan.so.1" symbol "vkBeginCommandBuffer" returns i32
-extern function _endCommand(command as ptr) from "libvulkan.so.1" symbol "vkEndCommandBuffer" returns i32
-extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr) from "libvulkan.so.1" symbol "vkCmdBindPipeline" returns void
-extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "libvulkan.so.1" symbol "vkCmdBindDescriptorSets" returns void
-extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "libvulkan.so.1" symbol "vkCmdPushConstants" returns void
-extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "libvulkan.so.1" symbol "vkCmdDispatch" returns void
-extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "libvulkan.so.1" symbol "vkCmdDispatchIndirect" returns void
-extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "libvulkan.so.1" symbol "vkCmdCopyBuffer" returns void
-extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "libvulkan.so.1" symbol "vkCmdFillBuffer" returns void
-extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "libvulkan.so.1" symbol "vkCmdPipelineBarrier" returns void
-extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "libvulkan.so.1" symbol "vkQueueSubmit" returns i32
-extern function _wait(queue as ptr) from "libvulkan.so.1" symbol "vkQueueWaitIdle" returns i32
+extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateInstance" returns i32
+extern function _destroyInstance(instance as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyInstance" returns void
+extern function _devices(instance as ptr, count as bytes, devices as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkEnumeratePhysicalDevices" returns i32
+extern function _queueFamilies(physical as ptr, count as bytes, props as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetPhysicalDeviceQueueFamilyProperties" returns void
+extern function _properties(physical as ptr, props as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetPhysicalDeviceProperties" returns void
+extern function _properties2(physical as ptr, props as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetPhysicalDeviceProperties2" returns void
+extern function _features2(physical as ptr, features as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetPhysicalDeviceFeatures2" returns void
+extern function _memoryProperties(physical as ptr, props as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetPhysicalDeviceMemoryProperties" returns void
+extern function _createDevice(physical as ptr, info as bytes, allocator as ptr, device as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateDevice" returns i32
+extern function _destroyDevice(device as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyDevice" returns void
+extern function _deviceQueue(device as ptr, family as u32, index as u32, queue as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetDeviceQueue" returns void
+extern function _createBuffer(device as ptr, info as bytes, allocator as ptr, buffer as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateBuffer" returns i32
+extern function _destroyBuffer(device as ptr, buffer as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyBuffer" returns void
+extern function _bufferRequirements(device as ptr, buffer as ptr, req as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkGetBufferMemoryRequirements" returns void
+extern function _allocMemory(device as ptr, info as bytes, allocator as ptr, mem as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkAllocateMemory" returns i32
+extern function _freeMemory(device as ptr, mem as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkFreeMemory" returns void
+extern function _bindMemory(device as ptr, buffer as ptr, mem as ptr, offset as u64) from "$ORIGIN/libminillm_drivers.so" symbol "vkBindBufferMemory" returns i32
+extern function _mapMemory(device as ptr, mem as ptr, offset as u64, size as u64, flags as u32, address as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkMapMemory" returns i32
+extern function _unmapMemory(device as ptr, mem as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkUnmapMemory" returns void
+extern function _descriptorLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateDescriptorSetLayout" returns i32
+extern function _destroyDescriptorLayout(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyDescriptorSetLayout" returns void
+extern function _descriptorPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateDescriptorPool" returns i32
+extern function _destroyDescriptorPool(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyDescriptorPool" returns void
+extern function _allocateDescriptors(device as ptr, info as bytes, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkAllocateDescriptorSets" returns i32
+extern function _updateDescriptors(device as ptr, count as u32, writes as bytes, copyCount as u32, copies as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkUpdateDescriptorSets" returns void
+extern function _shader(device as ptr, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateShaderModule" returns i32
+extern function _destroyShader(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyShaderModule" returns void
+extern function _pipelineLayout(device as ptr, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreatePipelineLayout" returns i32
+extern function _destroyPipelineLayout(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyPipelineLayout" returns void
+extern function _computePipeline(device as ptr, cache as ptr, count as u32, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateComputePipelines" returns i32
+extern function _destroyPipeline(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyPipeline" returns void
+extern function _commandPool(device as ptr, info as bytes, allocator as ptr, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCreateCommandPool" returns i32
+extern function _destroyCommandPool(device as ptr, handle as ptr, allocator as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkDestroyCommandPool" returns void
+extern function _allocateCommand(device as ptr, info as bytes, result as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkAllocateCommandBuffers" returns i32
+extern function _beginCommand(command as ptr, info as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkBeginCommandBuffer" returns i32
+extern function _endCommand(command as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkEndCommandBuffer" returns i32
+extern function _bindPipeline(command as ptr, bindPoint as u32, pipeline as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdBindPipeline" returns void
+extern function _bindSets(command as ptr, bindPoint as u32, layout as ptr, first as u32, count as u32, sets as bytes, n as u32, offsets as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdBindDescriptorSets" returns void
+extern function _push(command as ptr, layout as ptr, stages as u32, offset as u32, size as u32, values as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdPushConstants" returns void
+extern function _dispatch(command as ptr, x as u32, y as u32, z as u32) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdDispatch" returns void
+extern function _dispatchIndirect(command as ptr, buffer as ptr, offset as u64) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdDispatchIndirect" returns void
+extern function _copyBuffer(command as ptr, source as ptr, destination as ptr, count as u32, regions as bytes) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdCopyBuffer" returns void
+extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size as u64, value as u32) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdFillBuffer" returns void
+extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkCmdPipelineBarrier" returns void
+extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkQueueSubmit" returns i32
+extern function _wait(queue as ptr) from "$ORIGIN/libminillm_drivers.so" symbol "vkQueueWaitIdle" returns i32
 extern function _copyMemory(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
 #endif
 
@@ -174,6 +175,7 @@ struct Compute
   storageRange
   integrated
   streamed
+  backend = "vulkan"
 
   function close()
     if this.device != 0 then
@@ -383,21 +385,14 @@ function _freeJobs(compute, jobs)
   compute.jobs = active
 end function
 
-function _selectDevice(instance, allowSoftware)
+function _catalog(instance, allowSoftware)
   count = bytes(4)
   checked = _check(_devices(instance, count, void), "vkEnumeratePhysicalDevices")
   entries = raw.readU32LE(count, 0)
   if entries == 0 or entries > 128 then return error(VULKAN_ERROR, "no Vulkan device available") end if
   handles = bytes(entries * 8)
   checked = _check(_devices(instance, count, handles), "vkEnumeratePhysicalDevices")
-  requested = process.environment("MINILLM_GPU_DEVICE")
-  if requested is not void and requested != "" then
-    requested = toNumber(requested)
-    if typeof(requested) != "int" or requested < 0 then return error(VULKAN_ERROR, "MINILLM_GPU_DEVICE must be a non-negative integer") end if
-  else requested = -1 end if
-  selected = void
-  index = 0
-  highest = 0
+  found = []
   for i = 0 to raw.readU32LE(count, 0) - 1
     physical = _get(handles, i * 8)
     props = bytes(1024)
@@ -410,29 +405,48 @@ function _selectDevice(instance, allowSoftware)
     if limit < 1 or limit > 256 then continue end if
     families = bytes(limit * 24)
     _queueFamilies(physical, familyCount, families)
-    rank = 2
-    if kind == 4 then rank = 1 end if
-    if kind == 2 then rank = 3 end if // prefer discrete GPU
     for j = 0 to raw.readU32LE(familyCount, 0) - 1
       if (raw.readU32LE(families, j * 24) & 2) != 0 and raw.readU32LE(families, j * 24 + 4) > 0 then
         // VkPhysicalDeviceProperties.limits at 296, maxStorageBufferRange at 28.
-        candidate = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324), kind]
-        if requested == index then return candidate end if
-        index = index + 1
-        if rank > highest then
-          highest = rank
-          selected = candidate
+        memory = bytes(520)
+        _memoryProperties(physical, memory)
+        localBytes = 0
+        heaps = raw.readU32LE(memory, 260)
+        if heaps > 0 and heaps <= 16 then
+          for heap = 0 to heaps - 1
+            offset = 264 + heap * 16
+            if (raw.readU32LE(memory, offset + 8) & 1) != 0 then localBytes = localBytes + _get(memory, offset) end if
+          end for
         end if
+        candidate = [physical, j, raw.decodeUtf8Z(slice(props, 20, 256)), raw.readU32LE(props, 0), raw.readU32LE(props, 324), kind, localBytes]
+        found = found + [candidate]
         break
       end if
     end for
   end for
-  if requested >= 0 then return error(VULKAN_ERROR, "MINILLM_GPU_DEVICE does not identify a Vulkan device") end if
-  if selected is void then
+  if len(found) == 0 then
     if allowSoftware then return error(VULKAN_ERROR, "no Vulkan compute queue available") end if
     return error(VULKAN_ERROR, "no hardware Vulkan compute queue available")
   end if
-  return selected
+  return found
+end function
+
+function _selectDevice(instance, allowSoftware, ordinal)
+  found = _catalog(instance, allowSoftware)
+  if ordinal < 0 then
+    requested = process.environment("MINILLM_GPU_DEVICE")
+    if requested is not void and requested != "" then
+      ordinal = toNumber(requested)
+      if typeof(ordinal) != "int" or ordinal < 0 then return error(VULKAN_ERROR, "MINILLM_GPU_DEVICE must be a non-negative integer") end if
+    end if
+  end if
+  if ordinal >= len(found) then return error(VULKAN_ERROR, "Requested Vulkan device is unavailable") end if
+  if ordinal >= 0 then return found[ordinal] end if
+  best = found[0]
+  for each candidate in found
+    if (candidate[5] == 2 and best[5] != 2) or (best[5] == 4 and candidate[5] != 4) or (candidate[5] == best[5] and candidate[6] > best[6]) then best = candidate end if
+  end for
+  return best
 end function
 
 function _supportsSubgroup32(physical)
@@ -457,8 +471,8 @@ function _packedDotFeature(physical)
   if raw.readU32LE(feature, 16) != 0 then return feature end if
 end function
 
-function _openDevice(instance, allowSoftware, api)
-  selected = _selectDevice(instance, allowSoftware)
+function _openDevice(instance, allowSoftware, api, ordinal)
+  selected = _selectDevice(instance, allowSoftware, ordinal)
   physical = selected[0]
   family = selected[1]
   subgroup32 = api >= VULKAN_1_1 and selected[3] >= VULKAN_1_1 and _supportsSubgroup32(physical)
@@ -491,7 +505,8 @@ function _openDevice(instance, allowSoftware, api)
     subgroup32, not (dotFeature is void), selected[4], selected[5] == 1, map.HashMap.new())
 end function
 
-function open()
+function _instance()
+  ready = driverStatus.require(2, "Vulkan")
   slot = bytes(8)
   application = _structure(48, 0)
   info = _structure(64, 1)
@@ -510,9 +525,28 @@ function open()
     status = _createInstance(info, 0, slot)
   end if
   checked = _check(status, "vkCreateInstance")
-  instance = _get(slot, 0)
+  return [_get(slot, 0), api]
+end function
+
+function devices()
+  created = _instance()
+  instance = created[0]
+  found = try(_catalog(instance, process.environment("MLLM_VULKAN_ALLOW_SOFTWARE") == "1"))
+  _destroyInstance(instance, 0)
+  if typeof(found) == "error" then return found end if
+  result = []
+  for i = 0 to len(found) - 1
+    candidate = found[i]
+    result = result + [[i, candidate[2], candidate[6], candidate[5] == 2]]
+  end for
+  return result
+end function
+
+function open(ordinal = -1)
+  created = _instance()
+  instance = created[0]
   allowSoftware = process.environment("MLLM_VULKAN_ALLOW_SOFTWARE") == "1"
-  result = try(_openDevice(instance, allowSoftware, api))
+  result = try(_openDevice(instance, allowSoftware, created[1], ordinal))
   if typeof(result) == "error" then _destroyInstance(instance, 0) end if
   return result
 end function

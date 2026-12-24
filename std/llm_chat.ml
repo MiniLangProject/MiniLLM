@@ -720,7 +720,7 @@ struct Chat
       return _bad("remote inference is available on Windows")
 #endif
     end if
-    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend, progress))
+    model = try(llm.Model.open(settings.modelPath, settings.requireGpu, settings.gpuLayers, settings.backend, progress, settings.device, settings.projectorPath))
     if typeof(model) == "error" then return model end if
     profile = settings.chatProfile
     if profile == "auto" then
@@ -739,12 +739,6 @@ struct Chat
       end if
     end if
     if not supportsReasoning(profile, settings.reasoningMode) then model.close() return _bad("reasoning mode is incompatible with " + profile) end if
-    if len(settings.projectorPath) > 0 then
-      if progress is not void then progress.projector(0, 1) end if
-      attached = try(model.attachProjector(settings.projectorPath))
-      if typeof(attached) == "error" then model.close() return attached end if
-      if progress is not void then progress.projector(1, 1) end if
-    end if
     if progress is not void then progress.session(0, 1) end if
     session = try(model.newSessionWithOptions(settings.contextTokens, settings.batchTokens, settings.threads))
     if typeof(session) == "error" then
@@ -755,6 +749,25 @@ struct Chat
     if typeof(configured) == "error" then session.close() model.close() return configured end if
     if progress is not void then progress.session(1, 1) end if
     return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
+  end function
+
+  function selectDevice(backend, device = "", progress = void)
+    if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("Finish the current chat turn before switching devices") end if
+    if this.profile == "remote" then return _bad("Remote inference is controlled by its server") end if
+    if this.settings.backend == backend and this.settings.device == device then return this.model.execution() end if
+    settings = cfg.Settings.fromJson(this.settings.toJson())
+    settings.backend = backend
+    settings.device = device
+    settings.requireGpu = false
+    if settings.gpuLayers == 0 then settings.gpuLayers = -1 end if
+    replacement = try(Chat.open(settings, progress))
+    if typeof(replacement) == "error" then return replacement end if
+    this.session.close()
+    this.model.close()
+    this.session = replacement.session
+    this.model = replacement.model
+    this.settings = settings
+    return this.model.execution()
   end function
 
   function addTool(tool)

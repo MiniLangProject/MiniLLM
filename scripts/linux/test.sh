@@ -5,6 +5,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 compiler_root="${MINILANG_HOME:-$(dirname "$repo")/MiniLangCompilerML}"
 compiler="$compiler_root/build/mlc_linux_x64"
+if [[ ! -x "$compiler" ]]; then compiler="$compiler_root/mlc"; fi
 backend="${MLLM_BACKEND:-cpu}"
 
 if [[ $# != 0 && ( $# != 6 || "$backend" == cpu ) ]]; then
@@ -12,11 +13,13 @@ if [[ $# != 0 && ( $# != 6 || "$backend" == cpu ) ]]; then
   exit 2
 fi
 
-bash "$repo/scripts/linux/build.sh"
-output="$repo/build/linux-x64"
+MLLM_BACKEND="$backend" bash "$repo/scripts/linux/build.sh"
+output="$repo/build/linux-x64-$backend"
 options=(--no-object-pipeline --heap-reserve 24g)
-if [[ "$backend" != cpu ]]; then
-  output="$repo/build/linux-x64-$backend"
+if [[ "$backend" == all ]]; then
+  output="$repo/build/linux-x64"
+  options+=(-DMLLM_MINILANG_VULKAN=1 -DMLLM_MINILANG_CUDA=1 -DMLLM_MINILANG_OPENCL=1)
+elif [[ "$backend" != cpu ]]; then
   options+=("-DMLLM_MINILANG_${backend^^}=1")
 fi
 
@@ -24,7 +27,7 @@ run_test() {
   local test_name="$1"
   shift
   "$compiler" "$repo/tests/$test_name.ml" "$output/$test_name" \
-    -I "$repo/build/imports" --target linux-x64 "${options[@]}"
+    -I "$repo/build/linux-imports" --target linux-x64 "${options[@]}"
   "$output/$test_name" "$@"
 }
 
@@ -43,5 +46,10 @@ if [[ "$backend" == vulkan ]]; then
 fi
 if [[ -n "${MLLM_TEST_MODEL:-}" && "$backend" != cpu ]]; then
   run_test llm_native_smoke "$MLLM_TEST_MODEL"
+fi
+if [[ "$backend" == all && -n "${MLLM_TEST_MODEL:-}" ]]; then
+  devices=()
+  if [[ -n "${MLLM_TEST_DEVICES:-}" ]]; then read -r -a devices <<< "$MLLM_TEST_DEVICES"; fi
+  run_test runtime_devices_smoke "$MLLM_TEST_MODEL" "${devices[@]}"
 fi
 if [[ $# == 6 ]]; then run_test llm_media "$@"; fi

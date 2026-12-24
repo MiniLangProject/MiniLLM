@@ -6,8 +6,8 @@ param(
   [string]$App = 'All',
   [switch]$CpuOnly,
   [switch]$PortableCpu,
-  [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
-  [string]$Backend = 'Vulkan',
+  [ValidateSet('All', 'CPU', 'Vulkan', 'CUDA', 'OpenCL')]
+  [string]$Backend = 'All',
   [string]$NvrtcBin = '',
   [ValidatePattern('^compute_[0-9]+$')]
   [string]$CudaArchitecture = 'compute_52',
@@ -19,21 +19,16 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 . (Join-Path $PSScriptRoot 'compiler.ps1')
 $compilerRoot = Resolve-MiniLangCompilerRoot -Path $CompilerRoot
 $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
+if (!(Test-Path -LiteralPath $compiler)) { $compiler = Join-Path $compilerRoot 'mlc.exe' }
 if ($App -in @('All', 'Gui')) { $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot }
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
 $options = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
 if ($CpuOnly) { $Backend = 'CPU' }
-switch ($Backend) {
-  'CPU' {
-    $output = Join-Path $repo 'build/windows-x64-cpu'
-    $options += '-DMLLM_CPU_GUI=1'
-  }
-  'Vulkan' {
-    $options += '-DMLLM_MINILANG_VULKAN=1'
-  }
-  'CUDA' {
-    $output = Join-Path $repo 'build/windows-x64-cuda'
+if ($Backend -ne 'All') { $output = Join-Path $repo ('build/windows-x64-' + $Backend.ToLowerInvariant()) }
+if ($Backend -eq 'CPU') { $options += '-DMLLM_CPU_GUI=1' }
+if ($Backend -in @('Vulkan', 'All')) { $options += '-DMLLM_MINILANG_VULKAN=1' }
+if ($Backend -in @('CUDA', 'All')) {
     $options += '-DMLLM_MINILANG_CUDA=1'
     $tools = Join-Path $repo 'build/cuda-tools'
     [IO.Directory]::CreateDirectory($tools) | Out-Null
@@ -47,15 +42,14 @@ switch ($Backend) {
       & $nvrtcCompiler (Join-Path $repo 'kernels/decoder.cl') (Join-Path $imports 'std/llm_cuda_program.ml') $CudaArchitecture
       if ($LASTEXITCODE -ne 0) { throw 'CUDA kernel compilation failed. Set -NvrtcBin to the CUDA 12 NVRTC binary directory.' }
     } finally { $env:PATH = $previousPath }
-  }
-  'OpenCL' {
-    $output = Join-Path $repo 'build/windows-x64-opencl'
+}
+if ($Backend -in @('OpenCL', 'All')) {
     $options += '-DMLLM_MINILANG_OPENCL=1'
     $source = [IO.File]::ReadAllText((Join-Path $repo 'kernels/decoder.cl'))
     $literal = ConvertTo-Json -InputObject $source -Compress
     [IO.File]::WriteAllText((Join-Path $imports 'std/llm_device_source.ml'), "package std.llm_device_source`nfunction source() return $literal end function`n")
-  }
 }
+if ($Backend -ne 'CPU') { & (Join-Path $PSScriptRoot 'build-driver-bridge.ps1') -Output $output }
 $cpuKernels = Join-Path $PSScriptRoot 'build-cpu-kernels.ps1'
 if (!$PortableCpu -and (& $cpuKernels -Probe)) {
   & $cpuKernels -Output $output
@@ -64,6 +58,7 @@ if (!$PortableCpu -and (& $cpuKernels -Probe)) {
   Write-Host 'Using the portable MiniLang CPU decoder.'
 }
 [IO.Directory]::CreateDirectory($output) | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo 'VERSION') -Destination $output
 & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output $output
 if ($App -in @('All', 'Cli')) {
   & $compiler (Join-Path $repo 'apps/MiniLLCli.ml') (Join-Path $output 'MiniLLCli.exe') -I $imports --target windows-x64 @options

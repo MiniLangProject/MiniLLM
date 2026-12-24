@@ -16,7 +16,8 @@ function Resolve-MiniLangCompilerRoot {
     if ($Path -eq '') { $Path = $candidates[0] }
   }
   $resolved = [IO.Path]::GetFullPath($Path)
-  if (-not (Test-Path -LiteralPath (Join-Path $resolved 'build/mlc_win64.exe')) -or
+  if ((-not (Test-Path -LiteralPath (Join-Path $resolved 'build/mlc_win64.exe')) -and
+       -not (Test-Path -LiteralPath (Join-Path $resolved 'mlc.exe'))) -or
       -not (Test-Path -LiteralPath (Join-Path $resolved 'std/fs.ml'))) {
     throw "MiniLang-Compiler fehlt unter '$resolved'. Setze MINILANG_HOME oder -CompilerRoot."
   }
