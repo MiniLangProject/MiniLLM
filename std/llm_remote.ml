@@ -8,19 +8,19 @@ import std.process as process
 import std.string as str
 import std.time as clock
 
-extern function WinHttpOpen(agent as wstr, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" returns ptr
-extern function WinHttpConnect(session as ptr, server as wstr, port as u32, reserved as u32) from "winhttp.dll" returns ptr
-extern function WinHttpOpenRequest(connection as ptr, verb as wstr, objectName as wstr, version as ptr, referrer as ptr, acceptTypes as ptr, flags as u32) from "winhttp.dll" returns ptr
+extern function _openHttp(agent as bytes, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" symbol "WinHttpOpen" returns ptr
+extern function _connectHttp(session as ptr, server as bytes, port as u32, reserved as u32) from "winhttp.dll" symbol "WinHttpConnect" returns ptr
+extern function _openRequest(connection as ptr, verb as bytes, objectName as bytes, version as ptr, referrer as ptr, acceptTypes as ptr, flags as u32) from "winhttp.dll" symbol "WinHttpOpenRequest" returns ptr
 extern function WinHttpSetTimeouts(handle as ptr, resolveMs as i32, connectMs as i32, sendMs as i32, receiveMs as i32) from "winhttp.dll" returns bool
 extern function WinHttpSetOption(handle as ptr, option as u32, data as bytes, size as u32) from "winhttp.dll" returns bool
-extern function WinHttpAddRequestHeaders(request as ptr, headers as wstr, length as u32, modifiers as u32) from "winhttp.dll" returns bool
+extern function _addHeaders(request as ptr, headers as bytes, length as u32, modifiers as u32) from "winhttp.dll" symbol "WinHttpAddRequestHeaders" returns bool
 extern function WinHttpSendRequest(request as ptr, headers as ptr, headerLength as u32, optional as ptr, optionalLength as u32, totalLength as u32, context as u64) from "winhttp.dll" returns bool
 extern function WinHttpReceiveResponse(request as ptr, reserved as ptr) from "winhttp.dll" returns bool
 extern function WinHttpQueryHeaders(request as ptr, level as u32, name as ptr, buffer as bytes, length as bytes, index as ptr) from "winhttp.dll" returns bool
 extern function WinHttpQueryDataAvailable(request as ptr, available as bytes) from "winhttp.dll" returns bool
 extern function WinHttpReadData(request as ptr, buffer as bytes, capacity as u32, received as bytes) from "winhttp.dll" returns bool
 extern function WinHttpCloseHandle(handle as ptr) from "winhttp.dll" returns bool
-extern function WideCharToMultiByte(codePage as u32, flags as u32, text as wstr, textLength as i32, data as ptr, length as i32, defaultChar as ptr, usedDefault as ptr) from "kernel32.dll" returns i32
+extern function _toWide(codePage as u32, flags as u32, source as bytes, size as i32, target as bytes, capacity as i32) from "kernel32.dll" symbol "MultiByteToWideChar" returns i32
 
 extern function CryptProtectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
 extern function CryptUnprotectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
@@ -38,11 +38,47 @@ function _bad(message)
   return error(1790, message)
 end function
 
+// MiniLang 1.3.37 shares wstr conversion buffers across threads. Own the
+// UTF-16 storage until each synchronous WinHTTP call returns. A UTF-8 byte
+// contributes at most one UTF-16 code unit. Leave a final zero unit.
+function _httpText(text)
+  data = bytes(text)
+  if len(data) == 0 or raw.indexOf(data, bytes(1, 0), 0) >= 0 then return end if
+  wide = bytes(2 * (len(data) + 1), 0)
+  if _toWide(65001, 8, data, len(data), wide, len(data)) == 0 then return end if
+  return wide
+end function
+
+function WinHttpOpen(agent, accessType, proxy, bypass, flags)
+  name = _httpText(agent)
+  if typeof(name) != "bytes" then return 0 end if
+  return _openHttp(name, accessType, proxy, bypass, flags)
+end function
+
+function WinHttpConnect(session, server, port, reserved)
+  host = _httpText(server)
+  if typeof(host) != "bytes" then return 0 end if
+  return _connectHttp(session, host, port, reserved)
+end function
+
+function WinHttpOpenRequest(connection, verb, objectName, version, referrer, acceptTypes, flags)
+  method = _httpText(verb)
+  route = _httpText(objectName)
+  if typeof(method) != "bytes" or typeof(route) != "bytes" then return 0 end if
+  return _openRequest(connection, method, route, version, referrer, acceptTypes, flags)
+end function
+
+function WinHttpAddRequestHeaders(request, headers, length, modifiers)
+  fields = _httpText(headers)
+  if typeof(fields) != "bytes" then return false end if
+  if length != 0xFFFFFFFF and (length < 0 or length > len(fields) / 2 - 1) then return false end if
+  return _addHeaders(request, fields, length, modifiers)
+end function
+
+// MiniLang strings already hold UTF-8. DPAPI and WinHTTP take byte counts.
 function _utf8(text, limit)
-  size = WideCharToMultiByte(65001, 0, text, -1, 0, 0, 0, 0)
-  if size <= 1 or size > limit then return _bad("Ungültige Länge für UTF-8-Daten.") end if
-  data = bytes(size)
-  if WideCharToMultiByte(65001, 0, text, -1, nativeBytesPtr(data), size, 0, 0) != size then return _bad("Text konnte nicht als UTF-8 kodiert werden.") end if
+  data = bytes(text)
+  if len(data) == 0 or len(data) >= limit then return _bad("Ungültige Länge für UTF-8-Daten.") end if
   return data
 end function
 
@@ -70,7 +106,8 @@ function protectKey(key)
   data = try(_utf8(key, 2048))
   if typeof(data) == "error" then return data end if
   output = bytes(16)
-  if not CryptProtectData(_blob(data, len(data) - 1), 0, 0, 0, 0, DPAPI_NO_UI, output) then return _bad("Windows konnte den API-Schlüssel nicht verschlüsseln.") end if
+  if raw.indexOf(data, bytes(1, 0), 0) >= 0 then return _bad("Ungültiger API-Schlüssel.") end if
+  if not CryptProtectData(_blob(data, len(data)), 0, 0, 0, 0, DPAPI_NO_UI, output) then return _bad("Windows konnte den API-Schlüssel nicht verschlüsseln.") end if
   return raw.toHex(_takeBlob(output))
 end function
 
@@ -332,7 +369,7 @@ struct RemoteSession
     if key != "" then headers += "Authorization: Bearer " + key + "\r\n" end if
     if not WinHttpAddRequestHeaders(this.request, headers, 0xFFFFFFFF, 0x20000000) then return this._fail("Remote-Header konnten nicht gesetzt werden.") end if
     if threadStopRequested() then return this._fail("Generierung abgebrochen.") end if
-    if not WinHttpSendRequest(this.request, 0, 0, nativeBytesPtr(data), count - 1, count - 1, 0) or not WinHttpReceiveResponse(this.request, 0) then return this._fail("Remote-Anfrage fehlgeschlagen. Prüfe Adresse, Verbindung und Zeitlimit.") end if
+    if not WinHttpSendRequest(this.request, 0, 0, nativeBytesPtr(data), count, count, 0) or not WinHttpReceiveResponse(this.request, 0) then return this._fail("Remote-Anfrage fehlgeschlagen. Prüfe Adresse, Verbindung und Zeitlimit.") end if
     code = bytes(4)
     size = bytes(4)
     raw.writeU32LE(size, 0, 4)
