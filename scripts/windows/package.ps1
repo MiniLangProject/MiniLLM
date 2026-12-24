@@ -21,6 +21,8 @@ try {
   if (Test-Path -LiteralPath $cpuKernels) { Copy-Item -LiteralPath $cpuKernels -Destination $target }
   Copy-Item -LiteralPath $GuiPath -Destination (Join-Path $target 'MiniLLMGui.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'minillm_plugin_abi.dll') -Destination $target
+  Copy-Item -LiteralPath (Join-Path $bin 'MiniLLMDrivers.dll') -Destination $target
+  Copy-Item -LiteralPath (Join-Path $bin 'VERSION') -Destination $target
   $pluginTarget = Join-Path $target 'model-plugins'
   [IO.Directory]::CreateDirectory($pluginTarget) | Out-Null
   foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'model-plugins') -Filter '*.ml' -File) {
@@ -40,12 +42,12 @@ Or start MiniLLMGui.exe without a model and use the Downloads tab to fetch a
 public GGUF directly from Hugging Face.
 Downloaded models: %APPDATA%\MiniLLM\Models
 Saved app settings: %APPDATA%\MiniLLM\settings.json
-Install the Vulkan driver for your GPU before starting either application.
+Install a compatible GPU driver to use Vulkan, CUDA or OpenCL.
 For terminal chat, run:
   .\MiniLLCli.exe --model C:\path\to\model.gguf
 For image or audio input in the GUI, select a matching projector before loading the model.
 In the CLI, also pass --projector C:\path\to\mmproj.gguf.
-This GPU build also requires the system OpenCL loader.
+Run .\MiniLLCli.exe --devices to list the available devices.
 Local image and speech generation uses the GPU OpenCL driver and optional model files.
 Before downloading models, open PowerShell in this directory and run
   .\MiniLLCli.exe --check-generators

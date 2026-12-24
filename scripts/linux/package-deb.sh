@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the amd64 CPU CLI for Debian-based distributions.
+# Package the amd64 CLI for Debian-based distributions.
 set -euo pipefail
 umask 022
 
@@ -12,7 +12,7 @@ fi
 
 cli="$repo/build/linux-x64/MiniLLCli"
 if [[ ! -x "$cli" ]]; then
-  echo "Build the CPU CLI first with MLLM_BACKEND=cpu bash scripts/linux/build.sh." >&2
+  echo "Build the CLI first with bash scripts/linux/build.sh." >&2
   exit 1
 fi
 if ! LC_ALL=C readelf -h -- "$cli" | grep '^ *Machine:.*X86-64' >/dev/null; then
@@ -29,6 +29,7 @@ root="$stage/minillm"
 library="$root/usr/lib/minillm"
 install -Dm755 "$cli" "$library/minillm"
 install -Dm644 "$(dirname "$cli")/minillm_plugin_abi.so" "$library/minillm_plugin_abi.so"
+install -Dm644 "$(dirname "$cli")/libminillm_drivers.so" "$library/libminillm_drivers.so"
 for source in "$repo/model-plugins/"*.ml; do
   name="${source##*/}"
   image="minillm-model-${name%.ml}.so"
@@ -51,8 +52,8 @@ Depends: libc6 (>= 2.39)
 Recommends: libgdk-pixbuf-2.0-0, libsndfile1
 Homepage: https://github.com/MiniLangProject/MiniLLM
 Description: Native MiniLang CLI for local GGUF chat
- MiniLLM runs compatible GGUF language models on the CPU. Obtain model
- files separately and pass their path to minillm with --model.
+ MiniLLM runs compatible GGUF language models on CPUs and supported GPUs.
+ Obtain model files separately and pass their path to minillm with --model.
 EOF
 chmod 644 "$root/DEBIAN/control"
 

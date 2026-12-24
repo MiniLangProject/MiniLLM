@@ -1,4 +1,4 @@
-# Package the existing Windows Vulkan build with Inno Setup 6.
+# Package the existing Windows build with Inno Setup 6.
 [CmdletBinding()]
 param([string]$IsccPath = '')
 
@@ -10,13 +10,13 @@ if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
 }
 
 $binaries = Join-Path $repo 'build/windows-x64'
-$files = @('MiniLLMGui.exe', 'MiniLLCli.exe', 'minillm_plugin_abi.dll')
+$files = @('MiniLLMGui.exe', 'MiniLLCli.exe', 'minillm_plugin_abi.dll', 'MiniLLMDrivers.dll')
 foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'model-plugins') -Filter '*.ml' -File) {
   $files += "model-plugins/minillm-model-$($source.BaseName).dll"
 }
 foreach ($name in $files) {
   if (!(Test-Path -LiteralPath (Join-Path $binaries $name) -PathType Leaf)) {
-    throw "Missing $name. Run scripts/windows/build.ps1 -Backend Vulkan first."
+    throw "Missing $name. Run scripts/windows/build.ps1 first."
   }
 }
 

@@ -1022,14 +1022,14 @@ On Windows, run `MiniLLM-<version>-win-x64-setup.exe`. The installer adds
 the GUI to the Start menu and installs `MiniLLCli.exe` alongside it in
 `%LOCALAPPDATA%\Programs\MiniLLM`. It runs without administrator rights.
 Uninstall it from Windows Settings. App data under `%APPDATA%\MiniLLM`
-and downloaded model files are kept. This build uses Vulkan for GPU chat
-and also offers CPU mode. Local image and speech generation requires OpenCL.
+and downloaded model files are kept. The app can select CPU, Vulkan, CUDA or
+OpenCL at runtime. Local image and speech generation requires OpenCL.
 
 On Ubuntu 24.04 or another amd64 Debian-based distribution with glibc 2.39
-or newer, install the `.deb` and launch the CPU CLI.
+or newer, install the `.deb` and launch the CLI.
 
 ```bash
-sudo apt install ./minillm_1.0.0_amd64.deb
+sudo apt install ./minillm_1.1.0_amd64.deb
 minillm --help
 minillm --model /path/to/model.gguf --cpu
 ```
@@ -1040,7 +1040,7 @@ Set the MiniLang compiler location as described above. To build the Windows
 setup, install Inno Setup 6. The versioned setup uses the version from `VERSION`.
 
 ```powershell
-.\scripts\windows\build.ps1 -Backend Vulkan
+.\scripts\windows\build.ps1
 .\scripts\windows\build-installer.ps1
 ```
 
@@ -1048,22 +1048,18 @@ To build the Linux `.deb`, use an amd64 Linux environment with `dpkg-deb`
 and `readelf`.
 
 ```bash
-MLLM_BACKEND=cpu bash scripts/linux/build.sh
+bash scripts/linux/build.sh
 bash scripts/linux/package-deb.sh
 ```
 
-The existing portable package commands use binaries built with the selected
-backend.
+The portable package commands use the unified build by default.
 
 ```powershell
 .\scripts\windows\package.ps1
 ```
 
 ```bash
-bash scripts/linux/package.sh                 # CPU build
-MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan build
-MLLM_BACKEND=cuda bash scripts/linux/package.sh    # CUDA build
-MLLM_BACKEND=opencl bash scripts/linux/package.sh  # OpenCL build
+bash scripts/linux/package.sh
 ```
 
 Packages under `build/packages/` contain the programs and the MiniLLM license.
