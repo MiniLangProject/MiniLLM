@@ -33,11 +33,11 @@ if ($CheckGenerators) {
   if (!$Prompt -or !$OutputPath) { throw 'Use -Generate with -Prompt and -OutputPath.' }
   $ChatOptions = @('--generate', $Generate, '--prompt', $Prompt, '--output', [IO.Path]::GetFullPath($OutputPath)) + $ChatOptions
 }
-$mediaMode = $ChatOptions -and $ChatOptions[0] -in @('--generate', '--list-generators', '--check-generators')
-if ($mediaMode -and ($ModelPath -or $ProjectorPath -or $SettingsPath -or $DemoTools)) {
-  throw 'Generator mode cannot be combined with a chat model, projector, chat settings or demo tools.'
+$standaloneMode = $ChatOptions -and $ChatOptions[0] -in @('--generate', '--list-generators', '--check-generators', '--devices', '--list-models', '--help')
+if ($standaloneMode -and ($ModelPath -or $ProjectorPath -or $SettingsPath -or $DemoTools)) {
+  throw 'This command cannot be combined with a chat model, projector, chat settings or demo tools.'
 }
-if (!$mediaMode -and $ModelPath -eq '' -and $SettingsPath -eq '') {
+if (!$standaloneMode -and $ModelPath -eq '' -and $SettingsPath -eq '') {
   & (Join-Path $PSScriptRoot 'setup.ps1') -DownloadTestModel
   $ModelPath = Join-Path $repo 'build/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
 } elseif ($ModelPath -eq '' -and $usingExampleSettings) {
@@ -53,7 +53,7 @@ if ($SettingsPath -ne '') { $arguments += @('--settings', [IO.Path]::GetFullPath
 if ($ModelPath -ne '') { $arguments += @('--model', [IO.Path]::GetFullPath($ModelPath)) }
 if ($ProjectorPath -ne '') { $arguments += @('--projector', [IO.Path]::GetFullPath($ProjectorPath)) }
 if ($DemoTools) { $arguments += '--demo-tools' }
-if ($CpuOnly -and !$mediaMode) { $arguments += '--cpu' }
+if ($CpuOnly -and !$standaloneMode) { $arguments += '--cpu' }
 if ($ChatOptions) { $arguments += $ChatOptions }
 Push-Location $repo
 try {
