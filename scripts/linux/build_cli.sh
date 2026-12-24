@@ -27,7 +27,6 @@ case "$backend" in
   *) echo "MLLM_BACKEND must be all, cpu, vulkan, cuda or opencl." >&2; exit 1 ;;
 esac
 mkdir -p "$imports" "$output"
-cp "$repo/VERSION" "$output/"
 cp -R "$compiler_root/std/." "$imports/"
 cp "$repo/std/"*.ml "$imports/"
 awk '
@@ -67,4 +66,5 @@ fi
 bash "$repo/scripts/linux/build-model-plugins.sh" "$compiler" "$import_root" "$output"
 "$compiler" "$repo/apps/MiniLLCli.ml" "$output/MiniLLCli" \
   -I "$import_root" --target linux-x64 "${options[@]}"
+cp "$repo/VERSION" "$output/"
 echo "Wrote: $output/MiniLLCli"

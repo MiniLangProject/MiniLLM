@@ -59,7 +59,6 @@ if (!$PortableCpu -and (& $cpuKernels -Probe)) {
   Write-Host 'Using the portable MiniLang CPU decoder.'
 }
 [IO.Directory]::CreateDirectory($output) | Out-Null
-Copy-Item -LiteralPath (Join-Path $repo 'VERSION') -Destination $output
 & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output $output
 if ($App -in @('All', 'Cli')) {
   & $compiler (Join-Path $repo 'apps/MiniLLCli.ml') (Join-Path $output 'MiniLLCli.exe') -I $imports --target windows-x64 @options
@@ -69,3 +68,4 @@ if ($App -in @('All', 'Gui')) {
   Build-MiniLLMGui -RepositoryRoot $repo -Compiler $compiler -Imports $imports -MiniGuiRoot $MiniGuiRoot `
     -Executable (Join-Path $output 'MiniLLMGui.exe') -Options $options
 }
+Copy-Item -LiteralPath (Join-Path $repo 'VERSION') -Destination $output
