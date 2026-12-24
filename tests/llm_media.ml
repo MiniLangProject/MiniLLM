@@ -20,6 +20,10 @@ function main(args)
   if typeof(visualChat) == "error" then return visualChat end if
   if not visualChat.model.supportsVision() or visualChat.model.supportsAudio() then return error(1785, "wrong Qwen3.5 media capabilities") end if
   if visualChat.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1785, "vision decoder did not select the GPU graph") end if
+  visualChat.session.configure(1, [])
+  timedOut = try(visualChat.beginMediaStream("What color is the square?", args[2]))
+  if typeof(timedOut) != "error" or visualChat.session.stats().finishReason != "timeout" then return error(1785, "vision prompt preparation exceeded its deadline") end if
+  visualChat.session.configure(0, [])
   agent = chat.Agent.create(visualChat)
   seen = try(agent.runMedia("What color is the square? Answer with one word.", args[2]))
   if typeof(seen) == "error" then return seen end if
@@ -37,6 +41,10 @@ function main(args)
   if audioChat.session.executionBackend() != backends.availableGpu() + "-graph" then return error(1785, "ASR decoder did not select the GPU graph") end if
   projector = audioChat.model.handle.projector
   if projector.frontend is void or projector.encoder is void then return error(1785, "Qwen3-ASR audio projector did not select both GPU graphs") end if
+  audioChat.session.configure(1, [])
+  timedOut = try(audioChat.beginMediaStream("Transcribe this audio.", args[5]))
+  if typeof(timedOut) != "error" or audioChat.session.stats().finishReason != "timeout" then return error(1785, "audio prompt preparation exceeded its deadline") end if
+  audioChat.session.configure(0, [])
   transcript = try(audioChat.sendMedia("Transcribe this audio.", args[5]))
   if typeof(transcript) == "error" then return transcript end if
   if not strings.contains(strings.toLowerAscii(transcript.text), "hallo welt") then return error(1785, "audio transcript missed expected phrase") end if

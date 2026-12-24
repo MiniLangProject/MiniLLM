@@ -3,7 +3,7 @@
 // short-convolutions (B*x -> conv -> C*conv -> out_proj, without activation)
 // and grouped-query attention with per-head RMS norms on queries and keys.
 // The convolution ring buffer makes the decoder recurrent, so the engine
-// checkpoints it; execution stays on the CPU reference path.
+// checkpoints it. Matrix projections can be offloaded to the selected GPU.
 package std.llm_lfm2_cpu
 
 import std.array as arrays
@@ -65,6 +65,21 @@ struct Lfm2Model
   embedding
   finalNorm
   output
+
+  function upload(compute, gpuLayers, progress = void)
+    start = math.max(0, len(this.layers) - gpuLayers)
+    if gpuLayers < 0 then start = 0 end if
+    total = len(this.layers) - start + 1
+    for i = start to len(this.layers) - 1
+      for each weights in this.layers[i].projections()
+        uploaded = weights.upload(compute, false)
+      end for
+      if progress is not void then progress.upload(i - start + 1, total) end if
+    end for
+    if start == 0 then uploaded = this.output.upload(compute, true) end if
+    if progress is not void then progress.upload(total, total) end if
+    return true
+  end function
 
   function newSession(context)
     if typeof(context) != "int" or context < 1 or context > this.contextLimit then

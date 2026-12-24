@@ -12,6 +12,8 @@ import std.string as str
 import std.string_builder as sb
 import std.ds.list as list
 import std.fs as fs
+import std.io.file as files
+import std.uuid as uuid
 import std.math as math
 import std.time as clock
 
@@ -283,6 +285,8 @@ struct Message
   mediaPaths
   displayContent
   filePaths
+  remoteCalls = ""
+  remoteCallId = ""
 end struct
 
 struct Parameter
@@ -306,6 +310,7 @@ end struct
 struct ToolCall
   name
   arguments
+  remoteId = ""
 
   function get(name)
     if len(this.arguments) > 0 then
@@ -409,6 +414,7 @@ function _safeContent(value)
   if typeof(value) != "string" then return false end if
   if str.contains(value, "<|im_start|>") or str.contains(value, "<|im_end|>") then return false end if
   if str.contains(value, "<|start_header_id|>") or str.contains(value, "<|end_header_id|>") or str.contains(value, "<|eot_id|>") or str.contains(value, "<|begin_of_text|>") then return false end if
+  if str.contains(value, "<|header_start|>") or str.contains(value, "<|header_end|>") or str.contains(value, "<|eot|>") then return false end if
   return true
 end function
 
@@ -418,36 +424,17 @@ function _safeToolResult(value)
   return true
 end function
 
-function _quote(value)
-  result = sb.StringBuilder.new()
-  result.appendString("\"")
-  if len(value) > 0 then
-  for i = 0 to len(value) - 1
-    ch = value[i]
-    if ch == "\"" then result.appendString("\\\"")
-    else if ch == "\\" then result.appendString("\\\\")
-    else if ch == "\n" then result.appendString("\\n")
-    else if ch == "\r" then result.appendString("\\r")
-    else if ch == "\t" then result.appendString("\\t")
-    else result.appendString(ch)
-    end if
-  end for
-  end if
-  result.appendString("\"")
-  return result.toString()
-end function
-
 function _toolSchema(tool)
-  output = "{\"type\":\"function\",\"function\":{\"name\":" + _quote(tool.name) + ",\"description\":" + _quote(tool.description) + ",\"parameters\":{\"type\":\"object\",\"properties\":{"
+  output = "{\"type\":\"function\",\"function\":{\"name\":" + json.quote(tool.name) + ",\"description\":" + json.quote(tool.description) + ",\"parameters\":{\"type\":\"object\",\"properties\":{"
   required = ""
   if len(tool.parameters) > 0 then
     for i = 0 to len(tool.parameters) - 1
       p = tool.parameters[i]
       if i > 0 then output = output + "," end if
-      output = output + _quote(p.name) + ":{\"type\":" + _quote(_parameterType(p)) + ",\"description\":" + _quote(p.description) + "}"
+      output = output + json.quote(p.name) + ":{\"type\":" + json.quote(_parameterType(p)) + ",\"description\":" + json.quote(p.description) + "}"
       if p.required then
         if len(required) > 0 then required = required + "," end if
-        required = required + _quote(p.name)
+        required = required + json.quote(p.name)
       end if
     end for
   end if
@@ -469,18 +456,18 @@ function _toolSystem(tools, systemPrompt, profile)
   if profile == "qwen25" then
     for i = 0 to len(tools) - 1
       tool = tools[i]
-      prompt = prompt + "\nWhen asked to use " + tool.name + ", emit the entire JSON call exactly in this shape: <tool_call>{\"name\":" + _quote(tool.name) + ",\"arguments\":{"
+      prompt = prompt + "\nWhen asked to use " + tool.name + ", emit the entire JSON call exactly in this shape: <tool_call>{\"name\":" + json.quote(tool.name) + ",\"arguments\":{"
       if len(tool.parameters) > 0 then
         for j = 0 to len(tool.parameters) - 1
           if j > 0 then prompt = prompt + "," end if
-          prompt = prompt + _quote(tool.parameters[j].name) + ":\"VALUE\""
+          prompt = prompt + json.quote(tool.parameters[j].name) + ":\"VALUE\""
         end for
       end if
       prompt = prompt + "}}</tool_call>. Replace VALUE with actual arguments. After receiving the tool result, use it in the final answer."
     end for
     prompt = prompt + "\nIf a <tool_response> is already present after your call, do not call a tool again for this request. The tool response is authoritative: answer with its returned value."
   end if
-  if profile == "llama3" or profile == "chatml" then
+  if profile == "llama3" or profile == "llama4" or profile == "chatml" then
     prompt = prompt + "\n\nNever answer with only the function name. To call a tool, emit the complete tag structure. Replace every VALUE with an actual argument."
     for i = 0 to len(tools) - 1
       tool = tools[i]
@@ -579,45 +566,61 @@ struct SavedHistory
 
   function save(path)
     if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
-    output = "{\"version\":1,\"modelPath\":" + json.quote(this.modelPath) + ",\"profile\":" + json.quote(this.profile) + ",\"summary\":" + json.quote(this.summary) + ",\"messages\":["
+    output = sb.StringBuilder.new()
+    output.appendString("{\"version\":1,\"modelPath\":" + json.quote(this.modelPath) + ",\"profile\":" + json.quote(this.profile) + ",\"summary\":" + json.quote(this.summary) + ",\"messages\":[")
     if len(this.messages) > 0 then
       for i = 0 to len(this.messages) - 1
-        if i > 0 then output = output + "," end if
+        if i > 0 then output.appendString(",") end if
         message = this.messages[i]
-        output = output + "{\"role\":" + json.quote(message.role) + ",\"content\":" + json.quote(message.content) + ",\"mediaPaths\":["
-        if len(message.mediaPaths) > 0 then
-          for j = 0 to len(message.mediaPaths) - 1
-            if j > 0 then output = output + "," end if
-            output = output + json.quote(message.mediaPaths[j])
-          end for
+        output.appendString("{\"role\":" + json.quote(message.role) + ",\"content\":" + json.quote(message.content) + ",\"mediaPaths\":")
+        output.appendString(_encodePaths(message.mediaPaths))
+        if message.role == "user" and message.displayContent != message.content then
+          output.appendString(",\"displayContent\":" + json.quote(message.displayContent))
         end if
-        output = output + "]"
-        if message.role == "user" and message.displayContent != message.content then output = output + ",\"displayContent\":" + json.quote(message.displayContent) end if
-        if len(message.filePaths) > 0 then
-          output = output + ",\"filePaths\":["
-          for j = 0 to len(message.filePaths) - 1
-            if j > 0 then output = output + "," end if
-            output = output + json.quote(message.filePaths[j])
-          end for
-          output = output + "]"
-        end if
-        output = output + "}"
+        if len(message.filePaths) > 0 then output.appendString(",\"filePaths\":" + _encodePaths(message.filePaths)) end if
+        if message.remoteCalls != "" then output.appendString(",\"remoteCalls\":" + json.quote(message.remoteCalls)) end if
+        if message.remoteCallId != "" then output.appendString(",\"remoteCallId\":" + json.quote(message.remoteCallId)) end if
+        output.appendString("}")
+        if output.len() > 10000000 then return _bad("chat exceeds 10 MB") end if
       end for
     end if
-    output = output + "]}"
-    if len(output) > 10000000 then return _bad("chat exceeds 10 MB") end if
-    tempPath = path + ".tmp"
-    written = try(fs.writeAllText(tempPath, output))
-    if typeof(written) == "error" then return written end if
-    return fs.moveFile(tempPath, path, true)
+    output.appendString("]}")
+    if output.len() > 10000000 then return _bad("chat exceeds 10 MB") end if
+    id = uuid.v4()
+    temporary = path + ".minillm-" + id + ".tmp"
+    file = files.createNew(temporary)
+    content = bytes(output.toString())
+    written = try(file.writeAt(0, content, 0, len(content)))
+    if typeof(written) != "error" then written = try(file.flush()) end if
+    closed = try(file.close())
+    if typeof(written) == "error" or typeof(closed) == "error" then
+      fs.delete(temporary)
+      if typeof(written) == "error" then return written end if
+      return closed
+    end if
+    moved = try(files.atomicMove(temporary, path, true))
+    if typeof(moved) == "error" then fs.delete(temporary) end if
+    return moved
   end function
 end struct
 
+function _encodePaths(paths)
+  output = sb.StringBuilder.new()
+  output.appendString("[")
+  if len(paths) > 0 then
+    for i = 0 to len(paths) - 1
+      if i > 0 then output.appendString(",") end if
+      output.appendString(json.quote(paths[i]))
+    end for
+  end if
+  output.appendString("]")
+  return output.toString()
+end function
+
 function readHistory(path)
   if typeof(path) != "string" or len(path) == 0 then return _bad("invalid chat path") end if
-  source = try(fs.readAllText(path))
+  source = try(files.readAllText(path, 10000000))
   if typeof(source) == "error" then return source end if
-  if len(source) > 10000000 then return _bad("chat file exceeds 10 MB") end if
   root = try(json.parse(source))
   if typeof(root) == "error" or root.kind != "object" then return _bad("invalid chat file") end if
   version = json.get(root, "version")
@@ -626,7 +629,7 @@ function readHistory(path)
   summary = json.get(root, "summary")
   entries = json.get(root, "messages")
   if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or profile is void or profile.kind != "string" or summary is void or summary.kind != "string" or len(summary.stringValue) > 16000 or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
-  restored = []
+  restored = list.List.withCapacity(len(entries.arrayItems))
   if len(entries.arrayItems) > 0 then
     for i = 0 to len(entries.arrayItems) - 1
       item = entries.arrayItems[i]
@@ -661,11 +664,30 @@ function readHistory(path)
           end for
         end if
       end if
-      restored = restored + [Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)]
+      message = Message(role.stringValue, content.stringValue, mediaPaths, visible, filePaths)
+      calls = json.get(item, "remoteCalls")
+      callId = json.get(item, "remoteCallId")
+      if calls is not void then
+        if role.stringValue != "assistant" or calls.kind != "string" then return _bad("invalid saved tool calls") end if
+        message.remoteCalls = calls.stringValue
+      end if
+      if callId is not void then
+        if role.stringValue != "tool" or callId.kind != "string" then return _bad("invalid saved tool result") end if
+        message.remoteCallId = callId.stringValue
+      end if
+      restored.add(message)
     end for
   end if
-  return SavedHistory(modelPath.stringValue, profile.stringValue, summary.stringValue, restored)
+  return SavedHistory(modelPath.stringValue, profile.stringValue, summary.stringValue, restored.toArray())
 end function
+
+struct ChatCheckpoint
+  messages
+  count
+  summary
+  pendingCalls
+  pendingIndex
+end struct
 
 struct Chat
   model
@@ -679,6 +701,7 @@ struct Chat
   streaming
   streamVisible
   streamAnswer
+  streamCheckpoint
   summary
   closed
 
@@ -692,7 +715,7 @@ struct Chat
       if typeof(target) == "error" then return target end if
       session = remote.RemoteSession.create()
       configured = session.configure(settings.timeoutMs, settings.stopSequences)
-      return Chat(remote.RemoteModel("Remote"), session, settings, "remote", list.List.new(), list.List.new(), [], 0, false, 0, void, "", false)
+      return Chat(remote.RemoteModel("Remote"), session, settings, "remote", list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
 #else
       return _bad("remote inference is available on Windows")
 #endif
@@ -708,6 +731,7 @@ struct Chat
       else if model.handle.loader.architecture == "qwen3" and str.contains(template, "enable_thinking") then profile = "qwen3"
       else if str.contains(template, "<asr_text>") then profile = "qwen3asr"
       else if str.contains(template, "<|start_header_id|>") then profile = "llama3"
+      else if str.contains(template, "<|header_start|>") then profile = "llama4"
       else if str.contains(template, "<function=") then profile = "qwen35"
       else if str.contains(template, "<tool_call>") then profile = "qwen25"
       else if str.contains(template, "<|im_start|>") then profile = "chatml"
@@ -730,12 +754,12 @@ struct Chat
     configured = try(session.configure(settings.timeoutMs, settings.stopSequences))
     if typeof(configured) == "error" then session.close() model.close() return configured end if
     if progress is not void then progress.session(1, 1) end if
-    return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, "", false)
+    return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
   end function
 
   function addTool(tool)
     if this.closed then return _bad("chat is closed") end if
-    if this.profile == "qwen3asr" or this.profile == "remote" then return _bad("this profile does not support local tools") end if
+    if this.profile == "qwen3asr" then return _bad("this profile does not support local tools") end if
     if tool is not Tool then return _bad("expected Tool") end if
     if this.tools.len() > 0 then
       for i = 0 to this.tools.len() - 1
@@ -753,8 +777,23 @@ struct Chat
     this.pendingCalls = []
     this.pendingIndex = 0
     this.streamAnswer = void
+    this.streamCheckpoint = void
     this.summary = ""
     return true
+  end function
+
+  function checkpoint()
+    return ChatCheckpoint(this.messages, this.messages.len(), this.summary, this.pendingCalls, this.pendingIndex)
+  end function
+
+  function rollback(checkpoint)
+    this.messages = checkpoint.messages
+    while this.messages.len() > checkpoint.count
+      this.messages.pop()
+    end while
+    this.summary = checkpoint.summary
+    this.pendingCalls = checkpoint.pendingCalls
+    this.pendingIndex = checkpoint.pendingIndex
   end function
 
   function send(text)
@@ -775,9 +814,10 @@ struct Chat
       end for
     end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls before the next user message") end if
+    before = this.checkpoint()
     this.messages.add(Message("user", text, paths, text, []))
     answer = try(this.continueChat())
-    if typeof(answer) == "error" and this.profile != "remote" then this.messages.pop() end if
+    if typeof(answer) == "error" then this.rollback(before) end if
     return answer
   end function
 
@@ -787,25 +827,26 @@ struct Chat
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls before continuing") end if
     if this.profile == "remote" then
       started = try(this.beginContinueStream())
-      if typeof(started) == "error" then this.messages.pop() return started end if
+      if typeof(started) == "error" then return started end if
       while true
         piece = try(this.nextPiece())
         if typeof(piece) == "error" then return piece end if
         if piece is void then return this.streamResponse() end if
       end while
     end if
+    before = this.checkpoint()
     raw = ""
     while true
       loaded = try(this.prepareMedia())
-      if typeof(loaded) == "error" then return loaded end if
+      if typeof(loaded) == "error" then this.rollback(before) return loaded end if
       prompt = try(this.formatPrompt())
-      if typeof(prompt) == "error" then return prompt end if
+      if typeof(prompt) == "error" then this.rollback(before) return prompt end if
       raw = try(this.session.generateWithOptions(prompt, this.settings.maxTokens, this.settings.temperature, this.settings.topK, this.settings.topP, this.settings.seed, this.settings.repeatPenalty))
       if typeof(raw) != "error" then break end if
-      if this.settings.contextOverflow == "error" or not str.contains(raw.message, "exceed the session context") or not this.trimOldestTurn() then return raw end if
+      if this.settings.contextOverflow == "error" or not str.contains(raw.message, "exceed the session context") or not this.trimOldestTurn() then this.rollback(before) return raw end if
     end while
     calls = try(_calls(raw, this.profile))
-    if typeof(calls) == "error" then return calls end if
+    if typeof(calls) == "error" then this.rollback(before) return calls end if
     this.rememberAssistant(raw, calls)
     this.pendingCalls = calls
     this.pendingIndex = 0
@@ -826,6 +867,9 @@ struct Chat
         old = old + message.role + ": " + message.content + "\n"
       end for
       summaryPrompt = "Summarize durable facts and decisions from this conversation compactly. Do not invent facts.\nPrevious summary:\n" + this.summary + "\nConversation:\n" + old + "\nSummary:"
+      // The summary prompt has no attachment markers. prepareMedia reloads the
+      // retained turn's attachments before the next generation attempt.
+      this.session.clearMedia()
       brief = try(this.session.generateWithOptions(summaryPrompt, 128, 0.0, 40, 0.95, 0, 1.0))
       if typeof(brief) == "error" then return false end if
       this.summary = str.trim(brief)
@@ -833,9 +877,12 @@ struct Chat
       if summaryLimit > this.settings.contextTokens then summaryLimit = this.settings.contextTokens end if
       if len(this.summary) > summaryLimit then this.summary = str.substr(this.summary, 0, summaryLimit) end if
     end if
-    for i = 1 to nextUser
-      this.messages.removeAt(0)
+    // Keep the original list available to checkpoints until the turn commits.
+    retained = list.List.withCapacity(this.messages.len() - nextUser)
+    for i = nextUser to this.messages.len() - 1
+      retained.add(this.messages.get(i))
     end for
+    this.messages = retained
     return true
   end function
 
@@ -868,10 +915,12 @@ struct Chat
       end for
     end if
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls first") end if
+    before = this.checkpoint()
     this.messages.add(Message("user", text, paths, displayContent, filePaths))
     this.streamAnswer = void
     started = try(this.beginContinueStream())
-    if typeof(started) == "error" then this.messages.pop() end if
+    if typeof(started) == "error" then this.rollback(before)
+    else this.streamCheckpoint = before end if
     return started
   end function
 
@@ -881,22 +930,31 @@ struct Chat
     if this.pendingIndex < len(this.pendingCalls) then return _bad("complete pending tool calls first") end if
     this.streamAnswer = void
     this.streamVisible = 0
+    before = this.checkpoint()
     if this.profile == "remote" then
-      started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary))
-      if typeof(started) == "error" then return started end if
+      schemas = []
+      for each tool in this.tools.toArray()
+        schema = try(json.parse(_toolSchema(tool)))
+        if typeof(schema) == "error" then return schema end if
+        schemas = schemas + [schema]
+      end for
+      started = try(this.session.begin(this.settings, this.messages.toArray(), this.summary, schemas))
+      if typeof(started) == "error" then this.rollback(before) return started end if
       this.streaming = true
+      this.streamCheckpoint = before
       return true
     end if
     while true
       loaded = try(this.prepareMedia())
-      if typeof(loaded) == "error" then return loaded end if
+      if typeof(loaded) == "error" then this.rollback(before) return loaded end if
       prompt = try(this.formatPrompt())
-      if typeof(prompt) == "error" then return prompt end if
+      if typeof(prompt) == "error" then this.rollback(before) return prompt end if
       started = try(this.session.beginWithOptions(prompt, this.settings.maxTokens, this.settings.temperature, this.settings.topK, this.settings.topP, this.settings.seed, this.settings.repeatPenalty))
       if typeof(started) != "error" then break end if
-      if this.settings.contextOverflow == "error" or not str.contains(started.message, "exceed the session context") or not this.trimOldestTurn() then return started end if
+      if this.settings.contextOverflow == "error" or not str.contains(started.message, "exceed the session context") or not this.trimOldestTurn() then this.rollback(before) return started end if
     end while
     this.streaming = true
+    this.streamCheckpoint = before
     return true
   end function
 
@@ -905,12 +963,12 @@ struct Chat
     while true
       piece = try(this.session.nextPiece())
       if typeof(piece) == "error" then
-        this.streaming = false
-        this.messages.pop()
+        this.cancelStream()
         return piece
       end if
       if this.profile == "harmony" then
-        raw = this.session.resultText()
+        raw = try(this.session.resultText())
+        if typeof(raw) == "error" then this.cancelStream() return raw end if
         bounds = _harmonyVisible(raw, piece is void)
         if bounds[1] > bounds[0] then
           start = math.max(this.streamVisible, bounds[0])
@@ -922,19 +980,34 @@ struct Chat
       else if piece is not void then return piece end if
       if piece is void then break end if
     end while
-    this.streaming = false
-    stats = this.session.stats()
+    stats = try(this.session.stats())
+    if typeof(stats) == "error" then this.cancelStream() return stats end if
     if stats.finishReason == "timeout" or stats.finishReason == "cancel" then
-      this.messages.pop()
+      this.cancelStream()
       if stats.finishReason == "timeout" then return _bad("generation timed out") end if
       return _bad("generation cancelled")
     end if
-    raw = this.session.resultText()
+    raw = try(this.session.resultText())
+    if typeof(raw) == "error" then this.cancelStream() return raw end if
     calls = []
-    if this.profile != "remote" then
+    if this.profile == "remote" then
+      remoteCalls = try(this.session.completedCalls())
+      if typeof(remoteCalls) == "error" then this.cancelStream() return remoteCalls end if
+      for each item in remoteCalls
+        if not _identifier(item.name) then this.cancelStream() return _bad("invalid remote tool name") end if
+        arguments = try(json.parse(item.arguments))
+        if typeof(arguments) == "error" or arguments.kind != "object" then this.cancelStream() return _bad("remote tool arguments must be a JSON object") end if
+        call = try(_jsonCall(item.name, arguments))
+        if typeof(call) == "error" then this.cancelStream() return call end if
+        call.remoteId = item.id
+        calls = calls + [call]
+      end for
+    else
       calls = try(_calls(raw, this.profile))
-      if typeof(calls) == "error" then this.messages.pop() return calls end if
+      if typeof(calls) == "error" then this.cancelStream() return calls end if
     end if
+    this.streaming = false
+    this.streamCheckpoint = void
     this.rememberAssistant(raw, calls)
     this.pendingCalls = calls
     this.pendingIndex = 0
@@ -951,7 +1024,8 @@ struct Chat
     if not this.streaming then return false end if
     this.session.cancel()
     this.streaming = false
-    this.messages.pop()
+    this.rollback(this.streamCheckpoint)
+    this.streamCheckpoint = void
     this.streamAnswer = void
     return true
   end function
@@ -962,8 +1036,9 @@ struct Chat
     if call is not ToolCall or not _safeToolResult(result) then return _bad("invalid tool call or text result") end if
     if len(result) > this.settings.maxToolResultChars then return _bad("tool result exceeds maxToolResultChars") end if
     if this.pendingIndex >= len(this.pendingCalls) then return _bad("no pending tool call") end if
-    if this.pendingCalls[this.pendingIndex].name != call.name then return _bad("tool result is out of order") end if
-    this.messages.add(Message("tool", result, [], result, []))
+    expected = this.pendingCalls[this.pendingIndex]
+    if expected.name != call.name or expected.remoteId != call.remoteId then return _bad("tool result is out of order") end if
+    this.messages.add(Message("tool", result, [], result, [], "", expected.remoteId))
     this.pendingIndex = this.pendingIndex + 1
     return true
   end function
@@ -995,7 +1070,9 @@ struct Chat
   end function
 
   function rememberAssistant(raw, calls)
-    if this.profile == "harmony" then
+    if this.profile == "remote" and len(calls) > 0 then
+      this.messages.add(Message("assistant", raw, [], raw, [], this.session.callHistory()))
+    else if this.profile == "harmony" then
       visible = _visible(raw, this.profile)
       content = visible
       if len(calls) > 0 then content = raw end if
@@ -1031,49 +1108,57 @@ struct Chat
     if this.profile == "mistral" then return _mistralPrompt(system, messages, allTools) end if
     if not _safeContent(system) then return _bad("system prompt contains ChatML delimiter") end if
     output = sb.StringBuilder.new()
+    header = "<|im_start|>"
+    separator = "\n"
+    ending = "<|im_end|>\n"
+    if this.profile == "llama3" then
+      header = "<|start_header_id|>"
+      separator = "<|end_header_id|>\n\n"
+      ending = "<|eot_id|>"
+    else if this.profile == "llama4" then
+      header = "<|header_start|>"
+      separator = "<|header_end|>\n\n"
+      ending = "<|eot|>"
+    end if
     if len(system) > 0 or this.profile == "qwen35" then
-      if this.profile == "llama3" then output.appendString("<|start_header_id|>system<|end_header_id|>\n\n")
-      else output.appendString("<|im_start|>system\n") end if
+      output.appendString(header + "system" + separator)
       output.appendString(system)
-      if this.profile == "llama3" then output.appendString("<|eot_id|>")
-      else output.appendString("<|im_end|>\n") end if
+      output.appendString(ending)
     end if
     toolOpen = false
     for each message in messages
+      if message.remoteCallId != "" or (message.remoteCalls != "" and message.content == "") then continue end if
       if message.role == "tool" then
         if this.profile == "qwen35" or this.profile == "qwen25" or this.profile == "qwen3" then
           if not toolOpen then output.appendString("<|im_start|>user") toolOpen = true end if
           output.appendString("\n<tool_response>\n")
           output.appendString(message.content)
           output.appendString("\n</tool_response>")
-        else if this.profile == "llama3" then
-          output.appendString("<|start_header_id|>tool<|end_header_id|>\n\n" + message.content + "<|eot_id|>")
         else
-          output.appendString("<|im_start|>tool\n" + message.content + "<|im_end|>\n")
+          role = "tool"
+          if this.profile == "llama4" then role = "ipython" end if
+          output.appendString(header + role + separator + message.content + ending)
         end if
       else
         if toolOpen then output.appendString("<|im_end|>\n") toolOpen = false end if
-        if this.profile == "llama3" then output.appendString("<|start_header_id|>" + message.role + "<|end_header_id|>\n\n")
-        else output.appendString("<|im_start|>" + message.role + "\n") end if
+        output.appendString(header + message.role + separator)
         if message.role == "user" and len(message.mediaPaths) > 0 then
           for j = 0 to len(message.mediaPaths) - 1
             output.appendString("<__media__>\n")
           end for
         end if
         output.appendString(message.content)
-        if this.profile == "llama3" then output.appendString("<|eot_id|>")
-        else output.appendString("<|im_end|>\n") end if
+        output.appendString(ending)
       end if
     end for
     if toolOpen then
       if this.profile == "qwen25" then output.appendString("\nUse the tool result above to answer the original request. Do not call a tool again for this request.") end if
       output.appendString("<|im_end|>\n")
     end if
-    if this.profile == "llama3" then output.appendString("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    else if this.profile == "qwen35" or this.profile == "qwen3" then
+    if this.profile == "qwen35" or this.profile == "qwen3" then
       if _qwenThinking(this.profile, this.settings.reasoningMode) then output.appendString("<|im_start|>assistant\n" + QWEN_THINK_PREFIX)
       else output.appendString("<|im_start|>assistant\n" + QWEN_NONTHINK_PREFIX) end if
-    else output.appendString("<|im_start|>assistant\n") end if
+    else output.appendString(header + "assistant" + separator) end if
     return output.toString()
   end function
 
@@ -1098,77 +1183,40 @@ struct Chat
     if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("restore requires an idle conversation") end if
     history = try(readHistory(path))
     if typeof(history) == "error" then return history end if
-    if history.modelPath != this.settings.modelPath or not _matchingHistoryProfile(this.profile, history.profile) or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
-    cleared = this.reset()
-    this.summary = history.summary
-    for each message in history.messages
-      this.messages.add(message)
-    end for
-    return true
+    return this.applyHistory(history)
   end function
 
   static function load(settings, path)
-    if settings is not cfg.Settings or typeof(path) != "string" or len(path) == 0 then return _bad("invalid settings or chat path") end if
-    source = try(fs.readAllText(path))
-    if typeof(source) == "error" then return source end if
-    if len(source) > 10000000 then return _bad("chat file exceeds 10 MB") end if
-    root = try(json.parse(source))
-    if typeof(root) == "error" or root.kind != "object" then return _bad("invalid chat file") end if
-    version = json.get(root, "version")
-    modelPath = json.get(root, "modelPath")
-    profile = json.get(root, "profile")
-    summary = json.get(root, "summary")
-    entries = json.get(root, "messages")
-    if version is void or version.kind != "number" or version.numberValue != 1 or modelPath is void or modelPath.kind != "string" or modelPath.stringValue != settings.modelPath or profile is void or profile.kind != "string" or summary is void or summary.kind != "string" or entries is void or entries.kind != "array" then return _bad("chat file has incompatible schema or model") end if
-    conversation = try(Chat.open(settings))
-    if typeof(conversation) == "error" then return conversation end if
-    if not _matchingHistoryProfile(conversation.profile, profile.stringValue) or len(summary.stringValue) > settings.maxSummaryChars then conversation.close() return _bad("chat profile or summary is incompatible") end if
-    conversation.summary = summary.stringValue
-    if len(entries.arrayItems) > 0 then
-      for i = 0 to len(entries.arrayItems) - 1
-        item = entries.arrayItems[i]
-        if item.kind != "object" then conversation.close() return _bad("invalid saved message") end if
-        role = json.get(item, "role")
-        content = json.get(item, "content")
-        media = json.get(item, "mediaPaths")
-        if role is void or content is void or media is void or role.kind != "string" or content.kind != "string" or media.kind != "array" then conversation.close() return _bad("invalid saved message") end if
-        if role.stringValue != "user" and role.stringValue != "assistant" and role.stringValue != "tool" then conversation.close() return _bad("invalid saved role") end if
-        if not _safeContent(content.stringValue) then conversation.close() return _bad("unsafe saved message") end if
-        paths = []
-        if len(media.arrayItems) > 0 then
-          for j = 0 to len(media.arrayItems) - 1
-            if media.arrayItems[j].kind != "string" then conversation.close() return _bad("invalid saved media path") end if
-            paths = paths + [media.arrayItems[j].stringValue]
-          end for
-        end if
-        display = json.get(item, "displayContent")
-        visible = content.stringValue
-        if display is not void then
-          if display.kind != "string" then conversation.close() return _bad("invalid saved display content") end if
-          visible = display.stringValue
-        end if
-        fileItems = json.get(item, "filePaths")
-        filePaths = []
-        if fileItems is not void then
-          if fileItems.kind != "array" or len(fileItems.arrayItems) > 8 then conversation.close() return _bad("invalid saved file paths") end if
-          if len(fileItems.arrayItems) > 0 then
-            for j = 0 to len(fileItems.arrayItems) - 1
-              if fileItems.arrayItems[j].kind != "string" then conversation.close() return _bad("invalid saved file path") end if
-              filePaths = filePaths + [fileItems.arrayItems[j].stringValue]
-            end for
-          end if
-        end if
-        conversation.messages.add(Message(role.stringValue, content.stringValue, paths, visible, filePaths))
+    if settings is not cfg.Settings then return _bad("invalid settings or chat path") end if
+    history = readHistory(path)
+    if history.modelPath != settings.modelPath or len(history.summary) > settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    conversation = Chat.open(settings)
+    restored = try(conversation.applyHistory(history))
+    if typeof(restored) == "error" then conversation.close() return restored end if
+    return conversation
+  end function
+
+  function applyHistory(history)
+    // Older builds stored conversations for some local GGUFs in the HTTP format.
+    legacyLocal = history.profile == "remote" and this.profile != "remote" and this.settings.remoteEndpoint == ""
+    if history.modelPath != this.settings.modelPath or (not legacyLocal and not _matchingHistoryProfile(this.profile, history.profile)) or len(history.summary) > this.settings.maxSummaryChars then return _bad("chat file has incompatible schema or model") end if
+    if legacyLocal then
+      if not _safeContent(history.summary) then return _bad("unsafe saved summary") end if
+      for each message in history.messages
+        if not _safeContent(message.content) then return _bad("unsafe saved message") end if
       end for
     end if
-    return conversation
+    this.reset()
+    this.summary = history.summary
+    this.messages.addAll(history.messages)
+    return true
   end function
 end struct
 
 struct Agent
   chat
   streamPhase
-  streamStartCount
+  streamCheckpoint
   streamUsed
   streamRaw
   streamEmitted
@@ -1179,70 +1227,70 @@ struct Agent
 
   static function create(chat)
     if chat is not Chat then return _bad("expected Chat") end if
-    return Agent(chat, "idle", 0, 0, "", 0, void, 0, void, void)
+    return Agent(chat, "idle", void, 0, "", 0, void, 0, void, void)
   end function
 
   function run(userText)
     if this.streamPhase != "idle" then return _bad("agent stream is active") end if
-    startCount = this.chat.messages.len()
+    before = this.chat.checkpoint()
     response = try(this.chat.send(userText))
     if typeof(response) == "error" then return response end if
-    return this.complete(response, startCount)
+    return this.complete(response, before)
   end function
 
   function runMedia(userText, paths)
     if this.streamPhase != "idle" then return _bad("agent stream is active") end if
-    startCount = this.chat.messages.len()
+    before = this.chat.checkpoint()
     response = try(this.chat.sendMedia(userText, paths))
     if typeof(response) == "error" then return response end if
-    return this.complete(response, startCount)
+    return this.complete(response, before)
   end function
 
-  function complete(response, startCount)
+  function complete(response, before)
     used = 0
     while len(response.toolCalls) > 0
       if used + len(response.toolCalls) > this.chat.settings.maxToolCalls then
-        _rollback(this.chat, startCount)
+        this.chat.rollback(before)
         return _bad("tool-call limit reached")
       end if
       for i = 0 to len(response.toolCalls) - 1
         call = response.toolCalls[i]
         tool = this.findTool(call.name)
         if tool is void then
-          _rollback(this.chat, startCount)
+          this.chat.rollback(before)
           return _bad("model requested unregistered tool: " + call.name)
         end if
         checked = try(_checkArguments(call, tool, this.chat.settings.maxToolArgumentChars))
         if typeof(checked) == "error" then
-          _rollback(this.chat, startCount)
+          this.chat.rollback(before)
           return checked
         end if
         if tool.approval is not void then
           approved = try(tool.approval(call))
           if approved != true then
-            _rollback(this.chat, startCount)
+            this.chat.rollback(before)
             return _bad("tool call was not approved: " + call.name)
           end if
         end if
         result = try(tool.handler(call))
         if typeof(result) == "error" then
-          _rollback(this.chat, startCount)
+          this.chat.rollback(before)
           return result
         end if
         if not _safeToolResult(result) or len(result) > this.chat.settings.maxToolResultChars then
-          _rollback(this.chat, startCount)
+          this.chat.rollback(before)
           return _bad("tool result is unsafe or exceeds maxToolResultChars")
         end if
         added = try(this.chat.addToolResult(call, result))
         if typeof(added) == "error" then
-          _rollback(this.chat, startCount)
+          this.chat.rollback(before)
           return added
         end if
         used = used + 1
       end for
       response = try(this.chat.continueChat())
       if typeof(response) == "error" then
-        _rollback(this.chat, startCount)
+        this.chat.rollback(before)
         return response
       end if
     end while
@@ -1269,9 +1317,10 @@ struct Agent
 
   function beginMediaStreamWithAttachments(text, paths, displayContent, filePaths)
     if this.streamPhase != "idle" then return _bad("agent stream is active") end if
-    this.streamStartCount = this.chat.messages.len()
+    before = this.chat.checkpoint()
     started = try(this.chat.beginMediaStreamWithAttachments(text, paths, displayContent, filePaths))
     if typeof(started) == "error" then return started end if
+    this.streamCheckpoint = before
     this.streamUsed = 0
     this.streamRaw = ""
     this.streamEmitted = 0
@@ -1324,6 +1373,7 @@ struct Agent
       if this.streamPhase == "after_text" then
         if len(this.streamResponseValue.toolCalls) == 0 then
           this.streamPhase = "idle"
+          this.streamCheckpoint = void
           return AgentEvent("done", "", void, void, this.streamResponseValue)
         end if
         if this.streamUsed + len(this.streamResponseValue.toolCalls) > this.chat.settings.maxToolCalls then return this.streamError(_bad("tool-call limit reached")) end if
@@ -1367,7 +1417,10 @@ struct Agent
 
   function streamError(err)
     if this.chat.streaming then this.chat.cancelStream() end if
-    _rollback(this.chat, this.streamStartCount)
+    // The checkpoint restores conversation state. Handlers may already have
+    // committed external effects, such as a tool writing a file.
+    this.chat.rollback(this.streamCheckpoint)
+    this.streamCheckpoint = void
     this.streamPhase = "idle"
     return err
   end function
@@ -1375,19 +1428,12 @@ struct Agent
   function cancelStream()
     if this.streamPhase == "idle" then return false end if
     if this.chat.streaming then this.chat.cancelStream() end if
-    _rollback(this.chat, this.streamStartCount)
+    this.chat.rollback(this.streamCheckpoint)
+    this.streamCheckpoint = void
     this.streamPhase = "idle"
     return true
   end function
 end struct
-
-function _rollback(chat, count)
-  while chat.messages.len() > count
-    chat.messages.pop()
-  end while
-  chat.pendingCalls = []
-  chat.pendingIndex = 0
-end function
 
 function _checkArguments(call, tool, maxChars)
   if len(call.arguments) > 0 then

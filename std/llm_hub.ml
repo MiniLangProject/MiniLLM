@@ -10,9 +10,13 @@ import std.string as strings
 import std.bytes as rawbytes
 import std.llm_gguf as gguf
 import std.llm_loaders as loaders
+import std.llm_model_plugins as plugins
 import std.llm_json as json
 import std.ds.list as lists
 import std.math as math
+import std.crypto as crypto
+import std.encoding.hex as hex
+import std.uuid as uuid
 
 extern function WinHttpOpen(agent as wstr, accessType as u32, proxy as ptr, bypass as ptr, flags as u32) from "winhttp.dll" returns ptr
 extern function WinHttpConnect(session as ptr, server as wstr, port as u32, reserved as u32) from "winhttp.dll" returns ptr
@@ -53,32 +57,13 @@ struct DownloadState
   partialPath
 end struct
 
-struct Preset
-  title
-  repo
-  filename
-  projector
-  revision
-  textTests
-  projectorTests
-end struct
-
 function asrPreset()
-  return Preset("Qwen3 ASR 0.6B · Q8_0 (Audio)", "ggml-org/Qwen3-ASR-0.6B-GGUF", "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "b98bf43", "", "Transkription")
+  asr = plugins.installed().byId.get("qwen3_asr")
+  if asr is not void and len(asr.presets) != 0 then return asr.presets[0] end if
 end function
 
 function presets()
-  return [
-    Preset("Qwen3.5 2B · Q4_K_M (Chat + Bild)", "bartowski/Qwen_Qwen3.5-2B-GGUF", "Qwen_Qwen3.5-2B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-2B-bf16.gguf", "7d26695454df6de5fbcce2e58681e62dae06ce43", "Chat, Tool Calls", "Bildfragen"),
-    Preset("OpenAI gpt-oss-20b · MXFP4", "ggml-org/gpt-oss-20b-GGUF", "gpt-oss-20b-MXFP4.gguf", "", "main", "Chat, Reasoning, Tool Calls", ""),
-    Preset("Qwen3.8 27B · IQ3_XXS", "bartowski/Qwen3.8-27B-GGUF", "Qwen3.8-27B-IQ3_XXS.gguf", "", "87410e7b9a5c21e6ca70c0c9cc5237de909fe621", "Chat", ""),
-    Preset("Qwen3.8 27B · Q3_K_M", "bartowski/Qwen3.8-27B-GGUF", "Qwen3.8-27B-Q3_K_M.gguf", "", "87410e7b9a5c21e6ca70c0c9cc5237de909fe621", "Chat", ""),
-    Preset("Qwen3 14B · Q6_K", "Qwen/Qwen3-14B-GGUF", "Qwen3-14B-Q6_K.gguf", "", "530227a7d994db8eca5ab5ced2fb692b614357fd", "Chat", ""),
-    Preset("Devstral Small 2 24B · Q4_K_M", "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF", "mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "", "027695770ae1de77c2f6fb19f8e1ba9d65fcd15d", "Chat, Tool Calls", ""),
-    Preset("Llama 3.2 1B · Q4_K_M (Chat)", "bartowski/Llama-3.2-1B-Instruct-GGUF", "Llama-3.2-1B-Instruct-Q4_K_M.gguf", "", "main", "", ""),
-    asrPreset(),
-    Preset("Qwen3 0.6B · Q5_0 (Chat)", "second-state/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q5_0.gguf", "", "9c1e90ceb7ee4dfe02235b861aa08f0640f89459", "Chat", "")
-  ]
+  return plugins.installed().presets
 end function
 
 function matchingPreset(repo, filename)
@@ -185,15 +170,20 @@ function _validate(repo, filename, revision)
   return true
 end function
 
-function modelPath(repo, filename, source = HUGGING_FACE)
+function modelPath(repo, filename, source = HUGGING_FACE, revision = "")
   if not _validSource(source) then return _bad("Unbekannte Modellquelle.") end if
   valid = try(_validate(repo, filename, "main"))
+  if revision != "" and not _safeSegment(revision) then return _bad("Ungültige Modellrevision.") end if
   if typeof(valid) == "error" then return valid end if
   models = try(modelsDirectory())
   if typeof(models) == "error" then return models end if
   if source == MODEL_SCOPE then models = path.join(models, "ModelScope") end if
   parts = strings.split(repo, "/")
-  return path.join(path.join(models, parts[0] + "--" + parts[1]), filename)
+  folder = path.join(models, parts[0] + "--" + parts[1])
+  if revision == "" then return path.join(folder, filename) end if
+  // Hex preserves case-sensitive remote revisions on a case-insensitive filesystem.
+  key = hex.encode(crypto.sha256(bytes(repo + "/" + revision)))
+  return path.join(path.join(folder, "rev-" + key), filename)
 end function
 
 function installed()
@@ -215,24 +205,59 @@ end function
 
 function _installedIn(models)
   folders = fs.listDir(models)
-  if typeof(folders) == "error" then return folders end if
-  result = []
-  if len(folders) > 0 then
-    for i = 0 to len(folders) - 1
-      folder = path.join(models, folders[i])
-      if fs.isDir(folder) then
-        names = fs.listDir(folder)
-        if typeof(names) == "array" and len(names) > 0 then
-          for j = 0 to len(names) - 1
-            candidate = path.join(folder, names[j])
-            lower = strings.toLowerAscii(names[j])
-            if strings.endsWith(lower, ".gguf") and not isProjector(lower) and fs.isFile(candidate) then result = result + [candidate] end if
-          end for
-        end if
-      end if
-    end for
+  result = lists.List.new()
+  for each name in folders
+    folder = path.join(models, name)
+    if fs.isDir(folder) then _listModelFiles(folder, result, true) end if
+  end for
+  return result.toArray()
+end function
+
+function _listModelFiles(folder, result, includeRevisions)
+  names = try(fs.listDir(folder))
+  if typeof(names) == "error" then return end if
+  for each name in names
+    lower = strings.toLowerAscii(name)
+    candidate = path.join(folder, name)
+    if strings.endsWith(lower, ".gguf") and not isProjector(lower) and fs.isFile(candidate) then result.add(candidate)
+    else if includeRevisions and strings.startsWith(lower, "rev-") and fs.isDir(candidate) then _listModelFiles(candidate, result, false) end if
+  end for
+end function
+
+function linkProjector(model, projector)
+  // Older caches put a model and its projector side by side. Keep the
+  // association explicit when the files come from different revisions.
+  directory = path.directoryName(model)
+  marker = model + ".projector"
+  temporary = path.join(directory, uuid.v4() + ".tmp")
+  written = try(fs.writeAllText(temporary, projector))
+  if typeof(written) == "error" then
+    if fs.exists(temporary) then fs.delete(temporary) end if
+    return written
   end if
-  return result
+  moved = try(files.atomicMove(temporary, marker, true))
+  if typeof(moved) == "error" then fs.delete(temporary) end if
+  return moved
+end function
+
+function installedProjector(model)
+  marker = model + ".projector"
+  if fs.isFile(marker) then
+    linked = try(files.readAllText(marker, 32768))
+    if typeof(linked) == "string" and fs.isFile(linked) then return linked end if
+  end if
+  folder = path.directoryName(model)
+  names = try(fs.listDir(folder))
+  if typeof(names) == "error" then return "" end if
+  projector = ""
+  for each name in names
+    candidate = path.join(folder, name)
+    if isProjector(name) and strings.endsWith(strings.toLowerAscii(name), ".gguf") and fs.isFile(candidate) then
+      if projector != "" then return "" end if
+      projector = candidate
+    end if
+  end for
+  return projector
 end function
 
 function _cleanup(state)
@@ -260,21 +285,30 @@ function _get(state, resource, range, receiveTimeout, source)
   hostname = "huggingface.co"
   if source == MODEL_SCOPE then hostname = "www.modelscope.ai" end if
   label = sourceLabel(source)
+  headers = ""
+  if range then headers = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity" end if
+  code = try(getHttps(state, hostname, resource, headers, receiveTimeout))
+  if typeof(code) == "error" then return code end if
+  if code == 200 or (range and code == 206) then return code end if
+  if code == 401 or code == 403 then return _bad(label + " antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.") end if
+  if code == 429 then return _bad(label + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut.") end if
+  return _bad(label + " antwortete mit HTTP " + str(code) + ".")
+end function
+
+// Keep the request handles with the caller so large transfers can be streamed.
+function getHttps(state, hostname, resource, headers, receiveTimeout)
   state.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
   if state.session == 0 then return _bad("WinHTTP konnte nicht gestartet werden.") end if
   WinHttpSetTimeouts(state.session, 15000, 15000, 15000, receiveTimeout)
   state.connection = WinHttpConnect(state.session, hostname, 443, 0)
-  if state.connection == 0 then return _bad(label + " ist nicht erreichbar.") end if
+  if state.connection == 0 then return _bad(hostname + " ist nicht erreichbar.") end if
   state.request = WinHttpOpenRequest(state.connection, "GET", resource, 0, 0, 0, WINHTTP_FLAG_SECURE)
-  if state.request == 0 then return _bad("Anfrage an " + label + " konnte nicht erstellt werden.") end if
-  if range then
-    header = "Range: bytes=0-" + str(gguf.MAX_INDEX_BYTES - 1) + "\r\nAccept-Encoding: identity"
-    if not WinHttpAddRequestHeaders(state.request, header, 0xFFFFFFFF, 0x20000000) then
-      return _bad("GGUF-Header-Anfrage konnte nicht vorbereitet werden.")
-    end if
+  if state.request == 0 then return _bad("Anfrage an " + hostname + " konnte nicht erstellt werden.") end if
+  if headers != "" and not WinHttpAddRequestHeaders(state.request, headers, 0xFFFFFFFF, 0x20000000) then
+    return _bad("HTTP-Anfrage konnte nicht vorbereitet werden.")
   end if
   if not WinHttpSendRequest(state.request, 0, 0, 0, 0, 0, 0) or not WinHttpReceiveResponse(state.request, 0) then
-    return _bad("Anfrage an " + label + " konnte nicht gestartet werden.")
+    return _bad("Anfrage an " + hostname + " konnte nicht gestartet werden.")
   end if
   status = bytes(4)
   size = bytes(4)
@@ -282,11 +316,7 @@ function _get(state, resource, range, receiveTimeout, source)
   if not WinHttpQueryHeaders(state.request, WINHTTP_QUERY_STATUS_CODE_NUMBER, 0, status, size, 0) then
     return _bad("HTTP-Status konnte nicht gelesen werden.")
   end if
-  code = rawbytes.readU32LE(status, 0)
-  if code == 200 or (range and code == 206) then return code end if
-  if code == 401 or code == 403 then return _bad(label + " antwortete mit HTTP " + str(code) + ". Geschützte Modelle benötigen eine Freigabe.") end if
-  if code == 429 then return _bad(label + " begrenzt gerade die Anzahl der Anfragen. Versuche es in Kürze erneut.") end if
-  return _bad(label + " antwortete mit HTTP " + str(code) + ".")
+  return rawbytes.readU32LE(status, 0)
 end function
 
 function _queryValue(value)
@@ -513,7 +543,7 @@ end function
 
 function _inspectFile(repo, filename, revision, source)
   valid = _validate(repo, filename, revision)
-  target = modelPath(repo, filename, source)
+  target = modelPath(repo, filename, source, revision)
   if fs.isFile(target) then
     header = gguf.open(target)
     closed = header.close()
@@ -545,9 +575,9 @@ function inspect(repo, filename, revision, projectorName, context, source = HUGG
     projectorStamp = checkedProjector[1]
     projectorBytes = projector.fileSize
   end if
+  preset = matchingPreset(repo, filename)
   report = loaders.inspect(checkedModel[0], context, projector)
   tested = []
-  preset = matchingPreset(repo, filename)
   if source == HUGGING_FACE and preset is not void and revision == preset.revision and revision != "main" then
     if preset.textTests != "" then tested = [preset.textTests] end if
     if projectorName == preset.projector and preset.projectorTests != "" then tested = tested + [preset.projectorTests] end if
@@ -565,7 +595,7 @@ end function
 function download(repo, filename, revision, events, expected = void, source = HUGGING_FACE)
   valid = try(_validate(repo, filename, revision))
   if typeof(valid) == "error" then return valid end if
-  target = try(modelPath(repo, filename, source))
+  target = try(modelPath(repo, filename, source, revision))
   if typeof(target) == "error" then return target end if
   if fs.isFile(target) then
     size = fs.fileSize(target)
@@ -579,15 +609,17 @@ function download(repo, filename, revision, events, expected = void, source = HU
     if typeof(prepared) == "error" then return prepared end if
   end if
   folder = path.directoryName(target)
+  created = try(files.createDirectory(path.directoryName(folder)))
+  if typeof(created) == "error" then return created end if
   created = try(files.createDirectory(folder))
   if typeof(created) == "error" then return created end if
-  state = DownloadState(0, 0, 0, void, target + ".part")
-  if fs.exists(state.partialPath) then fs.delete(state.partialPath) end if
+  transfer = uuid.v4()
+  state = DownloadState(0, 0, 0, void, path.join(folder, transfer + ".part"))
   status = try(_request(state, repo, filename, revision, false, source))
   if typeof(status) == "error" then return _fail(state, status.message) end if
   total = _contentLength(state.request)
   if not _matchesStamp(expected, total, _header(state.request, WINHTTP_QUERY_ETAG)) then return _fail(state, FILE_CHANGED) end if
-  state.file = files.createNew(state.partialPath)
+  state.file = try(files.createNew(state.partialPath))
   if typeof(state.file) == "error" then state.file = void return _fail(state, "Temporäre Modelldatei konnte nicht angelegt werden.") end if
   received = bytes(4, 0)
   chunk = bytes(65536, 0)
@@ -616,7 +648,10 @@ function download(repo, filename, revision, events, expected = void, source = HU
   flushed = state.file.flush()
   if typeof(flushed) == "error" then return _fail(state, "Modelldatei konnte nicht gesichert werden.") end if
   _cleanup(state)
-  moved = files.atomicMove(state.partialPath, target, false)
-  if typeof(moved) == "error" then return _fail(state, "Modelldatei konnte nicht fertiggestellt werden.") end if
+  moved = try(files.atomicMove(state.partialPath, target, false))
+  if typeof(moved) == "error" then
+    if fs.isFile(target) and fs.fileSize(target) == done then fs.delete(state.partialPath) return target end if
+    return _fail(state, "Modelldatei konnte nicht fertiggestellt werden.")
+  end if
   return target
 end function

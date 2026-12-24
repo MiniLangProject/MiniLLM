@@ -17,11 +17,22 @@ $target = Join-Path $stage 'MiniLLM-windows-x64'
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 try {
   Copy-Item -LiteralPath (Join-Path $bin 'MiniLLCli.exe') -Destination $target
+  $cpuKernels = Join-Path $bin 'MiniLLMCpu.dll'
+  if (Test-Path -LiteralPath $cpuKernels) { Copy-Item -LiteralPath $cpuKernels -Destination $target }
   Copy-Item -LiteralPath $GuiPath -Destination (Join-Path $target 'MiniLLMGui.exe')
+  Copy-Item -LiteralPath (Join-Path $bin 'minillm_plugin_abi.dll') -Destination $target
+  $pluginTarget = Join-Path $target 'model-plugins'
+  [IO.Directory]::CreateDirectory($pluginTarget) | Out-Null
+  foreach ($source in Get-ChildItem -LiteralPath (Join-Path $repo 'model-plugins') -Filter '*.ml' -File) {
+    $image = Join-Path $bin "model-plugins/minillm-model-$($source.BaseName).dll"
+    Copy-Item -LiteralPath $image -Destination $pluginTarget
+  }
   Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $target 'MINILLM_LICENSE')
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'scripts/windows') | Out-Null
   Copy-Item -LiteralPath (Join-Path $repo 'scripts/generators.csv') -Destination (Join-Path $target 'scripts')
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-generators.ps1') -Destination (Join-Path $target 'scripts/windows')
+  Copy-Item -LiteralPath (Join-Path $repo 'scripts/nemotron-assets.csv') -Destination (Join-Path $target 'scripts')
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-nemotron.ps1') -Destination (Join-Path $target 'scripts/windows')
   @'
 Place a GGUF model outside this package, then run the desktop chat:
   .\MiniLLMGui.exe C:\path\to\model.gguf
@@ -43,9 +54,11 @@ needs more memory. Shared memory on an integrated GPU includes system RAM.
 To select another OpenCL GPU, set $env:MINILLM_GPU_DEVICE='1' (indices start at 0).
 Copy your existing generators folder next to MiniLLCli.exe, set
 $env:MINILLM_GENERATORS to its full path or download the models below.
-Run .\scripts\windows\setup-generators.ps1 -Model flux3 (or sd35, drama3, all).
-For FLUX INT8 on NVIDIA GPUs with compute capability 8.0 or later, run
-  .\scripts\windows\setup-generators.ps1 -Model flux3-int8
+Open Settings > Model catalog > Setup or run
+  .\MiniLLCli.exe --setup-generator flux3
+Replace flux3 with sd35 or drama3 to install another generator. For FLUX INT8
+on NVIDIA GPUs with compute capability 8.0 or later, run
+  .\MiniLLCli.exe --setup-generator flux3-int8
 This optional variant shares the text encoder and VAE with flux3. Select
 FLUX 3 Image Klein INT8 in the desktop app or use --generate flux3-int8.
 Stable Diffusion 3.5 Medium INT8 uses the same files as sd35. On a compatible

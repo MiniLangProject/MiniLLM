@@ -67,7 +67,8 @@ struct Layer
     common = common + [this.attention.output]
     attention = this.attention
     if this.linear then
-      common = common + [attention.qkv, attention.gate]
+      common = common + [attention.qkv]
+      if attention.gate is not void then common = common + [attention.gate] end if
       if attention.alpha is not void then common = common + [attention.alpha] end if
       if attention.beta is not void then common = common + [attention.beta] end if
       if attention.fusedBA is not void then common = common + [attention.fusedBA] end if
@@ -111,8 +112,15 @@ struct QwenModel
   expertFfn
 
   function upload(compute, gpuLayers, progress = void)
-    // Mixture-of-experts decoders run on the CPU reference path today.
-    if this.moe then return true end if
+    if this.moe then
+      for each layer in this.layers
+        if layer.expertGate is void then continue end if
+        if layer.expertGate.source is void then return true end if
+        uploaded = layer.expertGate.upload(compute, false)
+        uploaded = layer.expertUp.upload(compute, false)
+        uploaded = layer.expertDown.upload(compute, false)
+      end for
+    end if
     start = len(this.layers) - gpuLayers
     if gpuLayers < 0 or start < 0 then start = 0 end if
     total = len(this.layers) - start + 1
@@ -198,7 +206,12 @@ struct QwenSession
       attended = void
       if layer.linear then
         mixed = attention.qkv.multiplyWithPool(input, this.pool)
-        gate = attention.gate.multiplyWithPool(input, this.pool)
+        gate = void
+        if attention.gate is void then
+          qkvz = _splitLegacyQkvz(attention, mixed)
+          mixed = qkvz[0]
+          gate = qkvz[1]
+        else gate = attention.gate.multiplyWithPool(input, this.pool) end if
         alpha = void
         beta = void
         if attention.fusedBA is void then
@@ -248,7 +261,15 @@ struct QwenSession
       attended = array(count)
       if layer.linear then
         mixed = attention.qkv.multiplyBatch(normalized, this.pool)
-        gates = attention.gate.multiplyBatch(normalized, this.pool)
+        gates = void
+        if attention.gate is void then
+          gates = array(count)
+          for j = 0 to count - 1
+            qkvz = _splitLegacyQkvz(attention, mixed[j])
+            mixed[j] = qkvz[0]
+            gates[j] = qkvz[1]
+          end for
+        else gates = attention.gate.multiplyBatch(normalized, this.pool) end if
         alphas = void
         betas = void
         if attention.fusedBA is void then
@@ -559,6 +580,31 @@ function _scatterBA(attention, ba)
   return [alpha, beta]
 end function
 
+// Legacy Qwen3-Next GGUF files store one [Q, K, V, Z] group per key head.
+// The convolution consumes contiguous Q, K and V ranges and does not use Z.
+function _splitLegacyQkvz(attention, packed)
+  width = attention.headWidth
+  keySize = attention.keyHeads * width
+  valueSize = attention.valueHeads * width
+  groupValueSize = valueSize div attention.keyHeads
+  mixed = array(2 * keySize + valueSize)
+  gate = array(valueSize)
+  for group = 0 to attention.keyHeads - 1
+    at = group * 2 * (width + groupValueSize)
+    keyOffset = group * width
+    valueOffset = group * groupValueSize
+    for i = 0 to width - 1
+      mixed[keyOffset + i] = packed[at + i]
+      mixed[keySize + keyOffset + i] = packed[at + width + i]
+    end for
+    for i = 0 to groupValueSize - 1
+      mixed[2 * keySize + valueOffset + i] = packed[at + 2 * width + i]
+      gate[valueOffset + i] = packed[at + 2 * width + groupValueSize + i]
+    end for
+  end for
+  return [mixed, gate]
+end function
+
 function _loadDelta(file, prefix, width, dimensions)
   convWidth = dimensions[0]
   keyHeads = dimensions[1]
@@ -586,8 +632,12 @@ function _loadDeltaNext(file, prefix, width, dimensions)
   valueWidth = stateWidth * valueHeads
   channels = stateWidth * keyHeads * 2 + valueWidth
   taps = _convTaps(file, prefix, convWidth, channels)
-  qkv = tensor.load(file, prefix + "attn_qkv.weight", width, channels)
-  gate = tensor.load(file, prefix + "attn_gate.weight", width, valueWidth)
+  qkv = void
+  gate = void
+  if file.tensors.has(prefix + "attn_qkv.weight") then
+    qkv = tensor.load(file, prefix + "attn_qkv.weight", width, channels)
+    gate = tensor.load(file, prefix + "attn_gate.weight", width, valueWidth)
+  else qkv = tensor.load(file, prefix + "ssm_in.weight", width, channels + valueWidth) end if
   fusedBA = tensor.load(file, prefix + "ssm_ba.weight", width, valueHeads * 2)
   dt = tensor.vector(file, prefix + "ssm_dt.bias", valueHeads)
   decay = tensor.vector(file, prefix + "ssm_a", valueHeads)
@@ -671,7 +721,9 @@ function _moeForwardBatch(layer, model, hidden, epsilon, pool)
   end for
 end function
 
-function readModel(file, key = "qwen35")
+function readModel(file, architecture = "qwen35")
+  file.pageExperts = architecture == "qwen3next"
+  key = architecture + "."
   vocab = tokenizer.load(file)
   template = file.scalar("tokenizer.chat_template", "")
   width = cpu.positiveInteger(file, key + "embedding_length", 16384, 0)
@@ -769,6 +821,7 @@ function readModel(file, key = "qwen35")
 end function
 
 function readDenseModel(file, architecture, audioDecoder)
+  file.pageExperts = architecture == "qwen3vlmoe"
   if audioDecoder and file.scalar("qwen3vl.n_deepstack_layers", 0) != 0 then return error(QWEN_ERROR, "unsupported Qwen ASR decoder architecture") end if
   key = architecture + "."
   vocab = tokenizer.load(file)

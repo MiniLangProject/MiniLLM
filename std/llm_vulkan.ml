@@ -58,9 +58,7 @@ extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size a
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "vulkan-1.dll" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "vulkan-1.dll" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "vulkan-1.dll" symbol "vkQueueWaitIdle" returns i32
-extern function _copyTo(address as ptr, source as bytes, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
-extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
-extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
+extern function _copyMemory(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 #else
 extern function _createInstance(info as bytes, allocator as ptr, instance as bytes) from "libvulkan.so.1" symbol "vkCreateInstance" returns i32
 extern function _destroyInstance(instance as ptr, allocator as ptr) from "libvulkan.so.1" symbol "vkDestroyInstance" returns void
@@ -108,9 +106,7 @@ extern function _fillBuffer(command as ptr, buffer as ptr, offset as u64, size a
 extern function _barrier(command as ptr, source as u32, destination as u32, flags as u32, count as u32, barriers as bytes, bufferCount as u32, buffers as ptr, imageCount as u32, images as ptr) from "libvulkan.so.1" symbol "vkCmdPipelineBarrier" returns void
 extern function _submit(queue as ptr, count as u32, info as bytes, fence as ptr) from "libvulkan.so.1" symbol "vkQueueSubmit" returns i32
 extern function _wait(queue as ptr) from "libvulkan.so.1" symbol "vkQueueWaitIdle" returns i32
-extern function _copyTo(address as ptr, source as bytes, count as u64) from "libc.so.6" symbol "memmove" returns ptr
-extern function _copyFrom(destination as bytes, address as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
-extern function _copyAddresses(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
+extern function _copyMemory(destination as ptr, source as ptr, count as u64) from "libc.so.6" symbol "memmove" returns ptr
 #endif
 
 const VULKAN_ERROR = 1795
@@ -177,6 +173,7 @@ struct Compute
   packedDot
   storageRange
   integrated
+  streamed
 
   function close()
     if this.device != 0 then
@@ -209,6 +206,31 @@ struct Compute
 
   function prepareSystem(weights, width, rows, kind)
     return this._prepareWeights(weights, width, rows, kind, true)
+  end function
+
+  function multiplyStreamed(weights, input, width, rows, kind)
+    if this.device == 0 then return error(VULKAN_ERROR, "Vulkan compute is closed") end if
+    layout = gguf.tensorLayout(kind)
+    if layout is void then return error(VULKAN_ERROR, "unsupported expert encoding") end if
+    rowBytes = (width div layout[0]) * layout[1]
+    if len(weights) != rows * rowBytes or len(input) != width * 4 then return error(VULKAN_ERROR, "invalid expert projection shape") end if
+    if not this.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
+    defer this.mutex.release()
+    key = str(kind) + ":" + str(width) + ":" + str(rows)
+    matrix = this.streamed.get(key)
+    if matrix is void then
+      matrix = _prepare(this, weights, width, rows, rowBytes, kind, len(input), false, true)
+      this.streamed.set(key, matrix)
+    else
+      offset = 0
+      for each job in matrix.parts
+        buffer = job.buffers[0]
+        count = (job.buffers[2].size div 4) * rowBytes
+        _copyWeights(buffer.address, weights, offset, count, buffer.size)
+        offset += count
+      end for
+    end if
+    return _multiply(matrix, input)
   end function
 
   function _prepareWeights(weights, width, rows, kind, systemMemory)
@@ -304,7 +326,7 @@ struct ResidentMatrix
     state = this.parts[0].buffers[0]
     copy = bytes(state.size)
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    _copyFrom(copy, state.address, state.size)
+    _copyMemory(nativeBytesPtr(copy), state.address, state.size)
     this.compute.mutex.release()
     return copy
   end function
@@ -314,7 +336,7 @@ struct ResidentMatrix
     state = this.parts[0].buffers[0]
     if typeof(copy) != "bytes" or len(copy) != state.size then return error(VULKAN_ERROR, "invalid recurrent GPU checkpoint") end if
     if not this.compute.mutex.acquire() then return error(VULKAN_ERROR, "could not lock Vulkan device") end if
-    _copyTo(state.address, copy, state.size)
+    _copyMemory(state.address, nativeBytesPtr(copy), state.size)
     this.compute.mutex.release()
     return true
   end function
@@ -466,7 +488,7 @@ function _openDevice(instance, allowSoftware, api)
     return mutex
   end if
   return Compute(instance, device, _get(slot, 0), selected[2], family, memory, [], map.HashMap.new(), mutex, 0,
-    subgroup32, not (dotFeature is void), selected[4], selected[5] == 1)
+    subgroup32, not (dotFeature is void), selected[4], selected[5] == 1, map.HashMap.new())
 end function
 
 function open()
@@ -750,8 +772,11 @@ function _createPart(compute, program, weights, offset, length, width, rows, inp
 end function
 
 function _copyWeights(address, weights, offset, length, paddedSize)
-  _copyAddresses(address, nativeBytesPtr(weights) + offset, length)
-  if paddedSize > length then _copyTo(address + length, bytes(4), paddedSize - length) end if
+  _copyMemory(address, nativeBytesPtr(weights) + offset, length)
+  if paddedSize > length then
+    padding = bytes(4)
+    _copyMemory(address + length, nativeBytesPtr(padding), paddedSize - length)
+  end if
 end function
 
 function _upload(compute, job, program, weights, offset, length, paddedSize, width, rows, inputBytes, mutable, systemMemory)
@@ -779,8 +804,9 @@ function _program(compute, kind)
   return program
 end function
 
-function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, systemMemory = false)
+function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, systemMemory = false, mutable = false)
   program = _program(compute, kind)
+  mappedWeights = mutable or kind == spirv.DELTA_STATE
   chunkRows = (MAX_STORAGE_BYTES - 4) div rowBytes
   parts = []
   offset = 0
@@ -789,7 +815,7 @@ function _prepare(compute, weights, width, rows, rowBytes, kind, inputBytes, sys
     count = remaining
     if count > chunkRows then count = chunkRows end if
     length = count * rowBytes
-    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, kind == spirv.DELTA_STATE, systemMemory))
+    job = try(_createPart(compute, program, weights, offset, length, width, count, inputBytes, mappedWeights, systemMemory))
     if typeof(job) == "error" then
       for each part in parts
         part.close()
@@ -942,7 +968,7 @@ function _initializeGraph(compute, job, plan)
     states = states + [state]
   end for
   for each initial in plan.initialization
-    _copyTo(arena.address + initial[0] * 4, initial[1], len(initial[1]))
+    _copyMemory(arena.address + initial[0] * 4, nativeBytesPtr(initial[1]), len(initial[1]))
   end for
 
   commandCount = GRAPH_FIRST_SAVE
@@ -1056,20 +1082,20 @@ function _runGraph(graph, position, count, input, hidden, wantLogits, greedy)
   raw.writeU32LE(graph.header, 8, (position + count + 63) div 64)
   raw.writeU32LE(graph.header, 12, graph.plan.heads)
   raw.writeU32LE(graph.header, 16, count)
-  _copyTo(graph.arena.address, graph.header, len(graph.header))
-  _copyTo(graph.arena.address + graph.plan.input * 4, input, len(input))
-  if hidden is not void then _copyTo(graph.arena.address + graph.plan.hidden * 4, hidden, len(hidden)) end if
+  _copyMemory(graph.arena.address, nativeBytesPtr(graph.header), len(graph.header))
+  _copyMemory(graph.arena.address + graph.plan.input * 4, nativeBytesPtr(input), len(input))
+  if hidden is not void then _copyMemory(graph.arena.address + graph.plan.hidden * 4, nativeBytesPtr(hidden), len(hidden)) end if
   index = 0
   if count > 1 then index = 1 end if
   checked = _submitGraph(graph, index, wantLogits)
   if not wantLogits then return true end if
   if greedy then
     best = bytes(4)
-    _copyFrom(best, graph.arena.address + graph.plan.best * 4, 4)
+    _copyMemory(nativeBytesPtr(best), graph.arena.address + graph.plan.best * 4, 4)
     return raw.readU32LE(best, 0)
   end if
   logits = bytes(graph.plan.vocabularySize * 4)
-  _copyFrom(logits, graph.arena.address + graph.plan.logits * 4, len(logits))
+  _copyMemory(nativeBytesPtr(logits), graph.arena.address + graph.plan.logits * 4, len(logits))
   return logits
 end function
 
@@ -1088,10 +1114,10 @@ function _multiply(matrix, input)
   result = bytes(matrix.rows * 4)
   offset = 0
   for each job in matrix.parts
-    _copyTo(job.buffers[1].address, input, len(input))
+    _copyMemory(job.buffers[1].address, nativeBytesPtr(input), len(input))
     checked = _runJob(matrix.compute, job)
     count = job.buffers[2].size
-    _copyFrom(job.hostOutput, job.buffers[2].address, count)
+    _copyMemory(nativeBytesPtr(job.hostOutput), job.buffers[2].address, count)
     copyBytes(result, offset, job.hostOutput, 0, count)
     offset = offset + count
   end for
@@ -1148,14 +1174,14 @@ function _attend(state, position, query, key, value)
   headerBytes = len(state.parameters)
   raw.writeU32LE(state.parameters, 0, position + 1)
   raw.writeU32LE(state.dispatchSize, 0, (position + 64) div 64)
-  _copyTo(input, state.parameters, headerBytes)
-  _copyTo(input + headerBytes, query, state.queryBytes)
+  _copyMemory(input, nativeBytesPtr(state.parameters), headerBytes)
+  _copyMemory(input + headerBytes, nativeBytesPtr(query), state.queryBytes)
   rows = input + headerBytes + state.queryBytes
-  _copyTo(rows, key, state.rowBytes)
-  _copyTo(rows + state.rowBytes, value, state.rowBytes)
-  _copyTo(rows + state.rowBytes * 2, state.dispatchSize, 12)
+  _copyMemory(rows, nativeBytesPtr(key), state.rowBytes)
+  _copyMemory(rows + state.rowBytes, nativeBytesPtr(value), state.rowBytes)
+  _copyMemory(rows + state.rowBytes * 2, nativeBytesPtr(state.dispatchSize), 12)
   checked = _runJob(state.compute, job)
   output = bytes(state.queryBytes)
-  _copyFrom(output, job.buffers[2].address, state.queryBytes)
+  _copyMemory(nativeBytesPtr(output), job.buffers[2].address, state.queryBytes)
   return output
 end function

@@ -16,6 +16,9 @@ import std.random as random
 import std.string as strings
 import std.time as clock
 import std.llm_backend as backends
+#if defined(MLLM_CPU_AVX2)
+import std.llm_packed_cpu as packedCpu
+#endif
 import std.fs as fs
 #if defined(MLLM_MINILANG_VULKAN)
 import std.llm_qwen_gpu as gpuDecoder
@@ -144,6 +147,7 @@ function openEngine(path, requireGpu, gpuLayers, requestedBackend = "auto", prog
   separateOutput = opened[3]
   if selected != "cpu" then
     compute = try(backends.open())
+    if typeof(compute) == "error" then return compute end if
     uploaded = try(model.upload(compute, gpuLayers, progress))
     if typeof(uploaded) == "error" then
       compute.close()
@@ -168,7 +172,7 @@ struct MediaPrompt
   nextPosition
 end struct
 
-function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
+function _mediaPrompt(vocab, projector, mediaKind, prompt, paths, deadline)
   pieces = strings.split(prompt, "<__media__>")
   if len(pieces) != len(paths) + 1 then return error(1796, "media placeholders do not match attachments") end if
   startToken = "<|vision_start|>"
@@ -181,10 +185,12 @@ function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
   rotary = lists.List.new()
   position = 0
   for i = 0 to len(pieces) - 1
+    if llama.prefillInterrupted(deadline) then return end if
     segment = pieces[i]
     if i != 0 then segment = endToken + segment end if
     if i < len(paths) then segment = segment + startToken end if
-    tokenIds = vocab.tokenize(segment, true)
+    tokenIds = vocab.tokenizeForPrompt(segment, true, deadline)
+    if tokenIds is void then return end if
     for each id in tokenIds
       values.add(id)
       rotary.add(position)
@@ -193,8 +199,9 @@ function _mediaPrompt(vocab, projector, mediaKind, prompt, paths)
     if i < len(paths) then
       source = paths[i]
       projection = void
-      if typeof(source) == "array" then projection = projector.encodeSamples(source)
-      else projection = projector.encode(source) end if
+      if typeof(source) == "array" then projection = projector.encodeSamplesForPrompt(source, deadline)
+      else projection = projector.encodeForPrompt(source, deadline) end if
+      if projection is void or llama.prefillInterrupted(deadline) then return end if
       if mediaKind == "audio" then
         for each embedding in projection.states
           values.add(embedding)
@@ -458,6 +465,7 @@ struct Generation
 
   function _reuse(ids)
     if this.cached.len() == 0 then return this._resetCache() end if
+    // The last prompt token must run again to provide logits for the new answer.
     limit = math.min(this.cached.len(), len(ids) - 1)
     prefix = 0
     while prefix < limit and ids[prefix] == this.cached.get(prefix)
@@ -510,19 +518,35 @@ struct Generation
   end function
 
   function begin(prompt, limit, temperature, topK, topP, seed, penalty)
-    started = clock.ticks()
+    this.started = clock.ticks()
+    this.ended = -1
+    this.reason = "none"
+    this.first = -1
+    this.count = 0
+    this.prompt = []
+    this.reused = 0
+    this.pendingBytes = bytes(0)
+    this.pendingText = ""
+    this.result = ""
+    this.repetition = void
+    this.repetitionBytes = bytes(0)
+    deadline = 0
+    if this.timeout > 0 then deadline = this.started + this.timeout end if
     ids = void
     rotary = []
     nextPosition = 0
     if len(this.mediaPaths) == 0 then
-      ids = this.vocabulary.tokenize(prompt, true)
+      ids = this.vocabulary.tokenizeForPrompt(prompt, true, deadline)
     else
-      prepared = _mediaPrompt(this.vocabulary, this.projector, this.mediaKind, prompt, this.mediaPaths)
-      ids = prepared.tokens
-      rotary = prepared.rotary
-      nextPosition = prepared.nextPosition
+      prepared = _mediaPrompt(this.vocabulary, this.projector, this.mediaKind, prompt, this.mediaPaths, deadline)
+      if prepared is not void then
+        ids = prepared.tokens
+        rotary = prepared.rotary
+        nextPosition = prepared.nextPosition
+      end if
     end if
-    if len(ids) == 0 then return error(1793, "prompt is empty") end if
+    if this._interrupted() then return this._promptInterrupted() end if
+    if ids is void or len(ids) == 0 then return error(1793, "prompt is empty") end if
     remaining = this.context - len(ids)
     if remaining < 1 or limit > remaining then
       return error(1793, "prompt and requested output exceed the session context")
@@ -552,6 +576,9 @@ struct Generation
     this.topK = topK
     this.topP = topP
     this.penalty = penalty
+#if defined(MLLM_CPU_AVX2)
+    if this.backend == "cpu-avx2" then this.decoder.greedy = temperature == 0 and penalty == 1.0 end if
+#endif
     if this.deviceGraph then
       this.decoder.greedy = temperature == 0 and penalty == 1.0
       this.decoder.sampleTopK = 0
@@ -560,18 +587,14 @@ struct Generation
       end if
     end if
     this.rng = random.seeded(seed)
-    this.started = started
-    this.ended = -1
-    this.first = -1
-    this.count = 0
-    this.pendingBytes = bytes(0)
-    this.pendingText = ""
-    this.result = ""
-    this.reason = "none"
-    this.repetition = void
-    this.repetitionBytes = bytes(0)
     if this.stopOnRepetition then this.repetition = RepetitionGuard.new() end if
+    if this._interrupted() then return this._promptInterrupted() end if
     return true
+  end function
+
+  function _promptInterrupted()
+    if this.reason == "cancel" then return error(1793, "generation cancelled") end if
+    return error(1793, "generation timed out")
   end function
 
   function finish(reason)
@@ -690,7 +713,7 @@ struct Generation
           count = math.min(this.batchTokens, len(this.prompt) - this.position - 1)
           // Recurrent checkpoints must describe the boundary at which the
           // batched decoder actually stopped, never a token inside the batch.
-          if text and graph and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
+          if text and (graph or this.backend == "cpu-avx2") and not this.decoder.canRewind() then count = math.min(count, 32 - this.position % 32) end if
           if count > 1 then
             ready = this._prefill(count)
             if not ready then break end if
@@ -792,7 +815,13 @@ function newGeneration(engine, context, batchTokens, threads)
 #endif
   reference = decoder is void
   if reference then
-    decoder = engine.model.newSession(context)
+#if defined(MLLM_CPU_AVX2)
+    if engine.compute is void and engine.projector is void and engine.loader is not void and engine.loader.architecture == "qwen35" and packedCpu.accepts(engine.model) then
+      decoder = packedCpu.create(engine.model, context)
+      backend = "cpu-avx2"
+    end if
+#endif
+    if decoder is void then decoder = engine.model.newSession(context) end if
     if threads == 0 then threads = _cpuWorkers() end if
   end if
   if reference and threads > 1 then

@@ -97,30 +97,40 @@ struct Projector
   encoder
 
   function encode(path)
+    return this.encodeForPrompt(path, 0)
+  end function
+
+  function encodeForPrompt(path, deadline)
     samples = audioInput.load(path)
-    return this.encodeSamples(samples)
+    return this.encodeSamplesForPrompt(samples, deadline)
   end function
 
   function encodeSamples(samples)
-    features = _mel(this.dft, this.filters, samples)
+    return this.encodeSamplesForPrompt(samples, 0)
+  end function
+
+  function encodeSamplesForPrompt(samples, deadline)
+    features = _mel(this.dft, this.filters, samples, deadline)
+    if features is void then return end if
     pool = void
 #if TARGET_OS == "windows"
     // The Windows build uses concurrent GC while these workers are alive.
     if this.encoder is void and len(features) >= 400 then pool = try(workers.ThreadPool.new(4)) end if
     if typeof(pool) == "error" then pool = void end if
 #endif
-    encoded = try(_encodeFeatures(this, features, pool))
+    encoded = try(_encodeFeatures(this, features, pool, deadline))
     if pool is not void then pool.close() end if
     return encoded
   end function
 end struct
 
-function _encodeFeatures(projector, features, pool)
+function _encodeFeatures(projector, features, pool, deadline)
   tokens = lists.List.new()
   start = 0
   while start < len(features)
     size = math.min(WINDOW_FRAMES, len(features) - start)
-    states = _encodeWindow(projector, features, start, size, pool)
+    states = _encodeWindow(projector, features, start, size, pool, deadline)
+    if states is void then return end if
     tokens.addAll(states)
     start = start + size
   end while
@@ -195,13 +205,14 @@ function _filters()
   return filters
 end function
 
-function _mel(dft, filters, samples)
+function _mel(dft, filters, samples, deadline)
   count = math.max(1, len(samples) div 160)
   features = array(count)
   window = array(FFT_SIZE)
   power = array(SPECTRUM)
   peak = void
   for frame = 0 to count - 1
+    if cpu.prefillInterrupted(deadline) then return end if
     for i = 0 to FFT_SIZE - 1
       index = frame * 160 + i - (FFT_SIZE div 2)
       if index < 0 then index = -index end if
@@ -229,6 +240,7 @@ function _mel(dft, filters, samples)
     features[frame] = row
   end for
   for each row in features
+    if cpu.prefillInterrupted(deadline) then return end if
     for i = 0 to MEL_COUNT - 1
       row[i] = (math.max(row[i], peak - 8.0) + 4.0) / 4.0
     end for
@@ -442,7 +454,8 @@ function _encoderGraph(compute, projector, ffn)
   return compute.prepareGraph(plan)
 end function
 
-function _encodeGpuWindow(projector, states)
+function _encodeGpuWindow(projector, states, deadline)
+  if cpu.prefillInterrupted(deadline) then return end if
   count = len(states)
   stride = projector.width * 4
   input = bytes(count * stride)
@@ -450,7 +463,9 @@ function _encodeGpuWindow(projector, states)
     packed = tensor.packFloat32(states[i])
     copyBytes(input, i * stride, packed, 0, stride)
   end for
+  if cpu.prefillInterrupted(deadline) then return end if
   result = projector.encoder.run(0, count, input, void, true, false)
+  if cpu.prefillInterrupted(deadline) then return end if
   output = array(count)
   stride = projector.down.weights.rows * 4
   for i = 0 to count - 1
@@ -509,18 +524,21 @@ function _attention(vectors, heads, width, pool)
   return output
 end function
 
-function _encodeWindow(projector, features, start, size, pool)
+function _encodeWindow(projector, features, start, size, pool, deadline)
   states = []
   offset = 0
   while offset < size
+    if cpu.prefillInterrupted(deadline) then return end if
     frames = math.min(CHUNK_FRAMES, size - offset)
     chunk = _encodeChunk(projector, features, start + offset, frames)
     states = states + chunk
     offset = offset + frames
   end while
-  if projector.encoder is not void then return _encodeGpuWindow(projector, states) end if
+  if cpu.prefillInterrupted(deadline) then return end if
+  if projector.encoder is not void then return _encodeGpuWindow(projector, states, deadline) end if
   count = len(states)
   for each block in projector.blocks
+    if cpu.prefillInterrupted(deadline) then return end if
     qkv = array(count)
     for i = 0 to count - 1
       value = block.norm1.apply(states[i])

@@ -10,7 +10,7 @@ import std.llm_tensor as tensor
 
 struct LoopVocabulary
   endToken
-  function tokenize(prompt, addSpecial) return [0] end function
+  function tokenizeForPrompt(prompt, addSpecial, deadline) return [0] end function
   function isEnding(token) return token == this.endToken end function
   function piece(token) return bytes(1, token) end function
 end struct

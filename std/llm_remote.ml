@@ -25,7 +25,7 @@ extern function WideCharToMultiByte(codePage as u32, flags as u32, text as wstr,
 extern function CryptProtectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
 extern function CryptUnprotectData(input as bytes, description as ptr, entropy as ptr, reserved as ptr, prompt as ptr, flags as u32, output as bytes) from "crypt32.dll" returns bool
 extern function LocalFree(memory as ptr) from "kernel32.dll" returns ptr
-extern function CopyRemoteBytes(destination as bytes, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
+extern function CopyRemoteBytes(destination as ptr, source as ptr, count as u64) from "kernel32.dll" symbol "RtlMoveMemory" returns void
 
 const DPAPI_NO_UI = 1
 const SECURE_REQUEST = 0x00800000
@@ -60,7 +60,7 @@ function _takeBlob(blob)
   size = raw.readU32LE(blob, 0)
   pointer = raw.readU32LE(blob, 8) | (raw.readU32LE(blob, 12) << 32)
   content = bytes(size)
-  CopyRemoteBytes(content, pointer, size)
+  CopyRemoteBytes(nativeBytesPtr(content), pointer, size)
   LocalFree(pointer)
   return content
 end function
@@ -126,6 +126,61 @@ function _message(role, content)
   return json.object(["role", "content"], [json.string(role), json.string(content)])
 end function
 
+struct RemoteCall
+  id
+  name
+  arguments
+
+  function toJson()
+    fn = json.object(["name", "arguments"], [json.string(this.name), json.string(this.arguments)])
+    return json.object(["id", "type", "function"], [json.string(this.id), json.string("function"), fn])
+  end function
+end struct
+
+// Replay complete call/result groups only while their tools are still offered.
+// Older histories and independently imported tool messages may lack call IDs.
+function _historyEntries(history, schemas)
+  names = []
+  for each schema in schemas
+    names = names + [json.get(json.get(schema, "function"), "name").stringValue]
+  end for
+  entries = []
+  for i = 0 to len(history) - 1
+    message = history[i]
+    if len(message.mediaPaths) > 0 then return _bad("Dieses Remote-Profil unterstützt Text und Textdateien.") end if
+    if message.role == "tool" then continue end if
+    valid = false
+    group = []
+    calls = void
+    if message.role == "assistant" and message.remoteCalls != "" and len(names) > 0 then
+      calls = try(json.parse(message.remoteCalls))
+      if typeof(calls) != "error" and calls.kind == "array" and len(calls.arrayItems) > 0 and len(calls.arrayItems) < len(history) - i then
+        valid = true
+        for j = 0 to len(calls.arrayItems) - 1
+          call = calls.arrayItems[j]
+          id = json.get(call, "id")
+          tool = json.get(call, "function")
+          name = json.get(tool, "name")
+          result = history[i + j + 1]
+          if id is void or id.kind != "string" or id.stringValue == "" or name is void or name.kind != "string" or result.role != "tool" or result.remoteCallId != id.stringValue then valid = false break end if
+          offered = false
+          for each allowed in names
+            if allowed == name.stringValue then offered = true break end if
+          end for
+          if not offered then valid = false break end if
+          group = group + [json.object(["role", "content", "tool_call_id"], [json.string("tool"), json.string(result.content), id])]
+        end for
+      end if
+    end if
+    if valid then
+      entries = entries + [json.object(["role", "content", "tool_calls"], [json.string("assistant"), json.string(message.content), calls])] + group
+    else if message.role == "user" or message.content != "" then
+      entries = entries + [_message(message.role, message.content)]
+    end if
+  end for
+  return entries
+end function
+
 // Remote models implement the lifecycle of the local Chat model, with the
 // transport owned by the session.
 struct RemoteModel
@@ -150,6 +205,9 @@ struct RemoteSession
   timeout
   totalBytes
   scanOffset
+  calls = []
+  callLimit = 0
+  argumentLimit = 0
 
   static function create()
     return RemoteSession(0, 0, 0, bytes(0), "", 0, 0, 0, -1, "", 30000, 0, 0)
@@ -178,7 +236,7 @@ struct RemoteSession
     return true
   end function
 
-  function begin(settings, history, summary)
+  function begin(settings, history, summary, schemas)
     this.close()
     this.buffer = bytes(0)
     this.result = ""
@@ -188,6 +246,10 @@ struct RemoteSession
     this.finishReason = ""
     this.totalBytes = 0
     this.scanOffset = 0
+    this.calls = []
+    this.callLimit = settings.maxToolCalls
+    this.argumentLimit = settings.maxToolArgumentChars
+    if len(schemas) == 0 then this.callLimit = 0 end if
     target = try(endpoint(settings.remoteEndpoint))
     if typeof(target) == "error" then return target end if
     authenticated = settings.keyEnvironment != "" or settings.protectedApiKey != ""
@@ -207,12 +269,15 @@ struct RemoteSession
     system = settings.systemPrompt
     if summary != "" then system += "\n\nConversation summary:\n" + summary end if
     if system != "" then entries = [_message("system", system)] end if
-    for each message in history
-      if len(message.mediaPaths) > 0 then return _bad("Dieses Remote-Profil unterstützt Text und Textdateien.") end if
-      if message.role == "user" or message.role == "assistant" then entries = entries + [_message(message.role, message.content)] end if
-    end for
+    previous = try(_historyEntries(history, schemas))
+    if typeof(previous) == "error" then return previous end if
+    entries = entries + previous
     keys = ["model", "messages", "stream"]
     values = [json.string(settings.remoteModel), json.array(entries), json.bool(true)]
+    if this.callLimit > 0 then
+      keys = keys + ["tools"]
+      values = values + [json.array(schemas)]
+    end if
     if settings.maxTokens > 0 then
       tokenLimit = "max_tokens"
       if target.host == "api.openai.com" then tokenLimit = "max_completion_tokens" end if
@@ -241,11 +306,17 @@ struct RemoteSession
     end if
     payload = try(json.stringify(json.object(keys, values)))
     if typeof(payload) == "error" then return payload end if
+    return this.postJson(target, key, payload, "text/event-stream")
+  end function
+
+  function postJson(target, key, payload, accept)
     data = try(_utf8(payload, MAX_RESPONSE_BYTES))
     if typeof(data) == "error" then return data end if
     count = len(data)
     this.startedAt = clock.ticks()
-    this.session = WinHttpOpen("MiniLLM/1.0", 0, 0, 0, 0)
+    proxy = 0
+    if target.host == "127.0.0.1" or target.host == "localhost" then proxy = 1 end if
+    this.session = WinHttpOpen("MiniLLM/1.0", proxy, 0, 0, 0)
     if this.session == 0 then return this._fail("WinHTTP konnte nicht gestartet werden.") end if
     if not WinHttpSetTimeouts(this.session, this.timeout, this.timeout, this.timeout, this.timeout) then return this._fail("WinHTTP-Zeitlimit konnte nicht gesetzt werden.") end if
     this.connection = WinHttpConnect(this.session, target.host, target.port, 0)
@@ -257,7 +328,7 @@ struct RemoteSession
     option = bytes(4)
     raw.writeU32LE(option, 0, DISABLE_REDIRECTS)
     if not WinHttpSetOption(this.request, DISABLE_FEATURE, option, 4) then return this._fail("HTTP-Weiterleitungen konnten nicht deaktiviert werden.") end if
-    headers = "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
+    headers = "Content-Type: application/json\r\nAccept: " + accept + "\r\n"
     if key != "" then headers += "Authorization: Bearer " + key + "\r\n" end if
     if not WinHttpAddRequestHeaders(this.request, headers, 0xFFFFFFFF, 0x20000000) then return this._fail("Remote-Header konnten nicht gesetzt werden.") end if
     if threadStopRequested() then return this._fail("Generierung abgebrochen.") end if
@@ -269,6 +340,21 @@ struct RemoteSession
     status = raw.readU32LE(code, 0)
     if status < 200 or status >= 300 then return this._fail("Remote-Server meldet HTTP " + str(status) + ".") end if
     return true
+  end function
+
+  function readBody(limit)
+    body = bytes(0)
+    block = bytes(8192)
+    size = bytes(4)
+    while true
+      if threadStopRequested() then return this._fail("Anfrage abgebrochen.") end if
+      if clock.ticks() - this.startedAt >= this.timeout then return this._fail("Zeitlimit der Anfrage erreicht.") end if
+      if not WinHttpReadData(this.request, block, len(block), size) then return this._fail("Antwort konnte nicht gelesen werden.") end if
+      count = raw.readU32LE(size, 0)
+      if count == 0 then return raw.decodeUtf8OrError(body) end if
+      if len(body) + count > limit then return this._fail("Antwort ist zu groß.") end if
+      body = raw.concat(body, slice(block, 0, count))
+    end while
   end function
 
   function _readLine()
@@ -341,12 +427,73 @@ struct RemoteSession
       if reason is not void and reason.kind == "string" then this.finishReason = reason.stringValue end if
       delta = json.get(choice, "delta")
       if delta is void then continue end if
+      fragments = json.get(delta, "tool_calls")
+      if fragments is not void and fragments.kind != "null" then
+        received = try(this._receiveCalls(fragments))
+        if typeof(received) == "error" then this.close() return received end if
+      end if
       content = json.get(delta, "content")
       if content is void or content.kind != "string" or content.stringValue == "" then continue end if
       if this.firstTokenMs < 0 then this.firstTokenMs = clock.ticks() - this.startedAt end if
       this.result = this.result + content.stringValue
       return content.stringValue
     end while
+  end function
+
+  function _receiveCalls(fragments)
+    if fragments.kind != "array" then return _bad("Ungültige Remote-Werkzeugaufrufe.") end if
+    for each fragment in fragments.arrayItems
+      index = json.get(fragment, "index")
+      if index is void or index.kind != "number" or typeof(index.numberValue) != "int" or index.numberValue < 0 or index.numberValue >= this.callLimit then
+        return _bad("Remote-Werkzeugaufruf außerhalb des Aufruflimits.")
+      end if
+      while len(this.calls) <= index.numberValue
+        this.calls = this.calls + [RemoteCall("", "", "")]
+      end while
+      item = this.calls[index.numberValue]
+      kind = json.get(fragment, "type")
+      if kind is not void and (kind.kind != "string" or kind.stringValue != "function") then return _bad("Unbekannter Remote-Werkzeugtyp.") end if
+      id = json.get(fragment, "id")
+      if id is not void and id.kind == "string" and id.stringValue != "" then
+        if item.id != "" and item.id != id.stringValue then return _bad("Widersprüchliche Remote-Werkzeug-ID.") end if
+        if len(id.stringValue) > 256 then return _bad("Remote-Werkzeug-ID ist zu lang.") end if
+        item.id = id.stringValue
+      end if
+      fn = json.get(fragment, "function")
+      name = json.get(fn, "name")
+      if name is not void and name.kind == "string" and name.stringValue != "" then
+        if item.name != "" and item.name != name.stringValue then return _bad("Widersprüchlicher Remote-Werkzeugname.") end if
+        if len(name.stringValue) > 64 then return _bad("Remote-Werkzeugname ist zu lang.") end if
+        item.name = name.stringValue
+      end if
+      arguments = json.get(fn, "arguments")
+      if arguments is not void and arguments.kind == "string" then
+        if len(item.arguments) + len(arguments.stringValue) > this.argumentLimit * 6 + 4096 then return _bad("Remote-Werkzeugargumente sind zu groß.") end if
+        item.arguments = item.arguments + arguments.stringValue
+      end if
+    end for
+    return true
+  end function
+
+  function completedCalls()
+    if (len(this.calls) > 0) != (this.finishReason == "tool_calls") then return _bad("Unvollständige Remote-Werkzeugantwort.") end if
+    seen = []
+    for each item in this.calls
+      if item.id == "" or item.name == "" or item.arguments == "" then return _bad("Unvollständiger Remote-Werkzeugaufruf.") end if
+      for each id in seen
+        if id == item.id then return _bad("Doppelte Remote-Werkzeug-ID.") end if
+      end for
+      seen = seen + [item.id]
+    end for
+    return this.calls
+  end function
+
+  function callHistory()
+    calls = []
+    for each item in this.calls
+      calls = calls + [item.toJson()]
+    end for
+    return json.stringify(json.array(calls))
   end function
 
   function stats()
@@ -356,4 +503,6 @@ struct RemoteSession
   function resultText()
     return this.result
   end function
+
+  function executionBackend() return "remote" end function
 end struct

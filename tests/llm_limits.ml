@@ -26,6 +26,12 @@ function main(args)
   try(session.configure(1, []))
   timedOut = try(session.generate(prompt, 64))
   if typeof(timedOut) != "error" or session.stats().finishReason != "timeout" then return error(1783, "timeout was not enforced") end if
+  longPrompt = strings.repeat(" ordinary", 200000)
+  interrupted = try(session.begin(longPrompt, 8))
+  if typeof(interrupted) != "error" or session.stats().finishReason != "timeout" then return error(1783, "timeout did not interrupt prompt preparation") end if
+  session.configure(0, [])
+  resumed = session.generate(prompt, 32)
+  if not strings.contains(resumed, "Berlin") then return error(1783, "session did not recover after interruption") end if
   session.close()
   model.close()
   print "LLM LIMITS [OK]"

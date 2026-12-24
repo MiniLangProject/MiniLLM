@@ -1,6 +1,7 @@
 *.sh text eol=lf
-scripts/generators.csv text eol=lf
+scripts/*.csv text eol=lf
 *.ml text eol=lf
 *.cpp text eol=lf
 *.h text eol=lf
 *.ps1 text eol=crlf
+VERSION text eol=lf

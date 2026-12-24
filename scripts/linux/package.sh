@@ -7,8 +7,8 @@ root="$repo/build"
 backend="${MLLM_BACKEND:-cpu}"
 case "$backend" in
   cpu) bin="$root/linux-x64"; suffix="" ;;
-  vulkan) bin="$root/linux-x64-vulkan"; suffix="-vulkan" ;;
-  *) echo "MLLM_BACKEND must be cpu or vulkan" >&2; exit 1 ;;
+  vulkan|cuda|opencl) bin="$root/linux-x64-$backend"; suffix="-$backend" ;;
+  *) echo "MLLM_BACKEND must be cpu, vulkan, cuda or opencl" >&2; exit 1 ;;
 esac
 packages="$root/packages"
 mkdir -p "$packages"
@@ -21,6 +21,12 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/MiniLLM-linux-x64$suffix"
 target="$stage/MiniLLM-linux-x64$suffix"
 cp "$bin/MiniLLCli" "$target/"
+cp "$bin/minillm_plugin_abi.so" "$target/"
+mkdir "$target/model-plugins"
+for source in "$repo/model-plugins/"*.ml; do
+  name="${source##*/}"
+  cp "$bin/model-plugins/minillm-model-${name%.ml}.so" "$target/model-plugins/"
+done
 cp "$repo/LICENSE" "$target/MINILLM_LICENSE"
 mkdir -p "$target/scripts/linux"
 cp "$repo/scripts/generators.csv" "$target/scripts/"
@@ -28,7 +34,7 @@ cp "$repo/scripts/linux/setup-generators.sh" "$target/scripts/linux/"
 cat > "$target/README.txt" <<'EOF'
 Place a GGUF model outside this package, then run:
   ./MiniLLCli --model /path/to/model.gguf --cpu
-Omit --cpu when using the Vulkan package with a compatible Vulkan driver.
+Omit --cpu when using a GPU package with the matching system driver.
 GPU builds require the system OpenCL loader. The CPU build supports chat only.
 Local image and speech generation uses the GPU OpenCL driver and optional model files.
 Run bash scripts/linux/setup-generators.sh flux3 (or sd35, drama3, all).

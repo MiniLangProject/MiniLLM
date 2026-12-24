@@ -34,6 +34,12 @@ function Prepare-MiniLLMImports {
   $source = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'kernels/generation.cl'))
   $literal = ConvertTo-Json -InputObject $source -Compress
   [IO.File]::WriteAllText((Join-Path $standard 'llm_generation_source.ml'), "package std.llm_generation_source`nfunction source() return $literal end function`n")
+  $assets = @('generators.csv', 'nemotron-assets.csv') | ForEach-Object {
+    [IO.File]::ReadAllText((Join-Path $RepositoryRoot "scripts/$_")).Replace("`r`n", "`n").TrimEnd()
+  }
+  $assets = $assets -join "`n"
+  $literal = ConvertTo-Json -InputObject $assets -Compress
+  [IO.File]::WriteAllText((Join-Path $standard 'llm_generator_assets.ml'), "package std.llm_generator_assets`nfunction csv() return $literal end function`n")
   return $importRoot
 }
 

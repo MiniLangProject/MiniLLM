@@ -5,6 +5,7 @@ param(
   [ValidateSet('All', 'Cli', 'Gui')]
   [string]$App = 'All',
   [switch]$CpuOnly,
+  [switch]$PortableCpu,
   [ValidateSet('CPU', 'Vulkan', 'CUDA', 'OpenCL')]
   [string]$Backend = 'Vulkan',
   [string]$NvrtcBin = '',
@@ -21,7 +22,7 @@ $compiler = Join-Path $compilerRoot 'build/mlc_win64.exe'
 if ($App -in @('All', 'Gui')) { $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGuiRoot }
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
-$options = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
+$options = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
 if ($CpuOnly) { $Backend = 'CPU' }
 switch ($Backend) {
   'CPU' {
@@ -55,7 +56,15 @@ switch ($Backend) {
     [IO.File]::WriteAllText((Join-Path $imports 'std/llm_device_source.ml'), "package std.llm_device_source`nfunction source() return $literal end function`n")
   }
 }
+$cpuKernels = Join-Path $PSScriptRoot 'build-cpu-kernels.ps1'
+if (!$PortableCpu -and (& $cpuKernels -Probe)) {
+  & $cpuKernels -Output $output
+  $options += '-DMLLM_CPU_AVX2=1'
+} else {
+  Write-Host 'Using the portable MiniLang CPU decoder.'
+}
 [IO.Directory]::CreateDirectory($output) | Out-Null
+& (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output $output
 if ($App -in @('All', 'Cli')) {
   & $compiler (Join-Path $repo 'apps/MiniLLCli.ml') (Join-Path $output 'MiniLLCli.exe') -I $imports --target windows-x64 @options
   if ($LASTEXITCODE -ne 0) { throw 'MiniLLCli compilation failed.' }

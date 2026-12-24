@@ -1,7 +1,7 @@
 // Opt-in Windows integration test with the installed multilingual Nemotron model.
 import std.llm_audio_windows as audio
 import std.llm_capture_windows as capture
-import std.llm_nemotron_windows as nemotron
+import std.llm_nemotron as nemotron
 import std.bytes as raw
 import std.math as math
 import std.string as strings
@@ -14,6 +14,7 @@ function main(args)
     stream = recognizer.stream()
     samples = audio.load(args[i])
     size = 3200
+    if i == 2 then size = 1973 end if
     offset = 0
     partial = ""
     while offset < len(samples)
@@ -30,6 +31,7 @@ function main(args)
       end if
     end while
     text = stream.finish()
+    if stream.finish() != text then return error(1797, "Nemotron finish changed an already completed transcript") end if
     stream.close()
     expected = args[3]
     if i == 2 then expected = "the quick brown fox" end if

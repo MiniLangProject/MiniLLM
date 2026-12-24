@@ -56,6 +56,7 @@ struct Module
   description
   executable
   tools
+  revision
 
   function tool(name)
     if len(this.tools) > 0 then
@@ -75,7 +76,7 @@ function modulesDirectory()
   return paths.join(root, "Modules")
 end function
 
-function _moduleFromManifest(location)
+function _moduleFromManifest(location, revision = "legacy")
   source = try(files.readAllText(location, 131072))
   if typeof(source) == "error" then return source end if
   doc = try(json.parse(source))
@@ -133,7 +134,15 @@ function _moduleFromManifest(location)
     end if
     tools = tools + [ModuleTool(fullName, text, parameters)]
   end for
-  return Module(id, name, description, exe, tools)
+  return Module(id, name, description, exe, tools, revision)
+end function
+
+function _loadInstalledModule(folder)
+  marker = paths.join(folder, "current")
+  if not fs.isFile(marker) then return _moduleFromManifest(paths.join(folder, "module.json")) end if
+  revision = files.readAllText(marker, 36)
+  if not uuid.isValid(revision) then return _bad("Installationskennung ist ungültig.") end if
+  return _moduleFromManifest(paths.join(paths.join(folder, revision), "module.json"), revision)
 end function
 
 function loadInstalled()
@@ -147,11 +156,9 @@ function loadInstalled()
   if len(names) > 0 then
     for i = 0 to len(names) - 1
       if _identifier(names[i]) then
-        manifest = paths.join(paths.join(root, names[i]), "module.json")
-        if fs.isFile(manifest) then
-          loaded = try(_moduleFromManifest(manifest))
-          if loaded is Module and loaded.id == names[i] then modules = modules + [loaded] end if
-        end if
+        folder = paths.join(root, names[i])
+        loaded = try(_loadInstalledModule(folder))
+        if loaded is Module and loaded.id == names[i] then modules = modules + [loaded] end if
       end if
     end for
   end if
@@ -166,15 +173,33 @@ function install(manifestPath)
   if typeof(root) == "error" then return root end if
   created = try(files.createDirectory(root))
   if typeof(created) == "error" then return created end if
-  destination = paths.join(root, module.id)
-  created = try(files.createDirectory(destination))
-  if typeof(created) == "error" then return created end if
-  executableName = paths.fileName(module.executable)
-  copied = try(fs.copyFile(module.executable, paths.join(destination, executableName), true))
-  if typeof(copied) == "error" then return copied end if
-  copied = try(fs.copyFile(manifestPath, paths.join(destination, "module.json"), true))
-  if typeof(copied) == "error" then return copied end if
-  return _moduleFromManifest(paths.join(destination, "module.json"))
+  folder = paths.join(root, module.id)
+  files.createDirectory(folder)
+  revision = uuid.v4()
+  destination = paths.join(folder, revision)
+  files.createDirectory(destination)
+  executable = paths.join(destination, paths.fileName(module.executable))
+  manifest = paths.join(destination, "module.json")
+  temporary = paths.join(folder, revision + ".tmp")
+  installed = try(_publishModule(module, manifestPath, executable, manifest, temporary, paths.join(folder, "current"), revision))
+  if typeof(installed) == "error" then
+    if fs.isFile(temporary) then fs.delete(temporary) end if
+    if fs.isFile(manifest) then fs.delete(manifest) end if
+    if fs.isFile(executable) then fs.delete(executable) end if
+    ignored = try(files.removeDirectory(destination))
+  end if
+  return installed
+end function
+
+function _publishModule(module, manifestPath, executable, manifest, temporary, marker, revision)
+  // Publish only after staging and validating a complete, immutable installation.
+  fs.copyFile(module.executable, executable, false)
+  fs.copyFile(manifestPath, manifest, false)
+  installed = _moduleFromManifest(manifest, revision)
+  if installed.id != module.id or installed.executable != executable then return _bad("Modulmanifest wurde während der Installation geändert.") end if
+  fs.writeAllText(temporary, revision)
+  files.atomicMove(temporary, marker, true)
+  return installed
 end function
 
 function _pointer(value, offset)

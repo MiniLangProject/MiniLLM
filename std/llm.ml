@@ -148,6 +148,7 @@ struct Session
       if piece is void then break end if
     end while
     if this.handle.reason == "timeout" then return _error("generation timed out") end if
+    if this.handle.reason == "cancel" then return _error("generation cancelled") end if
     return this.resultText()
   end function
 

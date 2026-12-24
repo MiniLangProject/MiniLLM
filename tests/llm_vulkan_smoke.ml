@@ -92,7 +92,7 @@ function checkLowBit(gpu)
     input[i] = (i % 23 - 11) * 0.125
   end for
   packed = tensor.packFloat32(input)
-  for each kind in [gguf.TYPE_Q3_K, gguf.TYPE_IQ3_XXS, gguf.TYPE_IQ4_XS]
+  for each kind in [gguf.TYPE_Q2_K, gguf.TYPE_Q3_K, gguf.TYPE_IQ2_XXS, gguf.TYPE_IQ2_XS, gguf.TYPE_IQ3_XXS, gguf.TYPE_IQ4_XS]
     stride = gguf.tensorLayout(kind)[1]
     weights = bytes(stride * 2)
     for row = 0 to 1
@@ -101,6 +101,10 @@ function checkLowBit(gpu)
         weights[first + i] = (i * 13 + row * 71) & 255
       end for
       scale = first
+      if kind == gguf.TYPE_Q2_K then
+        scale += 80
+        raw.writeU16LE(weights, scale + 2, 0x3800)
+      end if
       if kind == gguf.TYPE_Q3_K then scale += 108 end if
       raw.writeU16LE(weights, scale, 0x3c00)
     end for
@@ -108,6 +112,16 @@ function checkLowBit(gpu)
     expected = matrix.multiply(input)
     actual = tensor.unpackFloat32(gpu.matrixVector(weights, packed, 256, 2, kind))
     if expected != actual then return error(1795, "CPU/Vulkan quantization mismatch for " + gguf.tensorTypeName(kind)) end if
+    if kind == gguf.TYPE_Q2_K or kind == gguf.TYPE_IQ2_XXS or kind == gguf.TYPE_IQ2_XS then
+      // Reusing the same job with new input and weights must overwrite both buffers.
+      streamed = tensor.unpackFloat32(gpu.multiplyStreamed(weights, packed, 256, 2, kind))
+      if expected != streamed then return error(1795, "Vulkan streamed quantization mismatch for " + gguf.tensorTypeName(kind)) end if
+      weights[stride div 2] = weights[stride div 2] ^ 127
+      changedInput = array(256, 0.25)
+      expected = matrix.multiply(changedInput)
+      streamed = tensor.unpackFloat32(gpu.multiplyStreamed(weights, tensor.packFloat32(changedInput), 256, 2, kind))
+      if expected != streamed then return error(1795, "Vulkan streamed weight update mismatch for " + gguf.tensorTypeName(kind)) end if
+    end if
   end for
   return true
 end function

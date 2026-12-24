@@ -3,6 +3,7 @@
 import std.llm_chat as chat
 import std.llm_settings as cfg
 import std.llm_generation as generation
+import std.llm_model_plugins as plugins
 import std.llm_playback as playback
 import std.llm_narration as narration
 import std.llm_transcription as transcription
@@ -12,6 +13,7 @@ import std.time as clock
 import std.threading as threads
 
 #if TARGET_OS == "windows"
+import std.llm_setup as setup
 extern function _writeStdout(fd as i32, text as cstr, count as u32) from "ucrtbase.dll" symbol "_write" returns i32
 #else
 extern function _writeStdout(fd as i32, text as cstr, count as u64) from "libc.so.6" symbol "write" returns i64
@@ -26,7 +28,11 @@ end function
 
 function _usage()
   print "usage: MiniLLCli --list-generators"
+  print "       MiniLLCli --list-models"
   print "       MiniLLCli --check-generators"
+#if TARGET_OS == "windows"
+  print "       MiniLLCli --setup-generator sd35|sd35-int8|flux3|flux3-int8|drama3"
+#endif
   print "       MiniLLCli --generate sd35|sd35-int8|flux3|flux3-int8|drama3 --prompt TEXT --output FILE.png|FILE.wav"
   print "       [--seed N] [--backend auto|opencl] [--timeout-ms N]"
   print "       Images: [--width N] [--height N] [--steps N] [--mosaic-columns 1..4] [--mosaic-rows 1..4] [--count N]"
@@ -40,7 +46,7 @@ function _usage()
   print "       [--seed N] [--repeat-penalty N] [--max-tool-calls N] [--system TEXT]"
   print "       [--reasoning auto|off|on|low|medium|high] (off/on: Qwen3, Qwen3.5 and Qwen3.8)"
   print "       [--timeout-ms N] [--stop TEXT] [--max-summary-chars N]"
-  print "       [--projector FILE.gguf] [--chat-profile auto|qwen3|qwen35|qwen25|chatml|llama3|qwen3asr|harmony|mistral]"
+  print "       [--projector FILE.gguf] [--chat-profile auto|qwen3|qwen35|qwen25|chatml|llama3|llama4|qwen3asr|harmony|mistral]"
   print "       [--context-overflow drop_oldest|summarize|error] [--read-aloud|--read-aloud-live] [--voice 1|2|3|random]"
   print "       MiniLLCli --serve --model MODEL.gguf [--model-id ID] [--model OTHER.gguf]"
   print "       [--host IPv4] [--port N] (default: 127.0.0.1:8080)"
@@ -206,7 +212,46 @@ function _readReply(conversation, answer, voice)
   return reopened
 end function
 
+function _listModels()
+  registry = plugins.installed()
+  for each loader in registry.loaders
+    print loader.architecture + "  " + loader.name
+  end for
+  for each preset in registry.presets
+    print preset.title + "  " + preset.downloadUrl()
+    if preset.projector != "" then print "  Projector: " + preset.projectorUrl() end if
+  end for
+  for each generator in registry.generators
+    print generator.key + "  " + generator.name
+    for each asset in generator.assets
+      print "  " + asset.filename + "  " + asset.url + "  " + asset.sha256
+    end for
+  end for
+  for each id in registry.byId.keysArray()
+    speech = plugins.streamingSpeech(id)
+    if speech is void then continue end if
+    print id + "  " + speech.name + " (" + speech.platform + ")"
+    for each asset in speech.assets
+      print "  " + asset.filename + "  " + asset.url + "  " + asset.sha256
+    end for
+  end for
+  for each failure in registry.failures
+    print failure
+  end for
+  if len(registry.failures) != 0 then return 1 end if
+  return 0
+end function
+
 function main(args)
+#if TARGET_OS == "windows"
+  if len(args) == 2 and args[0] == "--setup-generator" then
+    folder = try(setup.install(args[1]))
+    if typeof(folder) == "error" then print folder.message return 1 end if
+    print "Model files ready in " + folder
+    return 0
+  end if
+#endif
+  if len(args) == 1 and args[0] == "--list-models" then return _listModels() end if
   if len(args) == 1 and args[0] == "--check-generators" then
     result = try(generation.checkDevice())
     if typeof(result) == "error" then print result.message return 1 end if
@@ -276,7 +321,7 @@ function main(args)
     if serve then print "Reading replies is only available in interactive chat." return 2 end if
     if voice == "" then voice = "1" end if
     if voice != "1" and voice != "2" and voice != "3" and voice != "random" then print "Choose voice 1, 2, 3 or random." return 2 end if
-    if not generation.available() or generation.find("drama3").missing(generation.directory()) != "" then
+    if not generation.available() or not generation.speechReady() then
       print "Reading replies requires a GPU build and the Drama 3 model."
       return 2
     end if

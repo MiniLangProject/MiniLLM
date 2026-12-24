@@ -4,115 +4,25 @@ package std.llm_loaders
 
 import std.llm_gguf as gguf
 import std.ds.hashmap as map
-import std.llm_llama_cpu as llama
-import std.llm_qwen35_cpu as qwen
-import std.llm_lfm2_cpu as lfm2
-import std.llm_llama4_cpu as llama4
-import std.llm_gpt_oss as oss
+import std.llm_model_plugins as plugins
 import std.llm_tokenizer as tokenizer
 import std.math as math
 import std.string as strings
-#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-import std.llm_qwen_gpu as gpu
-import std.llm_qwen_vision as vision
-import std.llm_qwen_audio as asr
-#endif
 
-struct Loader
-  architecture
-  name
-  recognize
-  readDecoder
-  openGraph
-  recurrent
-  media
-  projectorKey
-  projectorFlag
-  projectorType
-  projectorDimension
-  openProjector
-end struct
-
-function _isAsr(file)
-  return strings.contains(file.scalar("tokenizer.chat_template", ""), "<asr_text>")
-end function
-
-function _readQwen3(file)
-  return qwen.readDenseModel(file, "qwen3", false)
-end function
-
-function _readLlama(file)
-  return llama.readModel(file, "llama")
-end function
-
-function _readMistral(file)
-  return llama.readModel(file, "mistral3")
-end function
-
-function _readAsr(file)
-  return qwen.readDenseModel(file, "qwen3vl", true)
-end function
-
-function _readQwen3VlMoe(file)
-  return qwen.readDenseModel(file, "qwen3vlmoe", false)
-end function
-
-function _readQwen3Next(file)
-  return qwen.readModel(file, "qwen3next")
-end function
-
-function _readLfm2(file)
-  return lfm2.readModel(file)
-end function
-
-function _readLlama4(file)
-  return llama4.readModel(file)
-end function
-
-#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-function _openImage(path, compute, model)
-  if len(model.ropeSections) < 3 then return error(1796, "Qwen model lacks image position metadata") end if
-  return vision.open(path, compute, model.width)
-end function
-
-function _openAudio(path, compute, model)
-  return asr.open(path, compute, model.width)
-end function
-#endif
-
-// Each entry owns the variant predicate and its decoder, graph and projector
-// hooks. openGraph returns a decoder session with a batch size and greedy
-// selection flag, or void if that session layout cannot run as a GPU graph.
 function registered()
-  graph = void
-  image = void
-  audio = void
-#if defined(MLLM_MINILANG_VULKAN) or defined(MLLM_MINILANG_CUDA) or defined(MLLM_MINILANG_OPENCL)
-  graph = gpu.open
-  image = _openImage
-  audio = _openAudio
-#endif
-  return [
-    Loader("llama", "Llama 3", void, _readLlama, graph, false, "", "", "", "", "", void),
-    Loader("mistral3", "Mistral 3", void, _readMistral, graph, false, "", "", "", "", "", void),
-    Loader("qwen3", "Qwen3", void, _readQwen3, graph, false, "", "", "", "", "", void),
-    Loader("gpt-oss", "OpenAI gpt-oss", void, oss.readModel, graph, false, "", "", "", "", "", void),
-    Loader("qwen35", "Qwen3.5", void, qwen.readModel, graph, true, "image", "clip.projector_type", "clip.has_vision_encoder", "qwen3vl_merger", "clip.vision.projection_dim", image),
-    Loader("qwen3vl", "Qwen3 ASR", _isAsr, _readAsr, graph, false, "audio", "clip.audio.projector_type", "clip.has_audio_encoder", "qwen3a", "clip.audio.projection_dim", audio),
-    Loader("qwen3vlmoe", "Qwen3-VL MoE", void, _readQwen3VlMoe, void, false, "", "", "", "", "", void),
-    Loader("qwen3next", "Qwen3 Next", void, _readQwen3Next, void, true, "", "", "", "", "", void),
-    Loader("lfm2", "LFM2", void, _readLfm2, void, true, "", "", "", "", "", void),
-    Loader("llama4", "Llama 4", void, _readLlama4, void, false, "", "", "", "", "", void)
-  ]
+  return plugins.installed().loaders
 end function
 
 function find(file)
   architecture = file.scalar("general.architecture", "")
+  fallback = void
   for each entry in registered()
     if entry.architecture != architecture then continue end if
     recognize = entry.recognize
-    if recognize is void or recognize(file) then return entry end if
+    if recognize is void then fallback = entry
+    else if recognize(file) then return entry end if
   end for
+  return fallback
 end function
 
 struct Compatibility
@@ -149,6 +59,8 @@ end function
 function _tensorInfo(file, entry, projector)
   draftStart = _draftStart(file, entry)
   hasOutput = not projector and file.tensors.has("output.weight")
+  architecture = file.scalar("general.architecture", "")
+  pagedExperts = not projector and (architecture == "qwen3next" or architecture == "qwen3vlmoe" or architecture == "llama4")
   seen = map.HashMap.new()
   formats = []
   unsupported = []
@@ -163,6 +75,7 @@ function _tensorInfo(file, entry, projector)
       formats = formats + [format]
       if tensor.byteCount <= 0 then unsupported = unsupported + [format] end if
     end if
+    if pagedExperts and strings.endsWith(name, "_exps.weight") then continue end if
     if tensor.byteCount > gguf.MAX_TENSOR_BYTES then oversized = oversized + 1 end if
     if tensor.byteCount <= gguf.MAX_TENSOR_BYTES and (not hasOutput or name != "token_embd.weight") then resident = resident + tensor.byteCount end if
   end for

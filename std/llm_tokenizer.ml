@@ -5,6 +5,7 @@ import std.ds.hashmap as map
 import std.ds.list as lists
 import std.llm_unicode as unicode
 import std.string as strings
+import std.time as clock
 
 const TOKENIZER_ERROR = 1792
 const MAX_PIECE_BYTES = 4096
@@ -146,6 +147,11 @@ function _endOfPiece(data, starts, kinds, begin, count, numberLimit)
   return next
 end function
 
+function _tokenizationInterrupted(deadline)
+  if deadline is void then return false end if
+  return threadStopRequested() or (deadline != 0 and clock.ticks() >= deadline)
+end function
+
 struct Tokenizer
   tokens
   ids
@@ -185,11 +191,11 @@ struct Tokenizer
     return slice(result, 0, count)
   end function
 
-  function _encodePiece(data, offset, length, output)
-    return this.encodeSegment(data, offset, length, output, "")
+  function encodeSegment(data, offset, length, output, suffix)
+    return this._encodeSegment(data, offset, length, output, suffix, void)
   end function
 
-  function encodeSegment(data, offset, length, output, suffix)
+  function _encodeSegment(data, offset, length, output, suffix, deadline)
     if length > MAX_PIECE_BYTES then return error(TOKENIZER_ERROR, "BPE segment exceeds 4096 bytes") end if
     symbols = array(length)
     for i = 0 to length - 1
@@ -198,6 +204,7 @@ struct Tokenizer
     if suffix != "" then symbols[length - 1] = symbols[length - 1] + suffix end if
     count = length
     while count > 1
+      if _tokenizationInterrupted(deadline) then return false end if
       best = -1
       bestRank = 2147483647
       for i = 0 to count - 2
@@ -224,7 +231,8 @@ struct Tokenizer
     return true
   end function
 
-  function _text(text, output)
+  function _text(text, output, deadline)
+    if _tokenizationInterrupted(deadline) then return false end if
     if text == "" then return true end if
     data = bytes(text)
     starts = array(len(data))
@@ -235,35 +243,42 @@ struct Tokenizer
     if this.qwen then numberLimit = 1 end if
     at = 0
     while at < count
+      if _tokenizationInterrupted(deadline) then return false end if
       next = 0
       if this.harmony then next = _casedEnd(data, starts, kinds, at, count, 3, true)
       else if this.tekken then next = _casedEnd(data, starts, kinds, at, count, 1, false)
       else next = _endOfPiece(data, starts, kinds, at, count, numberLimit) end if
       if next <= at or next > count then return error(TOKENIZER_ERROR, "invalid UTF-8 token boundary") end if
-      encoded = this._encodePiece(data, starts[at], ends[next - 1] - starts[at], output)
+      if not this._encodeSegment(data, starts[at], ends[next - 1] - starts[at], output, "", deadline) then return false end if
       at = next
     end while
     return true
   end function
 
   function tokenize(text, addSpecial)
+    return this.tokenizeForPrompt(text, addSpecial, void)
+  end function
+
+  function tokenizeForPrompt(text, addSpecial, deadline)
     if typeof(text) != "string" then return error(TOKENIZER_ERROR, "prompt must be a string") end if
+    if _tokenizationInterrupted(deadline) then return end if
     result = lists.List.new()
     if addSpecial and this.addBos and this.bos >= 0 then result.add(this.bos) end if
     if not addSpecial then
-      encoded = this._text(text, result)
+      if not this._text(text, result, deadline) then return end if
       return result.toArray()
     end if
     at = 0
     start = 0
     while at < len(text)
+      if at % 256 == 0 and _tokenizationInterrupted(deadline) then return end if
       if text[at] == "<" or (this.tekken and text[at] == "[") then
         best = ""
         for each token in this.special
           if len(token) > len(best) and at + len(token) <= len(text) and strings.substr(text, at, len(token)) == token then best = token end if
         end for
         if best != "" then
-          if at > start then encoded = this._text(strings.substr(text, start, at - start), result) end if
+          if at > start and not this._text(strings.substr(text, start, at - start), result, deadline) then return end if
           if at != 0 or not this.addBos or this.ids.get(best) != this.bos then result.add(this.ids.get(best)) end if
           at = at + len(best)
           start = at
@@ -274,13 +289,13 @@ struct Tokenizer
         at = at + 1
       end if
     end while
-    if start < len(text) then encoded = this._text(strings.substr(text, start, len(text) - start), result) end if
+    if start < len(text) and not this._text(strings.substr(text, start, len(text) - start), result, deadline) then return end if
     return result.toArray()
   end function
 end struct
 
 function _supports(kind, pre)
-  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken" or pre == "lfm2")
+  return kind == "gpt2" and (pre == "llama-bpe" or pre == "llama3" or pre == "llama4" or pre == "qwen35" or pre == "qwen2" or pre == "gpt-4o" or pre == "tekken" or pre == "lfm2")
 end function
 
 function supports(model)
@@ -326,6 +341,7 @@ function load(model)
     if id >= 0 and id < len(tokens) then ending.set(id, true) end if
   end for
   specials = ["<|end_of_text|>", "<|eot_id|>", "<|eom_id|>", "<|endoftext|>", "<|im_end|>"]
+  if pre == "llama4" then specials = specials + ["<|eot|>"] end if
   harmony = pre == "gpt-4o"
   if harmony then specials = specials + ["<|return|>", "<|call|>"] end if
   for i = 0 to len(specials) - 1

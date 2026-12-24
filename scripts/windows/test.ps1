@@ -19,8 +19,24 @@ if ($Backend -ne 'Vulkan') { $outputFolder += "-$($Backend.ToLowerInvariant())" 
 [IO.Directory]::CreateDirectory((Join-Path $repo $outputFolder)) | Out-Null
 if ($Backend -ne 'Vulkan') {
   & (Join-Path $PSScriptRoot 'build.ps1') -App Cli -CompilerRoot $CompilerRoot -Backend $Backend -NvrtcBin $NvrtcBin
+} else {
+  & (Join-Path $PSScriptRoot 'build-model-plugins.ps1') -Compiler $compiler -Imports $imports -Output (Join-Path $repo $outputFolder)
 }
-$runtimeOptions = @('--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$runtimeOptions = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '24g')
+$previousAppData = $env:APPDATA
+$env:APPDATA = Join-Path $repo ("$outputFolder/smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+[IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
+try {
+  foreach ($name in @('llm_json_roundtrip', 'llm_hub_cache', 'llm_model_plugins')) {
+    $standalone = Join-Path $repo "$outputFolder/$name.exe"
+    & $compiler (Join-Path $repo "tests/$name.ml") $standalone -I $imports --target windows-x64 @runtimeOptions
+    if ($LASTEXITCODE -ne 0) { throw "MiniLang $name compilation failed." }
+    & $standalone
+    if ($LASTEXITCODE -ne 0) { throw "MiniLang $name failed." }
+  }
+} finally {
+  $env:APPDATA = $previousAppData
+}
 $generationTest = Join-Path $repo "$outputFolder/llm_generation_smoke.exe"
 & $compiler (Join-Path $repo 'tests/llm_generation_smoke.ml') $generationTest -I $imports --target windows-x64 @runtimeOptions
 if ($LASTEXITCODE -ne 0) { throw 'MiniLang generation smoke compilation failed.' }
@@ -253,18 +269,19 @@ if ($WithHubDownload) {
       throw 'MiniLLMGui Hugging Face model preview failed.'
     }
     $previewFolder = Join-Path $hubAppData 'MiniLLM/Models/bartowski--Qwen_Qwen3.5-2B-GGUF'
-    if (@(Get-ChildItem -LiteralPath $previewFolder -File -ErrorAction SilentlyContinue).Count -ne 0) {
+    if (@(Get-ChildItem -LiteralPath $previewFolder -Recurse -File -ErrorAction SilentlyContinue).Count -ne 0) {
       throw 'The preview must not save the complete model.'
     }
     $hubProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-hub', 'tensorblock/tinyllama-15M-GGUF', 'tinyllama-15M-Q2_K.gguf', ('"' + $hubOutput + '"')) -Wait -PassThru -WindowStyle Hidden
   } finally {
     $env:APPDATA = $previousAppData
   }
-  $hubModel = Join-Path $hubAppData 'MiniLLM/Models/tensorblock--tinyllama-15M-GGUF/tinyllama-15M-Q2_K.gguf'
-  if ($hubProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $hubModel) -or
+  $hubRepo = Join-Path $hubAppData 'MiniLLM/Models/tensorblock--tinyllama-15M-GGUF'
+  $hubModels = @(Get-ChildItem -LiteralPath $hubRepo -Recurse -File -Filter 'tinyllama-15M-Q2_K.gguf' -ErrorAction SilentlyContinue)
+  if ($hubProcess.ExitCode -ne 0 -or $hubModels.Count -ne 1 -or $hubModels[0].Directory.Name -notlike 'rev-*' -or
       -not (Test-Path -LiteralPath $hubOutput) -or
-      -not ((Get-Content -LiteralPath $hubOutput -Raw).Contains($hubModel)) -or
-      (Get-Item -LiteralPath $hubModel).Length -lt 1000000) {
+      -not ((Get-Content -LiteralPath $hubOutput -Raw).Contains($hubModels[0].FullName)) -or
+      $hubModels[0].Length -lt 1000000) {
     throw 'MiniLLMGui Hugging Face download smoke test failed.'
   }
 }
@@ -395,23 +412,34 @@ if ($WithMedia) {
     (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') `
     $audioFixture
   if ($LASTEXITCODE -ne 0) { throw 'MiniLang media integration test failed.' }
+  function Start-IsolatedMediaSmoke {
+    param([string[]]$Arguments)
+    $savedAppData = $env:APPDATA
+    $env:APPDATA = Join-Path $repo ("$outputFolder/media-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+      [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
+      return Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+    } finally {
+      $env:APPDATA = $savedAppData
+    }
+  }
   $imageOutput = Join-Path $repo "$outputFolder/gui_image_smoke_test.txt"
   Remove-Item -LiteralPath $imageOutput -ErrorAction SilentlyContinue
-  $imageProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-image', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $visionFixture + '"'), ('"' + $imageOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+  $imageProcess = Start-IsolatedMediaSmoke -Arguments @('--smoke-image', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $visionFixture + '"'), ('"' + $imageOutput + '"'))
   if ($imageProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $imageOutput) -or
       (Get-Content -LiteralPath $imageOutput -Raw) -notmatch 'red') {
     throw 'MiniLLMGui image smoke test failed.'
   }
   $wrongMediaOutput = Join-Path $repo "$outputFolder/gui_wrong_media_smoke_test.txt"
   Remove-Item -LiteralPath $wrongMediaOutput -ErrorAction SilentlyContinue
-  $wrongMediaProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $wrongMediaOutput + '"')) -Wait -PassThru -WindowStyle Hidden
-  if ($wrongMediaProcess.ExitCode -eq 0 -or -not (Test-Path -LiteralPath $wrongMediaOutput) -or
+  $wrongMediaProcess = Start-IsolatedMediaSmoke -Arguments @('--smoke-audio', ('"' + [IO.Path]::GetFullPath($ModelPath) + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen_Qwen3.5-2B-bf16.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $wrongMediaOutput + '"'))
+  if (-not (Test-Path -LiteralPath $wrongMediaOutput) -or
       -not ((Get-Content -LiteralPath $wrongMediaOutput -Raw).Contains('kein Audio'))) {
     throw 'MiniLLMGui media capability check failed.'
   }
   $audioOutput = Join-Path $repo "$outputFolder/gui_audio_smoke_test.txt"
   Remove-Item -LiteralPath $audioOutput -ErrorAction SilentlyContinue
-  $audioProcess = Start-Process -FilePath $gui -WorkingDirectory $repo -ArgumentList @('--smoke-audio', ('"' + (Join-Path $repo 'build/Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $audioOutput + '"')) -Wait -PassThru -WindowStyle Hidden
+  $audioProcess = Start-IsolatedMediaSmoke -Arguments @('--smoke-audio', ('"' + (Join-Path $repo 'build/Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + (Join-Path $repo 'build/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf') + '"'), ('"' + $audioFixture + '"'), ('"' + $audioOutput + '"'))
   if ($audioProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $audioOutput) -or
       (Get-Content -LiteralPath $audioOutput -Raw) -notmatch 'Hallo Welt' -or
       (Get-Content -LiteralPath $audioOutput -Raw).Contains('<asr_text>')) {

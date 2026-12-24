@@ -24,6 +24,8 @@ const TYPE_Q3_K = 11
 const TYPE_Q4_K = 12
 const TYPE_Q5_K = 13
 const TYPE_Q6_K = 14
+const TYPE_IQ2_XXS = 16
+const TYPE_IQ2_XS = 17
 const TYPE_IQ3_XXS = 18
 const TYPE_IQ4_XS = 23
 const TYPE_BF16 = 30
@@ -185,6 +187,8 @@ function tensorLayout(kind)
   if kind == TYPE_Q4_K then return [256, 144] end if
   if kind == TYPE_Q5_K then return [256, 176] end if
   if kind == TYPE_Q6_K then return [256, 210] end if
+  if kind == TYPE_IQ2_XXS then return [256, 66] end if
+  if kind == TYPE_IQ2_XS then return [256, 74] end if
   if kind == TYPE_IQ3_XXS then return [256, 98] end if
   if kind == TYPE_IQ4_XS then return [256, 136] end if
   return
@@ -205,6 +209,8 @@ function tensorTypeName(kind)
   if kind == TYPE_Q4_K then return "Q4_K" end if
   if kind == TYPE_Q5_K then return "Q5_K" end if
   if kind == TYPE_Q6_K then return "Q6_K" end if
+  if kind == TYPE_IQ2_XXS then return "IQ2_XXS" end if
+  if kind == TYPE_IQ2_XS then return "IQ2_XS" end if
   if kind == TYPE_IQ3_XXS then return "IQ3_XXS" end if
   if kind == TYPE_IQ4_XS then return "IQ4_XS" end if
   return "GGML #" + str(kind)
@@ -228,6 +234,7 @@ struct ModelFile
   progress
   readBytes
   readTotal
+  pageExperts = false
 
   function scalar(key, fallback = void)
     entry = this.metadata.get(key)
@@ -258,10 +265,13 @@ struct ModelFile
   end function
 
   function tensorOffset(tensor)
+    if tensor.byteCount > MAX_TENSOR_BYTES then return _bad("tensor exceeds the resident tensor size limit: " + tensor.name) end if
+    return this.tensorLocation(tensor)
+  end function
+
+  function tensorLocation(tensor)
     if this.file is void then return _bad("GGUF file is closed") end if
-    if tensor.byteCount <= 0 or tensor.byteCount > MAX_TENSOR_BYTES then
-      return _bad("unsupported tensor encoding or size: " + tensor.name)
-    end if
+    if tensor.byteCount <= 0 then return _bad("unsupported tensor encoding: " + tensor.name) end if
     offset = this.dataOffset + tensor.offset
     if offset < this.dataOffset or offset > this.fileSize or tensor.byteCount > this.fileSize - offset then
       return _bad("GGUF tensor data outside file: " + tensor.name)

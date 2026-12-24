@@ -3,28 +3,29 @@
 MiniLLM is a native LLM library and chat application for MiniLang. It also
 supports [local image and speech generation](#local-image-and-speech-generation).
 Building MiniLLM requires a separate [MiniLangCompilerML](https://github.com/MiniLangProject/MiniLangCompilerML)
-checkout. On Windows, point to that checkout with `MINILANG_HOME` or
+checkout with the MiniLang 1.3.37 toolchain. On Windows, point to that checkout with `MINILANG_HOME` or
 `-CompilerRoot`. The build script assembles the MiniLang standard library and
-the MiniLLM modules under `build/imports/`, a Git-ignored directory.
+the MiniLLM modules under `build/imports/`, a Git-ignored directory. The JSON
+reader uses `std.json` from the compiler checkout.
 
 | Directory | Contents |
 | --- | --- |
 | `std/` | MiniLang modules for models, chat, agents, permissions, extensions, projects, settings, and downloads |
 | `apps/` | Windows desktop chat and terminal chat in MiniLang |
+| `model-plugins/` | Loaders, generation hooks, and model download catalogs |
 | `scripts/` | Build, launch, and test scripts for Windows and Linux |
 | `examples/` | Example configurations |
 | `modules/` | A native MiniLang agent module example |
 | `tests/` | LLM integration tests |
 
 `std.llm` reads GGUF files and runs models in the MiniLang process. The
-tokenizer, CPU inference, and sampling are implemented in MiniLang. Vulkan
+tokenizer, portable CPU decoder, and sampling are implemented in MiniLang. Vulkan
 kernels are generated as SPIR-V from MiniLang. CUDA and OpenCL share GPU
 kernels that MiniLang loads and executes through the drivers. Windows and
-Linux use system libraries to read images and audio. The chat build and runtime
-are independent of `llama.cpp`, GGML, and `libmtmd`.
+Linux use system libraries to read images and audio.
 
 `std.llm_chat` provides chat, agents, and tool calls. Tool handlers and
-optional approval callbacks are MiniLang functions. Chat inference runs directly in the local application process.
+optional approval callbacks are MiniLang functions.
 
 ## Backends
 
@@ -53,6 +54,22 @@ MLLM_BACKEND=vulkan bash scripts/linux/build.sh
 MLLM_BACKEND=opencl bash scripts/linux/build.sh
 MLLM_BACKEND=cuda MINILLM_NVRTC_LIB=/path/to/cuda-12/lib64 bash scripts/linux/build.sh
 ```
+
+On Windows x64 the build looks for the Visual Studio x64 assembler and
+linker. If available, it builds `MiniLLMCpu.dll` with no C runtime dependency.
+Keep this library beside the executable. Use `-PortableCpu` to build without
+it. A client compiling MiniLLM directly can call
+`scripts/windows/build-cpu-kernels.ps1 -Output <executable-directory>`
+before compiling with `-DMLLM_CPU_AVX2=1`.
+
+The CLI reports `cpu-avx2` for accelerated dense Qwen3.5 text inference
+on CPUs with AVX2, FMA, F16C and OS support for YMM state. The decoder
+uses FP32 activations, reuses each unpacked weight row across a batch,
+and saves up to four recurrent checkpoints at 32-token boundaries.
+It supports aligned Q4_K, Q5_K, Q6_K, Q8_0 and F32 projections. Other
+formats, projectors, incompatible CPUs, and Linux use the portable CPU path
+when CPU inference is selected. FP32 rounding can change token choices
+compared with the scalar double-precision implementation.
 
 The CUDA build uses CUDA 12 NVRTC to compile PTX and embeds it in the
 executables. Set the target with `-CudaArchitecture` on Windows or
@@ -126,10 +143,18 @@ or `http://localhost:11434/v1` for a local Ollama server. Enter an API key in
 the profile or set the name of the environment variable that contains it.
 Windows DPAPI encrypts keys entered in the editor for the current Windows
 user. Remote profiles stream text and can include excerpts from attached
-text files. Images, audio, and MiniLang tools use local profiles. The chosen
-remote server receives the chat history and any excerpts included with the
-message. Turn off the token statistics option if the server doesn't accept
-streaming usage requests.
+text files. Image and audio input require a local profile. The chosen remote
+server receives the chat history and any excerpts included with the message.
+Turn off token statistics if the server doesn't accept streaming usage requests.
+
+Remote models that support function tools in streamed Chat Completions can
+also use locally executed tools. In **Tools and permissions**, enable the
+desired plugins and select **Send tool data to provider** for that chat.
+MiniLLM sends the available tool descriptions and the results of tool calls
+to the configured provider. Tool sharing is off by default. When sharing or
+a group is disabled, MiniLLM omits its saved tool calls and results from new
+remote requests. Providers that only support tools through the Responses API
+need a Chat Completions gateway that implements streaming tool calls.
 
 The model catalog searches public GGUF repositories on Hugging Face and
 ModelScope. Choose the source, sort by downloads or recent updates, then
@@ -150,6 +175,10 @@ On Windows, Hugging Face models live under
 `%APPDATA%\MiniLLM\Models\<author>--<repository>`. ModelScope models live under
 `%APPDATA%\MiniLLM\Models\ModelScope\<author>--<repository>`.
 Both sources appear in **Local models** and can be selected for a profile.
+The native Vulkan decoder supports the LFM2 350M, Qwen3-VL MoE 30B,
+Qwen3 Next 80B and Llama 4 Scout presets. The MoE decoders load the selected
+experts on demand. An SSD helps shorten prompt processing for these models.
+
 The GUI saves profiles and the default selection in
 `%APPDATA%\MiniLLM\model-profiles.json`. It can import the previous
 `settings.json` as a profile on first use. The workspace index lives in
@@ -161,9 +190,21 @@ it. Deletion requires confirmation. Select **No project** in the move menu to
 remove the project assignment. Moving a chat preserves its history and
 permissions.
 
-A project links a selected directory. Use the permissions tab to enable tools
-for the active chat. When the chat is empty, the tab sets defaults for new
-chats. By default, the agent can list and read project files, search other saved
+A project links a selected directory. Use the permissions tab to enable
+plugins for the active chat. With no chat selected, the tab sets defaults for
+new chats. Saved changes apply when the next request starts. The built-in groups are:
+
+- **Web research** searches public sources and extracts text from URLs found
+  during the current request. Set `TAVILY_API_KEY` in the GUI's environment
+  before launch. The search service receives search terms and selected source URLs.
+- **Project files and memory** provides the existing folder and chat-context
+  tools with their individual read/write permissions.
+- **Agentic project work** records work plans, previews and applies exact
+  text replacements, and checks project files for valid JSON or literal text.
+  File actions also require the corresponding project-file permissions.
+
+Existing profiles keep their project-file settings. By default, the agent can
+list and read project files, search other saved
 chats in the project, and read project memory. Enable write access separately.
 The available project tools are `list_project_files`, `read_project_file`,
 `write_project_file`, `search_project_chats`, `read_project_memory`, and
@@ -187,11 +228,15 @@ manifest and MiniLang source.
 
 Module executables inherit the current Windows user's permissions. Chat
 permissions control which tools the model can call. Install modules from
-sources you trust.
+sources you trust. Grants apply to a particular installed revision and tool.
+Approve tools again after reinstalling their module or upgrading from older,
+unversioned grants.
 
 The built-in downloader supports publicly accessible Hugging Face repositories.
 For protected repositories, download through an authorized Hugging Face session
-and open the GGUF file from disk.
+and open the GGUF file from disk. Downloads are cached by source, repository,
+and revision. Models downloaded by older versions remain visible in the list
+of installed models.
 
 Pass a model path at startup to load it immediately. Press Enter to send a
 message and Shift+Enter to insert a line break. The settings drawer also
@@ -237,15 +282,15 @@ matching audio projector. The app also finds the Qwen3-ASR 0.6B Q8_0 pair
 downloaded from the built-in Hugging Face model preset. Qwen3-ASR requires a GPU build.
 
 For live text as you speak, run `scripts/windows/install-nemotron.ps1` once,
-then select **Nemotron 3.5 · Live** under **Settings → General → Speech input**.
-This installs the multilingual INT8 160 ms model and the
-sherpa-onnx runtime in `%APPDATA%\MiniLLM\Speech\Nemotron`. Nemotron runs
-locally on the CPU and detects the spoken language automatically, including
-German and English.
+then select **Nemotron 3.5 · Live** under **Einstellungen → Allgemein →
+Spracheingabe**. This installs the multilingual INT8 160 ms model in
+`%APPDATA%\MiniLLM\Speech\Nemotron`. MiniLang reads its ONNX weights and
+performs local streaming recognition using OpenCL. Nemotron detects the
+spoken language automatically, including German and English.
 
-- After its first use, Nemotron stays in system memory while the current chat
-  is open, including during idle time. Switching chats or speech engines and
-  closing the app release it.
+- Nemotron uses about 704 MiB of OpenCL buffers. It stays ready while the
+  current chat is idle. Starting another inference task, switching chats or
+  speech engines, or closing the app releases those buffers.
 - Qwen3-ASR stays ready for up to 60 seconds of idle time. A chat or generation
   job releases its GPU memory.
 - **Diktieren** records from the Windows default microphone. Click **Fertig**
@@ -319,11 +364,16 @@ MiniLLM runs the models in the application process. MiniLang handles text
 encoding, sampling, model execution, decoding and file output. A GPU build
 uses the existing MiniLang OpenCL driver and [arithmetic kernels](kernels/generation.cl)
 for generation, including when chat uses Vulkan or CUDA. Install a 64-bit
-OpenCL loader and the GPU vendor's OpenCL driver. The setup scripts download
-only [weights and tokenizer data](scripts/generators.csv) and check SHA-256. Review
-each model's license before use. The `all` option installs the three standard
-models (about 36 GB). Replace `all` with a single ID to install just that model.
-Install `flux3-int8` separately. It adds 6.15 GB if `flux3` is already installed.
+OpenCL loader and the GPU vendor's OpenCL driver. The Windows desktop app
+downloads [weights and tokenizer data](scripts/generators.csv) under
+**Settings → Model catalog → Setup**. Pick a generator to see its required
+files and download the missing ones. The app checks SHA-256 before making a
+download available and keeps partial files for the next attempt.
+
+On Windows, the CLI provides the same download with
+`MiniLLCli --setup-generator flux3`. The setup scripts remain available
+for batch installs. The `all` script option also downloads the optional
+FLUX INT8 weights, for about 41 GB in total. Review each model's license before use.
 
 ```powershell
 .\build\windows-x64\MiniLLCli.exe --check-generators
@@ -697,7 +747,9 @@ For streaming chat, call `Chat.beginStream(text)` or
 call `Agent.beginStream(text)` or `beginMediaStream(text, paths)`, followed by
 `nextEvent()`. Events are `text`, `tool_call`, `tool_result`, and `done`. The
 handler runs on the `nextEvent()` call after `tool_call`. You can cancel with
-`Agent.cancelStream()` before that call.
+`Agent.cancelStream()` before that call. Rejected and cancelled turns restore
+the previous conversation and summary. Tool handlers that already ran retain
+their external effects, including written files.
 
 `Chat.save(path)` atomically writes a completed chat to JSON.
 `Chat.load(settings, path)` restores it. Use `Chat.restore(path)` to load
@@ -713,7 +765,9 @@ The low-level `std.llm` API provides `Model.open`, `attachProjector`,
 `lastReusedTokens`, `configure(timeoutMs, stopSequences)`, `stats()`, and
 `close`. Statistics include prompt, output, and reused token counts, elapsed
 time, time to first token, and the finish reason. Close sessions before
-closing their model.
+closing their model. The deadline covers tokenization, media preprocessing,
+prefill, and generation. A GPU operation already in flight can finish before
+an interruption takes effect.
 
 ## Settings and tuning
 
@@ -856,17 +910,107 @@ allocate compatible system buffers retain the CPU/GPU execution path.
 
 ### Adding model loaders
 
-The GGUF preview and inference engine share the registry in
-`std/llm_loaders.ml`. To add a model family, register its GGUF architecture in
-`registered()`, provide a decoder loader, and optionally detect variants.
-Implement the same session and weight upload interfaces as the existing
-models. A loader can also provide a GPU graph and an image or audio projector.
-Reference tests for specific Hugging Face files are pinned to their revisions
-in `std/llm_hub.ml`.
+## Model plugins
+
+The Windows and Linux builds compile the sources in `model-plugins/` into
+native libraries. MiniLLM loads them from `model-plugins/` beside the
+executable. The Windows setup, Linux `.deb`, and portable packages include
+the libraries. Run `MiniLLCli --list-models` (or `minillm --list-models`
+from the `.deb`) to show the architectures, download URLs, and any plugin
+loading errors.
+
+The same registry serves the GUI catalog, GGUF preview, and inference.
+Model plugins specify the architecture and any GGUF variant checks, decoder
+and projector hooks, and reference downloads. Image and speech plugins supply
+their generation or transcription hooks and asset lists. Models selected
+from disk are matched against their GGUF metadata. Saved chats continue to
+resolve their model profiles and local model files.
+
+### Add a download to an installed model plugin
+
+Set `MINILLM_MODEL_PLUGIN_DIR` to an absolute directory you control. Add a
+file ending in `.models.json` there and restart MiniLLM. The catalog can add
+downloads for an installed plugin ID. Use the repository's commit revision
+to pin the file. Add `projector` when the selected GGUF needs a matching
+projector file from the same revision.
+
+```json
+{
+  "version": 1,
+  "plugin": "lfm2",
+  "models": [
+    {
+      "title": "LFM2 350M · Q8_0",
+      "repo": "LiquidAI/LFM2-350M-GGUF",
+      "filename": "LFM2-350M-Q8_0.gguf",
+      "revision": "8fdc9d526b7ed346b19257551b05816c7912ecc2"
+    }
+  ]
+}
+```
+
+### Add a native model plugin
+
+Use an existing plugin such as [LFM2](model-plugins/lfm2.ml) or
+[Qwen3.5](model-plugins/qwen35.ml) as a starting point. The library uses one
+entry package and marks its parameterless `createPlugin()` with
+`@[MiniLLM.ModelPlugin(1, "...")]`. The factory returns a descriptor function.
+MiniLLM passes that function the API lookup from
+[`std/llm_model_plugin_services.ml`](std/llm_model_plugin_services.ml). Use
+that API to share decoding and GPU services with the host. A plugin can also
+supply its own decoder and variant check. See the [LFM2 implementation](std/llm_lfm2_cpu.ml)
+for the model and CPU session interface, including `newSession(context)`.
+
+Compile the library with the same MiniLang toolchain as the application,
+using `--target windows-x64 --emit library --gc-concurrent` for `.dll` or
+`--target linux-x64 --emit library` for `.so`. Name the image
+`minillm-model-<id>.dll` or `minillm-model-<id>.so`, place it in
+`MINILLM_MODEL_PLUGIN_DIR`, and restart MiniLLM. Install native plugins from
+sources you trust. They execute with MiniLLM's process permissions.
 
 ## Packages
 
-Build the CLI before packaging. The Windows package also includes the GUI.
+Download the Windows x64 setup or Linux amd64 package from
+[GitHub Releases](https://github.com/MiniLangProject/MiniLLM/releases).
+Each release includes a `SHA256SUMS.txt` file for checking downloads.
+Model weights and projectors are obtained separately.
+
+On Windows, run `MiniLLM-<version>-win-x64-setup.exe`. The installer adds
+the GUI to the Start menu and installs `MiniLLCli.exe` alongside it in
+`%LOCALAPPDATA%\Programs\MiniLLM`. It runs without administrator rights.
+Uninstall it from Windows Settings. App data under `%APPDATA%\MiniLLM`
+and downloaded model files are kept. This build uses Vulkan for GPU chat
+and also offers CPU mode. Local image and speech generation requires OpenCL.
+
+On Ubuntu 24.04 or another amd64 Debian-based distribution with glibc 2.39
+or newer, install the `.deb` and launch the CPU CLI.
+
+```bash
+sudo apt install ./minillm_1.0.0_amd64.deb
+minillm --help
+minillm --model /path/to/model.gguf --cpu
+```
+
+### Build packages
+
+Set the MiniLang compiler location as described above. To build the Windows
+setup, install Inno Setup 6. The versioned setup uses the version from `VERSION`.
+
+```powershell
+.\scripts\windows\build.ps1 -Backend Vulkan
+.\scripts\windows\build-installer.ps1
+```
+
+To build the Linux `.deb`, use an amd64 Linux environment with `dpkg-deb`
+and `readelf`.
+
+```bash
+MLLM_BACKEND=cpu bash scripts/linux/build.sh
+bash scripts/linux/package-deb.sh
+```
+
+The existing portable package commands use binaries built with the selected
+backend.
 
 ```powershell
 .\scripts\windows\package.ps1
@@ -875,10 +1019,11 @@ Build the CLI before packaging. The Windows package also includes the GUI.
 ```bash
 bash scripts/linux/package.sh                 # CPU build
 MLLM_BACKEND=vulkan bash scripts/linux/package.sh  # Vulkan build
+MLLM_BACKEND=cuda bash scripts/linux/package.sh    # CUDA build
+MLLM_BACKEND=opencl bash scripts/linux/package.sh  # OpenCL build
 ```
 
-Archives under `build/packages/` contain the programs and the MiniLLM license.
-Model weights and projectors are obtained separately.
+Packages under `build/packages/` contain the programs and the MiniLLM license.
 
 The chat projector handles image input and audio transcription from files.
 The MiniLang generators create images and speech from text.
