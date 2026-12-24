@@ -751,7 +751,11 @@ struct Chat
     return Chat(model, session, settings, profile, list.List.new(), list.List.new(), [], 0, false, 0, void, void, "", false)
   end function
 
-  function selectDevice(backend, device = "", progress = void)
+  function selectDevice(backend, device)
+    return this.selectDeviceWithProgress(backend, device, void)
+  end function
+
+  function selectDeviceWithProgress(backend, device, progress)
     if this.closed or this.streaming or this.pendingIndex < len(this.pendingCalls) then return _bad("Finish the current chat turn before switching devices") end if
     if this.profile == "remote" then return _bad("Remote inference is controlled by its server") end if
     if this.settings.backend == backend and this.settings.device == device then return this.model.execution() end if

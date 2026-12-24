@@ -28,7 +28,7 @@ function run(args)
       repeated = model.selectDevice("auto", args[i])
       valid = check(model.handle == previous, "Unchanged selection reloaded the model")
       result = turn(model)
-      selected = model.selectDevice("cpu")
+      selected = model.selectDevice("cpu", "")
       valid = check(selected.backend == "cpu", "Switch back to CPU failed")
       result = turn(model)
     end for

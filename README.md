@@ -736,7 +736,7 @@ function main(args)
     print device.id + " " + device.displayName()
   end for
   conversation = chat.Chat.open(cfg.Settings.defaults(args[0]))
-  selected = conversation.selectDevice("cpu")
+  selected = conversation.selectDevice("cpu", "")
   print selected.deviceName
   // Pass an ID returned by llm.devices(), for example "cuda:0".
   if len(args) > 1 then

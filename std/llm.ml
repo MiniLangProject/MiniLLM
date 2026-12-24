@@ -72,7 +72,11 @@ struct Model
   end function
 
   // Switch at an idle boundary. Failed selection leaves the previous model available.
-  function selectDevice(backend, device = "", progress = void)
+  function selectDevice(backend, device)
+    return this.selectDeviceWithProgress(backend, device, void)
+  end function
+
+  function selectDeviceWithProgress(backend, device, progress)
     if this.closed then return _error("model is closed") end if
     if this.activeSessions != 0 then return _error("close model sessions before switching devices") end if
     if this.requestedBackend == backend and this.requestedDevice == device then return this.execution() end if
