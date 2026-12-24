@@ -712,6 +712,8 @@ sessions, or use `Chat.selectDevice` between turns to retain history and
 tools. An unchanged selection reuses the loaded model. A failed transactional
 switch leaves the previous model available. Opening the replacement before
 releasing the previous model can require additional RAM or VRAM.
+Keep each model and its sessions on one owner, and serialize device changes
+with generation when coordinating them from worker threads.
 
 For an embedded MiniLang application, use the generated import tree
 (`build/imports` on Windows, `build/linux-imports` on Linux) after building
