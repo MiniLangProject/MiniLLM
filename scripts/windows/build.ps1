@@ -11,7 +11,8 @@ param(
   [string]$NvrtcBin = '',
   [ValidatePattern('^compute_[0-9]+$')]
   [string]$CudaArchitecture = 'compute_52',
-  [string]$MiniGuiRoot = ''
+  [string]$MiniGuiRoot = '',
+  [switch]$ProfileCompiler
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,7 @@ if ($App -in @('All', 'Gui')) { $MiniGuiRoot = Resolve-MiniGuiRoot -Path $MiniGu
 $imports = Prepare-MiniLLMImports -RepositoryRoot $repo -CompilerRoot $compilerRoot
 $output = Join-Path $repo 'build/windows-x64'
 $options = @('--no-object-pipeline', '--gc-concurrent', '--gc-limit', '256m', '--heap-reserve', '80g')
+if ($ProfileCompiler) { $options += '--profile-compiler' }
 if ($CpuOnly) { $Backend = 'CPU' }
 if ($Backend -ne 'All') { $output = Join-Path $repo ('build/windows-x64-' + $Backend.ToLowerInvariant()) }
 if ($Backend -eq 'CPU') { $options += '-DMLLM_CPU_GUI=1' }
