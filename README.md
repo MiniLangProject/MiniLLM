@@ -722,6 +722,9 @@ MiniLLM. Define `MLLM_MINILANG_VULKAN`, `MLLM_MINILANG_CUDA`, and
 bridge and the `model-plugins` directory beside your executable. On Windows,
 define `MLLM_CPU_AVX2` and ship `MiniLLMCpu.dll` to enable the packed CPU
 path when it is present in your build.
+Use the same MiniLang compiler version and garbage-collection mode as the
+plugins. The Windows build uses `--gc-concurrent`. Ship the platform's
+`minillm_plugin_abi` library alongside the corresponding executable.
 
 ```minilang
 import std.llm as llm
