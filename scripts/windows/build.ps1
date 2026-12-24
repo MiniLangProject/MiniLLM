@@ -49,7 +49,8 @@ if ($Backend -in @('OpenCL', 'All')) {
     $literal = ConvertTo-Json -InputObject $source -Compress
     [IO.File]::WriteAllText((Join-Path $imports 'std/llm_device_source.ml'), "package std.llm_device_source`nfunction source() return $literal end function`n")
 }
-if ($Backend -ne 'CPU') { & (Join-Path $PSScriptRoot 'build-driver-bridge.ps1') -Output $output }
+# The Nemotron plugin also uses the optional OpenCL bridge in CPU developer builds.
+& (Join-Path $PSScriptRoot 'build-driver-bridge.ps1') -Output $output
 $cpuKernels = Join-Path $PSScriptRoot 'build-cpu-kernels.ps1'
 if (!$PortableCpu -and (& $cpuKernels -Probe)) {
   & $cpuKernels -Output $output
