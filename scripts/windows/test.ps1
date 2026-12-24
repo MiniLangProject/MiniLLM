@@ -24,7 +24,7 @@ $previousAppData = $env:APPDATA
 $env:APPDATA = Join-Path $repo ("$outputFolder/smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
 try {
-  foreach ($name in @('llm_json_roundtrip', 'llm_hub_cache')) {
+  foreach ($name in @('llm_json_roundtrip', 'llm_hub_cache', 'llm_remote_text')) {
     $standalone = Join-Path $repo "$outputFolder/$name.exe"
     & $compiler (Join-Path $repo "tests/$name.ml") $standalone -I $imports --target windows-x64
     if ($LASTEXITCODE -ne 0) { throw "MiniLang $name compilation failed." }
