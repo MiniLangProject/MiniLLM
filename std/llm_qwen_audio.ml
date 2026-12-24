@@ -412,7 +412,7 @@ function _encoderGraph(compute, projector, ffn)
   frames = ((CHUNK_FRAMES + 7) div 8) * (WINDOW_FRAMES div CHUNK_FRAMES)
   width = projector.width
   heads = projector.heads
-  arena = gpuDecoder.Arena(8, frames, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, false)
+  arena = gpuDecoder.Arena(8, frames, lists.List.new(), lists.List.new(), lists.List.new(), lists.List.new(), 0, -1, 0, 0, 0, false, compute.backend)
   input = arena.vector(width)
   normalized = arena.vector(width)
   query = arena.vector(width)
